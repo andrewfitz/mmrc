@@ -577,7 +577,7 @@ fn control(
                         // The client closes once it has read that; closed at once from here,
                         // the connection could drop it.
                         let _ = pushed.recv_timeout(Duration::from_secs(1));
-                        let _ = reader.shutdown(std::net::Shutdown::Both);
+                        crate::sys::net::end(&reader);
                         return;
                     }
                     let now = std::time::Instant::now();
@@ -630,7 +630,7 @@ fn control(
                     };
                     if out.send(&frame).is_err() {
                         // The client is gone or stuck: unblock the reader.
-                        let _ = reader.shutdown(std::net::Shutdown::Both);
+                        crate::sys::net::end(&reader);
                         return;
                     }
                     if is_load {

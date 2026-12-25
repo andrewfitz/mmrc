@@ -798,7 +798,7 @@ fn command(
             }
             drop((input, frames));
             // Nor is anything more for the client.
-            let _ = incoming.shutdown(std::net::Shutdown::Both);
+            crate::sys::net::end(&incoming);
             let g = lock(running);
             if *g {
                 crate::sys::signal(pid, crate::sys::SIGTERM, true);
@@ -876,7 +876,7 @@ fn command(
         }
         // The reader's end too.
         if let Ok(s) = conn.stream() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            crate::sys::net::end(&s);
         }
         sent
     })

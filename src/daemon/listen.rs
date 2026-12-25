@@ -155,7 +155,7 @@ impl DirectListeners {
         let mut c = self.conns.lock().unwrap_or_else(|p| p.into_inner());
         c.list.retain(|(_, i, tcp)| {
             if *i == index {
-                let _ = tcp.shutdown(std::net::Shutdown::Both);
+                crate::sys::net::end(tcp);
             }
             *i != index
         });
@@ -236,7 +236,7 @@ impl Unproven {
         let now = Instant::now();
         for (at, s, _) in &self.open {
             if *at <= now {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+                crate::sys::net::end(s);
             }
         }
         while self

@@ -39,14 +39,15 @@ struct TwoWays {
 
 impl TwoWays {
     /// [`TwoWays::with`] a `blob_size` blob of random bytes, both ways wired, `b` 5 ms
-    /// longer a round trip.
+    /// longer a round trip (30 ms on Windows, whose timers are 16 ms apart).
     fn new(blob_size: usize) -> TwoWays {
         let mut data = vec![0u8; blob_size];
         getrandom::getrandom(&mut data).unwrap();
+        let delay = Duration::from_micros(if cfg!(windows) { 15_000 } else { 2500 });
         TwoWays::with(
             vec![data],
             [PathKind::LocalWired; 2],
-            |_, b| b.both(|p| p.delay = Duration::from_micros(2500)),
+            |_, b| b.both(|p| p.delay = delay),
             |_, _| {},
         )
     }

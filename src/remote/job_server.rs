@@ -263,7 +263,7 @@ impl EarlyJob {
         let until = Instant::now() + EARLY_ENDS;
         let mut g = lock(&EARLY);
         while let Some((_, earlier)) = g.get(&key) {
-            let _ = earlier.shutdown(std::net::Shutdown::Both);
+            crate::sys::net::end(earlier);
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;

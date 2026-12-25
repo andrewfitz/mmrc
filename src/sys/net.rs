@@ -130,7 +130,21 @@ pub fn set_buffers(s: &UnixStream, bytes: usize) {
     let _ = s.set_recv_buffer_size(bytes);
 }
 
-/// End all I/O on socket `s` (`shutdown(SHUT_RDWR)`); never waits.
+/// End all I/O on `s`, also a read or write another thread is blocked in ([`shutdown`]).
+#[cfg(unix)]
+pub fn end(s: &impl std::os::fd::AsRawFd) {
+    shutdown(raw(s));
+}
+
+/// End all I/O on `s`, also a read or write another thread is blocked in ([`shutdown`]).
+#[cfg(windows)]
+pub fn end(s: &impl std::os::windows::io::AsRawSocket) {
+    shutdown(raw(s));
+}
+
+/// End all I/O on socket `s` (`shutdown(SHUT_RDWR)`); never waits. On Windows a shutdown alone
+/// leaves a read already blocked in another thread where it is: that one is cancelled, and tried
+/// again finds the socket shut.
 pub fn shutdown(s: RawSock) {
     // SAFETY: shutdown on a socket number the caller keeps open; it only ends I/O.
     #[cfg(unix)]
@@ -143,7 +157,11 @@ pub fn shutdown(s: RawSock) {
         windows_sys::Win32::Networking::WinSock::shutdown(
             s,
             windows_sys::Win32::Networking::WinSock::SD_BOTH,
-        )
+        );
+        windows_sys::Win32::System::IO::CancelIoEx(
+            s as windows_sys::Win32::Foundation::HANDLE,
+            std::ptr::null(),
+        );
     };
 }
 
@@ -316,5 +334,35 @@ mod tcp_tests {
             let i = i.expect("told");
             assert!(i.sent >= 100_000 || i.sent == 0, "{i:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    /// A read blocked in another thread returns once the socket is ended, long before its
+    /// timeout, on both kinds of socket.
+    #[test]
+    fn a_blocked_read_returns_when_its_socket_is_ended() {
+        fn ends(mut reading: impl Read + Send + 'static, end: impl FnOnce()) {
+            let began = Instant::now();
+            let read = std::thread::spawn(move || reading.read(&mut [0; 8]).unwrap_or(0));
+            std::thread::sleep(Duration::from_millis(300));
+            end();
+            assert_eq!(read.join().unwrap(), 0);
+            assert!(began.elapsed() < Duration::from_secs(20));
+        }
+        let wait = Some(Duration::from_secs(60));
+        let (a, _b) = UnixStream::pair().unwrap();
+        a.set_read_timeout(wait).unwrap();
+        ends(a.try_clone().unwrap(), || super::end(&a));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _b = l.accept().unwrap();
+        a.set_read_timeout(wait).unwrap();
+        ends(a.try_clone().unwrap(), || super::end(&a));
     }
 }

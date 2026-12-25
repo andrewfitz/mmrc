@@ -756,6 +756,18 @@ fn upgrades_run_once_at_a_time_and_need_the_machine_up() {
     done(up("mac-up"));
 }
 
+/// Whether this Mac lets a process have few threads (2,048 on GitHub's; the machines of a farm
+/// all in one process take four times that). It then runs a smaller farm.
+fn few_threads() -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.num_taskthreads"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .is_some_and(|most: u32| most < 10_000)
+}
+
 /// Ruling 3 at scale: one operator machine with 50 manage-only peers, and 25 more entries for
 /// machines that are off (their problems ride every `Alive`). Each session (a
 /// `Load` and an `Alive` per 500 ms, relays at most every 5 s) stays under 10 KB/s, and every
@@ -763,20 +775,19 @@ fn upgrades_run_once_at_a_time_and_need_the_machine_up() {
 #[test]
 fn fifty_manage_only_peers_stay_under_budget() {
     let _ = mmrc::daemon::server::raise_nofile_limit();
-    const N: usize = 50;
-    const OFF: usize = 25;
+    let (n, off) = if few_threads() { (15, 5) } else { (50, 25) };
     let w = PeerWorld::new();
     let mut dirs = Vec::new();
-    for i in 0..OFF {
+    for i in 0..off {
         dirs.push(peer_dir(&w, &format!("off-{i:02}"), ""));
     }
-    for i in 0..N {
+    for i in 0..n {
         dirs.push(peer_dir(&w, &format!("p{i:02}"), ""));
     }
     let all: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
     farm(&w, "ops", &all);
     let mut peers = Vec::new();
-    for (i, p) in dirs[OFF..].iter().enumerate() {
+    for (i, p) in dirs[off..].iter().enumerate() {
         let triple = if i % 2 == 0 { LINUX } else { MAC };
         let name = p.file_name().unwrap().to_str().unwrap();
         peers.push(run_peer(&w, p, name, triple, |_| {}));
@@ -784,14 +795,14 @@ fn fifty_manage_only_peers_stay_under_budget() {
     let links: Vec<(&Path, bool)> = all.iter().map(|p| (*p, false)).collect();
     let v = viewer(&w, "ops", "ops", MAC, &links, |_| {});
     let st = v.state();
-    wait_for("all 50 machines live", || {
+    wait_for("all the machines live", || {
         let v = view(st);
         let live = v
             .rows
             .iter()
             .filter(|r| r.link == Link::Peer && !r.summary.version.is_empty())
             .count();
-        (live == N).then_some(())
+        (live == n).then_some(())
     });
     // The machines that are off are in the operator's summary, which every `Alive` carries.
     wait_for("the operator's unreachable problem", || {
@@ -813,17 +824,17 @@ fn fifty_manage_only_peers_stay_under_budget() {
             .iter()
             .filter(|r| matches!(r.link, Link::Via(_)))
             .count();
-        (v.rows.len() == N + 1 + OFF && via == N - 1).then_some(v)
+        (v.rows.len() == n + 1 + off && via == n - 1).then_some(v)
     });
     assert_eq!(
         pv.rows
             .iter()
             .filter(|r| matches!(r.link, Link::Via(_)))
             .count(),
-        N - 1
+        n - 1
     );
     let count = |i: usize| st.opts.hooks.counted(&format!("farm_bytes:p{i:02}"));
-    let before: Vec<u64> = (0..N).map(count).collect();
+    let before: Vec<u64> = (0..n).map(count).collect();
     let started = Instant::now();
     std::thread::sleep(Duration::from_secs(12));
     let secs = started.elapsed().as_secs_f64();
@@ -832,7 +843,7 @@ fn fifty_manage_only_peers_stay_under_budget() {
         let rate = (count(i) - b) as f64 / secs;
         worst = worst.max(rate);
     }
-    eprintln!("farm scale: worst session {worst:.0} B/s over {secs:.1} s ({N} peers)");
+    eprintln!("farm scale: worst session {worst:.0} B/s over {secs:.1} s ({n} peers)");
     assert!(worst > 0.0, "the sessions carried summaries");
     assert!(worst < 10_000.0, "a session carried {worst:.0} B/s");
 }

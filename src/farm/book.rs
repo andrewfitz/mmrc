@@ -963,7 +963,7 @@ impl Farm {
         match lock(&self.served).jobs.get_mut(&id) {
             Some(j) => {
                 j.end.get_or_insert(JobEnd::Cancelled);
-                let _ = j.stream.shutdown(std::net::Shutdown::Both);
+                crate::sys::net::end(&j.stream);
                 true
             }
             None => false,

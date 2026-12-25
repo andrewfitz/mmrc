@@ -266,7 +266,7 @@ pub fn shut_after(tcp: &TcpStream, whole: Duration) -> io::Result<ShutAfter> {
         .name("mmrc-shut-after".into())
         .spawn(move || {
             if done.recv_timeout(whole) == Err(RecvTimeoutError::Timeout) {
-                let _ = tcp.shutdown(std::net::Shutdown::Both);
+                crate::sys::net::end(&tcp);
             }
         })?;
     Ok(ShutAfter { _running: running })

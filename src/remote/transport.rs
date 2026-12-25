@@ -520,7 +520,7 @@ impl Attempts {
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         self.over.store(true, Ordering::SeqCst);
         for (_, s) in open.drain(..) {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            crate::sys::net::end(&s);
         }
     }
 
@@ -1882,7 +1882,7 @@ impl Link {
         let g = self.shared.lock();
         for (a, s) in g.jobs.values() {
             if *a == at {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+                crate::sys::net::end(s);
             }
         }
     }
@@ -2759,7 +2759,7 @@ impl Session {
 
     /// End the session both ways: a `recv` blocked on any of its handles returns.
     pub fn shutdown(&self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        crate::sys::net::end(&self.stream);
     }
 }
 

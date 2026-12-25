@@ -792,7 +792,7 @@ impl Shared {
         // Its control sessions: jobs and transfers have a liveness of their own.
         let of_node = g.by_node.get(&node).into_iter().flatten();
         for s in of_node.filter(|s| s.control) {
-            let _ = s.stream.shutdown(std::net::Shutdown::Both);
+            crate::sys::net::end(&s.stream);
         }
     }
 
@@ -805,7 +805,7 @@ impl Shared {
             .flat_map(|(_, v)| v)
             .filter(|s| !s.control)
         {
-            let _ = s.stream.shutdown(std::net::Shutdown::Both);
+            crate::sys::net::end(&s.stream);
         }
     }
 
