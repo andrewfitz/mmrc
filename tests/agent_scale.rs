@@ -2804,9 +2804,11 @@ fn sigstopped_compiles_never_block_admission() {
         b.stderr_of(9)
     );
     assert!(shims.iter().all(|&p| paused(p)), "both still stopped");
-    // Status shows them apart.
+    // Status shows them apart. (One seen stopped was enough to admit the new one.)
+    wait_for("both seen stopped", || {
+        status_json(&b.dir).is_some_and(|s| s["slots_stopped"] == 2)
+    });
     let s = status_json(&b.dir).expect("status");
-    assert_eq!(s["slots_stopped"], 2, "{s}");
     assert!(
         s["slots_in_use"].as_u64() <= s["slots_total"].as_u64(),
         "{s}"

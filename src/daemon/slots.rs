@@ -6439,6 +6439,8 @@ mod tests {
         let b = adm.ticket_for(Kind::Local, build(2), 2 * GIB);
         let first = std::thread::spawn(move || a.wait_until(&|| false, Some(deadline)).map(drop));
         assert!(matches!(first.join().unwrap(), Err(Gone::TimedOut)));
+        // The other's turn is far off, however slow this machine is.
+        adm.set_timing(Duration::from_secs(600), KILL_GRACE);
         let second = std::thread::spawn(move || b.wait_until(&|| false, Some(deadline)));
         std::thread::sleep(spacing / 3);
         drop(held);
