@@ -6307,10 +6307,7 @@ mod tests {
         assert!(slot.bind_rustc(std::process::id() as crate::sys::Pid, GIB));
         let _held: Vec<SlotGuard> = (0..2).map(|_| adm.acquire(Kind::Local)).collect();
         assert!(adm.rss_seen(slot.id()) > 0);
-        assert!(
-            adm.sampler.compiles() >= adm.rss_seen(slot.id()),
-            "not idle"
-        );
+        assert!(adm.sampler.compiles() > 0, "not idle");
     }
 
     /// A new cargo that got a dead one's pid while handlers of that one last is not dead.

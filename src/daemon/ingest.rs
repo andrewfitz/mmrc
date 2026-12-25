@@ -1815,6 +1815,7 @@ mod tests {
 
     /// How many of a compile's outputs are read when they are hashed after its ingest.
     fn outputs_read_after_ingest() -> usize {
+        use crate::hashcache::Stamp;
         use std::sync::atomic::Ordering::SeqCst;
         let td = tempfile::tempdir().unwrap();
         let c = compile_lib(td.path(), "pub fn f() -> u32 { 1 }\n");
@@ -1839,6 +1840,10 @@ mod tests {
         let opens = c.state.hc.opens.load(SeqCst);
         for out in ["libx-0123.rlib", "libx-0123.rmeta"] {
             let p = deps.join(out);
+            let (memo, now) = (c.state.hc.memoized(&p), Stamp::of_path(&p).unwrap());
+            if memo != Some(now) {
+                eprintln!("{out}: memoized {memo:?}, now {now:?}");
+            }
             let want = crate::hashcache::hash_bytes(&std::fs::read(&p).unwrap());
             assert_eq!(c.state.hc.hash_file(&p).unwrap(), want, "{out}");
         }

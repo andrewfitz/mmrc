@@ -139,6 +139,12 @@ impl HashCache {
         }
     }
 
+    /// The stamp `p` is memoized under.
+    #[cfg(test)]
+    pub(crate) fn memoized(&self, p: &Path) -> Option<Stamp> {
+        self.lock().entries.get(p).map(|e| e.0)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Memo> {
         self.map.lock().unwrap_or_else(|p| p.into_inner())
     }
