@@ -25,6 +25,10 @@ const KEYCHAIN: &str = "mmrc.keychain-db";
 const PASSWORD: &str = "password";
 const IDENTITY: &str = "identity";
 const LOCK: &str = "lock";
+/// The `HOME` codesign is given where it looks for an identity in the listed keychains only.
+const HOME: &str = "home";
+/// What codesign says there.
+const NOT_LISTED: &str = "no identity found";
 
 /// The tools, by absolute path: the system's, never one a `PATH` puts first.
 const OPENSSL: &str = "/usr/bin/openssl";
@@ -38,7 +42,16 @@ pub struct Signer {
 
 /// `program args`, its stdout; an error with its stderr if it fails.
 fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
-    let o = Command::new(program)
+    run_at(program, args, None)
+}
+
+/// [`run`], with `home` as its `HOME` if given.
+fn run_at(program: &str, args: &[&str], home: Option<&Path>) -> anyhow::Result<String> {
+    let mut c = Command::new(program);
+    if let Some(home) = home {
+        c.env("HOME", home);
+    }
+    let o = c
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -234,6 +247,20 @@ impl Signer {
         Ok(hash)
     }
 
+    /// A `HOME` of mmrc's own whose keychain list names the identity's keychain. Up to macOS 26
+    /// codesign finds an identity only in a listed keychain, whatever `--keychain` says; the
+    /// list is kept in a file under `HOME`, so the user's own stays as it is.
+    fn listed_home(&self) -> anyhow::Result<PathBuf> {
+        let home = self.dir.join(HOME);
+        // Not there, `security` would have nowhere to keep it.
+        std::fs::create_dir_all(home.join("Library/Preferences"))
+            .with_context(|| format!("creating {}", home.display()))?;
+        let kc = self.keychain_arg();
+        let list = ["list-keychains", "-d", "user", "-s", &kc];
+        run_at(SECURITY, &list, Some(&home))?;
+        Ok(home)
+    }
+
     /// Whether `bin` is signed with identity `hash` already.
     pub fn signed_with(bin: &Path, hash: &str) -> bool {
         Command::new(CODESIGN)
@@ -279,20 +306,23 @@ impl Signer {
             let kc = self.keychain_arg();
             run(SECURITY, &["unlock-keychain", "-p", &self.password()?, &kc])?;
             let t = tmp.display().to_string();
-            run(
-                CODESIGN,
-                &[
-                    "-f",
-                    "-s",
-                    hash,
-                    "--keychain",
-                    &kc,
-                    "-i",
-                    IDENTIFIER,
-                    "--timestamp=none",
-                    &t,
-                ],
-            )?;
+            let args = [
+                "-f",
+                "-s",
+                hash,
+                "--keychain",
+                &kc,
+                "-i",
+                IDENTIFIER,
+                "--timestamp=none",
+                &t,
+            ];
+            match run(CODESIGN, &args) {
+                Err(e) if e.to_string().contains(NOT_LISTED) => {
+                    run_at(CODESIGN, &args, Some(&self.listed_home()?))?
+                }
+                signed => signed?,
+            };
             run(CODESIGN, &["-v", &t])?;
             put_over(&tmp, &bin, was)
         })();
@@ -396,6 +426,8 @@ mod tests {
     #[test]
     fn signs_a_binary_with_a_local_identity() {
         let d = tempfile::tempdir().unwrap();
+        let list = || run(SECURITY, &["list-keychains", "-d", "user"]).unwrap();
+        let listed = list();
         let s = Signer::at(d.path().join("signing"));
         assert_eq!(s.identity(), None);
         let h = s.ensure().unwrap();
@@ -407,6 +439,7 @@ mod tests {
         assert!(s.sign(&bin, &h).unwrap());
         assert!(Signer::signed_with(&bin, &h));
         assert!(!s.sign(&bin, &h).unwrap(), "already signed");
+        assert_eq!(list(), listed, "the user's list stays as it is");
         assert!(Command::new(&bin).status().unwrap().success());
         // A link is followed: the file it names is signed, the link stays a link.
         let other = d.path().join("true2");

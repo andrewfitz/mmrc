@@ -8,7 +8,7 @@ on:
       os:
         description: The system to run them on
         type: choice
-        options: [ubuntu-latest, macos-latest, windows-latest]
+        options: [ubuntu-latest, macos-latest, macos-15, windows-latest]
         default: windows-latest
       tests:
         description: The arguments of cargo test (a target, then name filters)
@@ -29,8 +29,6 @@ jobs:
     runs-on: ${{ inputs.os }}
     steps:
       - uses: actions/checkout@v4
-      - if: runner.os == 'macOS' && contains(inputs.tests, 'signing')
-        run: sh scripts/signing-check.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
