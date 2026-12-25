@@ -585,9 +585,16 @@ fn serve(
     let started = SystemTime::now();
     // Long-lived next to the daemon's other threads' `Command::output` calls: it gets its
     // stdio and nothing else.
-    // (Arguments in a file keep their one front-end thread.)
-    let threaded = crate::dev::with_threads(&args, free);
+    // One front-end thread where the client's build goes on with the rmeta while the rest is
+    // compiled: should this job be lost then, the client writes the same one again
+    // (`crate::dev`). (Arguments in a file keep their one, too.)
+    let threaded = if streams_early(&parsed) {
+        None
+    } else {
+        crate::dev::with_threads(&args, free)
+    };
     let args = threaded.as_ref().unwrap_or(&args);
+    let again = !crate::dev::several_threads(&expand_argfile(args)?);
     let run = rustc_spec(&rustc, clippy, args, &env, &cwd);
     let priority = crate::power::job_priority();
     let mut child = Child::new(
@@ -692,6 +699,7 @@ fn serve(
                 child.said_error |= !stdout && crate::sys::says_error(&line);
                 let line = back(&line);
                 let metadata = !stdout
+                    && again
                     && early.0 == 0
                     && is_artifact_line(&line).is_some_and(|(_, emit)| emit == "metadata");
                 say(
@@ -784,6 +792,7 @@ fn serve(
         timing,
         named.as_deref(),
         early,
+        again,
         spec.push,
         &spec.earlier,
         kept.zip(inbox.as_ref()),
@@ -843,6 +852,27 @@ fn stream_clean_rmeta(
     Ok((n, (n > 0).then(|| *blake3::hash(&data).as_bytes())))
 }
 
+/// Whether a compile has a proc macro among its `--extern`s (or something else that is neither
+/// an rlib nor an rmeta).
+fn uses_macros(parsed: &RustcArgs) -> bool {
+    parsed.externs.iter().any(|e| {
+        e.path.as_ref().is_some_and(|p| {
+            !matches!(
+                p.extension().and_then(OsStr::to_str),
+                Some("rlib" | "rmeta")
+            )
+        })
+    })
+}
+
+/// Whether a job's rmeta can be with the client well before the job's end: rustc goes on to
+/// generate code after it, and no macro keeps it back ([`settled_at_metadata`]).
+fn streams_early(parsed: &RustcArgs) -> bool {
+    use crate::args::EmitKind;
+    let emits = |k| parsed.emit.iter().any(|e| e.kind == k);
+    emits(EmitKind::Metadata) && emits(EmitKind::Link) && !uses_macros(parsed)
+}
+
 /// Whether a compile's rmeta, clean of `needles` at its metadata artifact line, is the one a
 /// compile on the client writes even if its other outputs later name one of them: the
 /// compile uses no proc macro (an `--extern` that is neither an rlib nor an rmeta), and no
@@ -850,15 +880,7 @@ fn stream_clean_rmeta(
 /// one. A path read so (`env!("CARGO_MANIFEST_DIR")` in a function body) can land in the
 /// crate's code and its hash but not in the rmeta's bytes.
 fn settled_at_metadata(parsed: &RustcArgs, dep_info: &[u8], needles: &[Vec<u8>]) -> bool {
-    let macros = parsed.externs.iter().any(|e| {
-        e.path.as_ref().is_some_and(|p| {
-            !matches!(
-                p.extension().and_then(OsStr::to_str),
-                Some("rlib" | "rmeta")
-            )
-        })
-    });
-    if macros {
+    if uses_macros(parsed) {
         return false;
     }
     let Ok(d) = crate::depinfo::parse_dep_file(dep_info) else {
@@ -1005,7 +1027,8 @@ fn say(conn: &PeerConn, kept: Option<&Kept>, r: PeerReply) -> io::Result<()> {
 pub const NAMES_SCRATCH: &str = "names the peer's scratch or state dir";
 
 /// Step 6, once rustc has exited 0 in `job` (holding `slot`): scan, stream the rmeta unless
-/// `early` bytes of it streamed already, `Exit`, store the outputs and send `Outputs` (or `Exit` and `Discarded`), then serve the pulls until
+/// `early` bytes of it streamed already, or the client could not write it `again` (it goes with
+/// the outputs then), `Exit`, store the outputs and send `Outputs` (or `Exit` and `Discarded`), then serve the pulls until
 /// `Done`. `timing` goes to the debug log once the client is done. With `named` (a Unix
 /// client's job here, on Windows: where each source file that got the client's name sits),
 /// every file the `.d` lists must be one of them ([`super::winpaths::names_cover`]).
@@ -1022,6 +1045,7 @@ fn send_results(
     timing: Timing,
     named: Option<&[String]>,
     early: (u64, Option<Digest>),
+    again: bool,
     push: bool,
     earlier: &[(String, Digest)],
     kept: Option<(&Kept, &std::sync::mpsc::Receiver<PeerMsg>)>,
@@ -1084,6 +1108,7 @@ fn send_results(
     }
     let (mut sent, mut streamed_digest) = early;
     if sent == 0
+        && again
         && let Some(r) = rmeta_path(parsed)
         && let Ok(data) = std::fs::read(&r)
     {
@@ -2650,6 +2675,27 @@ mod tests {
         let read = b"/w/a.rmeta: /w/src/lib.rs\n\n# env-dep:CARGO_MANIFEST_DIR=/s/scratch/1/w\n";
         assert!(!settled_at_metadata(&plain, read, &needles));
     }
+
+    /// One front-end thread is for a crate whose rmeta goes ahead of the code still being
+    /// generated; a check, a program and a crate with macros have nothing to send early.
+    #[test]
+    fn an_early_rmeta_needs_code_after_it_and_no_macros() {
+        let early = |more: &[&str]| {
+            let mut v = vec!["src/lib.rs", "--crate-type", "lib"];
+            v.extend(more);
+            match crate::args::parse(&crate::test_util::os(&v), Path::new("/w")) {
+                crate::args::Parsed::Args(a) => streams_early(&a),
+                other => panic!("{other:?}"),
+            }
+        };
+        let lib = "--emit=dep-info,metadata,link";
+        assert!(early(&[lib, "--extern", "a=/t/liba.rmeta"]));
+        assert!(!early(&["--emit=dep-info,metadata"]));
+        assert!(!early(&["--emit=dep-info,link"]));
+        let m = format!("m=/t/libm.{}", std::env::consts::DLL_EXTENSION);
+        assert!(!early(&[lib, "--extern", &m]));
+    }
+
     use crate::remote::platform::{Linux, MacOs};
     use crate::toolchain::ToolchainId;
 

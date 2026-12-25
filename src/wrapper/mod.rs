@@ -579,9 +579,11 @@ impl Ctx {
         // Only this rustc is pointed at the daemon's jobserver: every fallback keeps cargo's,
         // and so does a rustc that can't open it (on Windows, a semaphore another user made).
         let jobserver = jobserver.filter(|a| !cfg!(windows) || jobserver_exists(a));
-        let free = jobserver
-            .as_deref()
-            .map_or(0, crate::daemon::jobserver::free);
+        // What cargo has the metadata of is compiled with one thread, for the same again.
+        let free = match &jobserver {
+            Some(auth) if self.printed.metadata().is_none() => crate::daemon::jobserver::free(auth),
+            _ => 0,
+        };
         let env = jobserver
             .map(|auth| jobserver_env(|name| std::env::var(name).ok(), &auth))
             .unwrap_or_default();
@@ -596,7 +598,7 @@ impl Ctx {
                     "mmrc: the compiler crashed on {} with several threads; compiling it with one",
                     self.krate
                 );
-                run_local(&argv, None, false, &self.printed, &env)
+                self.same_again(|| run_local(&argv, None, false, &self.printed, &env))
             }));
         }
         // Uncached: this process becomes rustc, unless it printed artifact lines
@@ -604,7 +606,29 @@ impl Ctx {
         if !cache && self.exec_uncached && self.printed.is_empty() {
             return Next::Exit(exec_uncached(&argv, stream, &env, &self.printed));
         }
-        Next::Exit(run_local(&argv, Some(stream), cache, &self.printed, &env))
+        Next::Exit(self.same_again(|| run_local(&argv, Some(stream), cache, &self.printed, &env)))
+    }
+
+    /// `run` compiles the crate, for the second time if cargo was told of its metadata before.
+    /// Its dependents may be compiled against that already: metadata of another hash
+    /// (`crate::dev`) fails the unit, so cargo builds it and them again, where they would not
+    /// find each other ("can't find crate").
+    fn same_again(&self, run: impl FnOnce() -> i32) -> i32 {
+        let hash = |p: &Path| crate_hash(&self.argv[0], p);
+        let before = (self.printed.metadata()).and_then(|p| hash(&p).map(|h| (p, h)));
+        let code = run();
+        if code == 0
+            && let Some((p, h)) = before
+            && hash(&p).is_some_and(|now| now != h)
+        {
+            eprintln!(
+                "mmrc: {} was compiled twice, with different results, and crates that use it may \
+                 have been compiled against the first; run the build again",
+                self.krate
+            );
+            return 1;
+        }
+        code
     }
 
     /// The daemon's jobserver for this rustc, if it reads that form ([`Ctx::fifo_jobserver`]):
@@ -757,8 +781,24 @@ impl Ctx {
         let slot = self.slot();
         self.fall_back(why);
         let env = slot_env(slot.as_ref());
-        run_local(&self.argv, None, false, &self.printed, &env)
+        self.same_again(|| run_local(&self.argv, None, false, &self.printed, &env))
     }
+}
+
+/// The crate hash in the metadata at `rmeta`, as `rustc` reads it. `None` if it can't.
+fn crate_hash(rustc: &std::ffi::OsStr, rmeta: &Path) -> Option<String> {
+    let out = Command::new(rustc)
+        .arg("-Zls=root")
+        .arg(rmeta)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env(crate::rustc_entry::RAN_BY_MMRC, "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find_map(|l| l.strip_prefix("hash "))?;
+    line.split_whitespace().next().map(str::to_owned)
 }
 
 /// Take a fallback slot (held until we exit: across `exec`, by the work), waiting if every
@@ -1193,6 +1233,14 @@ impl Printed {
         g.artifacts.is_empty() && g.relayed.is_empty()
     }
 
+    /// The metadata file cargo was told is there, if it was.
+    fn metadata(&self) -> Option<PathBuf> {
+        let g = self.lock();
+        let mut it = g.artifacts.iter();
+        it.find(|(_, emit)| emit == "metadata")
+            .map(|(p, _)| p.clone())
+    }
+
     /// The output starts over: a rustc runs here, or a stored result is replayed.
     fn restart(&self) {
         let mut g = self.lock();
@@ -1280,6 +1328,7 @@ fn exec_uncached(
 ) -> i32 {
     let started = ClientMsg::Started {
         pid: std::process::id(),
+        threaded: crate::dev::several_threads(argv),
     };
     if write_frame(&mut stream, &started).is_err() {
         // The daemon is gone: nothing follows our pid; stay rustc's parent.
@@ -1411,7 +1460,8 @@ fn run_child(
         .unwrap_or(child.id());
     #[cfg(not(feature = "test-hooks"))]
     let started = child.id();
-    let told = stream.as_mut().map(|s| tell_started(s, started));
+    let threaded = crate::dev::several_threads(argv);
+    let told = stream.as_mut().map(|s| tell_started(s, started, threaded));
     if grouped && matches!(told, Some(Told::Watching(false) | Told::Gone)) {
         // rustc left our process group for the daemon to watch, and the daemon is gone or
         // doesn't follow it: nothing would stop it with its cargo. It has only just started
@@ -1496,9 +1546,9 @@ enum Told {
     Gone,
 }
 
-/// Send `Started{pid}` on `stream` and read the daemon's `Watching` answer.
-fn tell_started(stream: &mut UnixStream, pid: u32) -> Told {
-    if write_frame(stream, &ClientMsg::Started { pid }).is_err() {
+/// Send `Started{pid, threaded}` on `stream` and read the daemon's `Watching` answer.
+fn tell_started(stream: &mut UnixStream, pid: u32, threaded: bool) -> Told {
+    if write_frame(stream, &ClientMsg::Started { pid, threaded }).is_err() {
         return Told::Gone;
     }
     if stream
@@ -1870,6 +1920,34 @@ mod tests {
         }
     }
 
+    /// Metadata cargo was told of, compiled again: the same crate is fine, another one fails
+    /// the unit rather than leave dependents that can't find it.
+    #[test]
+    fn a_second_compile_gives_the_same_crate_or_fails() {
+        let td = tempfile::tempdir().unwrap();
+        let (src, out) = (td.path().join("p.rs"), td.path().join("libp.rmeta"));
+        let c = ctx(td.path(), &["rustc"], 1, true);
+        let compile = |code: &str| {
+            std::fs::write(&src, code).unwrap();
+            let done = Command::new("rustc")
+                .args(["--crate-name=p", "--crate-type=lib", "--emit=metadata"])
+                .arg("-o")
+                .args([&out, &src])
+                .status()
+                .unwrap();
+            i32::from(!done.success())
+        };
+        assert_eq!(compile("pub fn a() {}"), 0);
+        // Nothing was said of it yet.
+        assert_eq!(c.same_again(|| compile("pub fn b() {}")), 0);
+        let said = serde_json::json!({"artifact": out, "emit": "metadata"}).to_string();
+        assert!(c.printed.first(said.as_bytes()));
+        assert_eq!(c.printed.metadata(), Some(out.clone()));
+        assert_eq!(c.same_again(|| compile("pub fn b() {}")), 0);
+        assert_eq!(c.same_again(|| compile("pub fn c() {}")), 1);
+        assert_eq!(c.same_again(|| 101), 101);
+    }
+
     const ARTIFACT: &[u8] = b"{\"artifact\":\"/x/libp.rmeta\",\"emit\":\"metadata\"}\n";
 
     /// With neither pump's thread created, both pipes are still read as output arrives: a
@@ -2215,7 +2293,7 @@ mod tests {
         let daemon = std::thread::spawn(move || {
             let mut got = Vec::new();
             while let Ok(m) = read_frame::<_, ClientMsg>(&mut theirs) {
-                if let ClientMsg::Started { pid } = m {
+                if let ClientMsg::Started { pid, .. } = m {
                     crate::pool::wait_exited(pid as crate::sys::Pid).unwrap();
                     write_frame(&mut theirs, &ServerMsg::Watching(false)).unwrap();
                 }

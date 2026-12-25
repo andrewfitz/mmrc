@@ -470,7 +470,7 @@ MMRC_DEV="fast debug=full" cargo test         # one build
 
 The settings are `opt-level`, `opt-level.<crate>`, `debug` and `threads=on|off`. The threads
 are an unstable option of rustc, which mmrc opens for that option alone: unstable features stay
-refused as a stable compiler refuses them. The output is the same with any number of threads,
+refused as a stable compiler refuses them. A crate's key names no number of threads,
 so fast builds are cached and shared like others; the first one after switching compiles
 everything once. If the compiler crashes with several threads, mmrc compiles that crate again
 with one.

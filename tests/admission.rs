@@ -207,7 +207,10 @@ fn stopped_leader_demoted_and_follower_reelected() {
     let mut c1 = h.connect(ra.clone());
     assert_eq!(c1.recv_decision(), c1.run_local(true));
     let rustc = FakeRustc::start();
-    c1.send(&ClientMsg::Started { pid: rustc.pid() });
+    c1.send(&ClientMsg::Started {
+        pid: rustc.pid(),
+        threaded: false,
+    });
     let rb = unit(&h, &tb);
     let mut c2 = h.connect(rb.clone());
     assert_eq!(c2.recv_decision(), ServerMsg::Follow);
@@ -247,10 +250,16 @@ fn started_of_a_leader_is_answered() {
     let rustc = FakeRustc::start();
     c1.s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
-    c1.send(&ClientMsg::Started { pid: rustc.pid() });
+    c1.send(&ClientMsg::Started {
+        pid: rustc.pid(),
+        threaded: false,
+    });
     assert_eq!(c1.recv(), ServerMsg::Watching(true));
     // pid 1 is no child of this client: not believed.
-    c1.send(&ClientMsg::Started { pid: 1 });
+    c1.send(&ClientMsg::Started {
+        pid: 1,
+        threaded: false,
+    });
     assert_eq!(c1.recv(), ServerMsg::Watching(false));
     drop(rustc);
 }
@@ -269,7 +278,10 @@ fn reelected_leader_takes_what_the_demoted_one_stored() {
     assert_eq!(c1.recv_decision(), c1.run_local(true));
     // Its "rustc" (idle) makes no CPU progress: demoted, its slot (the only one) still held.
     let rustc = FakeRustc::start();
-    c1.send(&ClientMsg::Started { pid: rustc.pid() });
+    c1.send(&ClientMsg::Started {
+        pid: rustc.pid(),
+        threaded: false,
+    });
     let mut c2 = h.connect(unit(&h, &tb));
     assert_eq!(c2.recv_decision(), ServerMsg::Follow);
     // Re-elected, it queues: the demoted leader's slot is the only one.
@@ -310,7 +322,10 @@ fn no_cpu_leader_demoted_committed_follower_keeps_equal_rmeta() {
     let cut = compiled.after_rmeta();
     compiled.send_lines(&mut c1, 0..cut);
     let rustc = FakeRustc::start();
-    c1.send(&ClientMsg::Started { pid: rustc.pid() });
+    c1.send(&ClientMsg::Started {
+        pid: rustc.pid(),
+        threaded: false,
+    });
     // One follower is re-elected (whichever joins again first); the other follows it.
     let (tx, rx) = mpsc::channel();
     for (c, req, t) in [(c2, rb, tb), (c3, rc, tc)] {
@@ -370,7 +385,10 @@ fn stopped_leader_demoted_after_two_abandoned_reelections() {
     let mut last = h.connect(rd.clone());
     assert_eq!(last.recv_decision(), ServerMsg::Follow);
     let rustc = FakeRustc::start();
-    lead.send(&ClientMsg::Started { pid: rustc.pid() });
+    lead.send(&ClientMsg::Started {
+        pid: rustc.pid(),
+        threaded: false,
+    });
     // Watched as its slot's rustc and as the flight's leader, and its wrapper with it.
     until("the leader watched", || h.state.liveness.watched() == 3);
     assert_eq!(
@@ -451,7 +469,10 @@ fn reelected_after_following_a_long_compile_queues_normally() {
     let mut c1 = h.connect(ra.clone());
     assert_eq!(c1.recv_decision(), c1.run_local(true));
     let rustc = FakeRustc::start();
-    c1.send(&ClientMsg::Started { pid: rustc.pid() });
+    c1.send(&ClientMsg::Started {
+        pid: rustc.pid(),
+        threaded: false,
+    });
     let (rb, rc) = (unit(&h, &tb), unit(&h, &tc));
     let mut c2 = h.connect(rb.clone());
     assert_eq!(c2.recv_decision(), ServerMsg::Follow);
@@ -537,7 +558,10 @@ fn crashed_rustc_rotates_the_jobserver() {
         let rustc = FakeRustc::start();
         c1.s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
-        c1.send(&ClientMsg::Started { pid: rustc.pid() });
+        c1.send(&ClientMsg::Started {
+            pid: rustc.pid(),
+            threaded: false,
+        });
         assert_eq!(c1.recv(), ServerMsg::Watching(true));
         drop(rustc);
         c1.send(&ClientMsg::Exit { code, max_rss: 0 });

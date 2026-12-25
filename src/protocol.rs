@@ -961,9 +961,11 @@ pub enum ClientMsg {
     Peer(crate::remote::proto::PeerHello),
     /// rustc runs as `pid` (sent right after it is spawned): its slot is held until that pid
     /// exits. Believed only for the connecting process itself or its child;
-    /// answered `Watching`.
+    /// answered `Watching`. `threaded`: compiling again may give other metadata
+    /// ([`crate::dev::several_threads`]).
     Started {
         pid: u32,
+        threaded: bool,
     },
     /// Admit work that is not a compile: a build script, a test binary or rustdoc.
     /// Answered `Queued` (and heartbeats), then `Admitted`.
@@ -1369,7 +1371,10 @@ mod tests {
     #[test]
     fn started_and_exit_carries_max_rss() {
         let mut b = vec![];
-        let started = ClientMsg::Started { pid: 4242 };
+        let started = ClientMsg::Started {
+            pid: 4242,
+            threaded: true,
+        };
         write_frame(&mut b, &started).unwrap();
         assert_eq!(b[4], 6, "Started comes last");
         assert_eq!(read_frame::<_, ClientMsg>(&mut &b[..]).unwrap(), started);

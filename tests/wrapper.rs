@@ -472,7 +472,7 @@ fn run_local_cache_streams_frames_and_waits_for_ack() {
         let mut stdout: Vec<u8> = Vec::new();
         // `Started` with rustc's pid comes first, before any output.
         let started_pid = match read_frame::<_, ClientMsg>(&mut s).unwrap() {
-            ClientMsg::Started { pid } => pid,
+            ClientMsg::Started { pid, .. } => pid,
             other => panic!("expected Started first, got {other:?}"),
         };
         write_frame(&mut s, &ServerMsg::Watching(true)).unwrap();
@@ -720,7 +720,7 @@ fn uncached_run_execs_rustc() {
         )
         .unwrap();
         while let Ok(m) = read_frame::<_, ClientMsg>(&mut s) {
-            if let ClientMsg::Started { pid } = m {
+            if let ClientMsg::Started { pid, .. } = m {
                 seen.lock().unwrap().push(pid);
                 // The daemon says it watches the pid, so the wrapper may exec.
                 write_frame(&mut s, &ServerMsg::Watching(true)).unwrap();
@@ -762,7 +762,7 @@ fn uncached_run_unwatched_stays_parent() {
         )
         .unwrap();
         while let Ok(m) = read_frame::<_, ClientMsg>(&mut s) {
-            if let ClientMsg::Started { pid } = m {
+            if let ClientMsg::Started { pid, .. } = m {
                 seen.lock().unwrap().push(pid);
                 write_frame(&mut s, &ServerMsg::Watching(false)).unwrap();
             }

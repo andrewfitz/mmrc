@@ -2675,8 +2675,9 @@ impl Handler<'_> {
         // Floor for the compile's start: inputs changed at or after it may differ from what
         // rustc read. Taken right before `RunLocal`, in the unit's target dir.
         let stamp = self.stamp(unit);
-        // A remote leader that fell back here published its peer's rmeta already (byte for
-        // byte what this rustc writes): not again, so nobody prints its line twice.
+        // A remote leader that fell back here published its peer's rmeta already (what this
+        // rustc writes too, with one thread: `crate::dev`): not again, so nobody prints its line
+        // twice.
         let rmeta_published = flight.rmeta().is_some();
         // Off its build's critical path: the compiles on it come first.
         if let Some(p) = &self.peer {
@@ -2705,13 +2706,15 @@ impl Handler<'_> {
             .filter(|p| p.start.is_some())
             .map(|p| watching(p.pid));
         let mut rustc_watched = false;
+        let mut threaded = false;
         loop {
             // EOF or garbage before `Exit`: the lease drops, its followers elect a new leader
             // (and a slot whose rustc runs on waits for it: `RunSlot`).
             let msg = self.conn.read()?;
             self.run_frame(&mut slot, &msg);
             match msg {
-                ClientMsg::Started { .. } => {
+                ClientMsg::Started { threaded: t, .. } => {
+                    threaded = t;
                     tracing::debug!(
                         target_dir = ?unit.roots.target,
                         rustc = ?slot.rustc(),
@@ -2756,15 +2759,26 @@ impl Handler<'_> {
                         if !flight.has_leader_view()
                             && let Some(v) = self.own_view(unit, &store_root, &stamp)
                         {
-                            flight.set_leader_view(v);
+                            if threaded {
+                                flight.publish_view(v);
+                            } else {
+                                flight.set_leader_view(v);
+                            }
                         }
                         let rmeta = unit.args.cwd.join(p);
                         if crate::daemon::prefetch::feeds_others(&unit.args) {
                             let cargo = self.admit.build.cargo_pid;
                             st.prefetch.rmeta_written(cargo, store, &rmeta);
                         }
-                        flight.set_rmeta(rmeta);
-                        tracing::debug!(target_dir = ?unit.roots.target, "leader: rmeta published");
+                        // Followers get one only this compile can write with the rest, at its
+                        // end: should it be lost, theirs would not be written again.
+                        if !threaded {
+                            flight.set_rmeta(rmeta);
+                            tracing::debug!(
+                                target_dir = ?unit.roots.target,
+                                "leader: rmeta published"
+                            );
+                        }
                     }
                     if again {
                         continue;

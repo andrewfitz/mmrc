@@ -193,6 +193,40 @@ fn follower_verified_at_rmeta_gets_rmeta_before_leader_exits() {
     assert!(rlib(&tb).is_file());
 }
 
+/// A compile with several front-end threads can't be done over for the same metadata: a
+/// follower gets its rmeta only with the rest, when the leader is done.
+#[test]
+fn a_threaded_leaders_rmeta_waits_for_its_end() {
+    let h = Harness::default();
+    let (ta, tb) = (h.target("tA"), h.target("tB"));
+    let ra = unit(&h, &ta);
+    let mut c1 = h.connect(ra.clone());
+    assert_eq!(c1.recv_decision(), c1.run_local(true));
+    let mut c2 = h.connect(unit(&h, &tb));
+    assert_eq!(c2.recv_decision(), ServerMsg::Follow);
+    c1.send(&ClientMsg::Started {
+        pid: std::process::id(),
+        threaded: true,
+    });
+    let compiled = compile(&ra);
+    let cut = compiled.after_rmeta();
+    compiled.send_lines(&mut c1, 0..cut);
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        assert!(!rmeta(&tb).exists(), "given before the leader ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    compiled.finish(&mut c1, cut);
+    let r = c2.relay();
+    assert_eq!(r.end, Some(ServerMsg::Done { code: 0 }));
+    assert_eq!(count(&r.stderr, "\"emit\":\"metadata\""), 1);
+    assert_eq!(
+        std::fs::read(rmeta(&tb)).unwrap(),
+        std::fs::read(rmeta(&ta)).unwrap()
+    );
+    assert!(rlib(&tb).is_file());
+}
+
 /// A follower whose view differs (an `option_env!` variable the leader didn't have) leads its
 /// own compile from rmeta time, before anything was forwarded.
 #[test]

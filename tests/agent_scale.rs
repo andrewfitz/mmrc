@@ -2495,7 +2495,8 @@ fn killed_leader_with_11_followers_reelects_once() {
 /// Committed followers: the leader's rustc finished (its rmeta was given to its two
 /// followers) and then the leader is killed before its outcome. One follower is re-elected;
 /// the other, holding the old rmeta, follows it. With `perturb`, the new leader's rmeta
-/// differs. Returns the fleet, the counters before, and the builds.
+/// is of another crate hash: both builds hold an rmeta that can't be written again, and end with
+/// that said. Returns the fleet, the counters before, and the builds.
 fn committed_followers_after_leader_killed(perturb: bool) -> (Fleet, serde_json::Value, Builds) {
     let f = Fleet::new(
         &[],
@@ -2521,8 +2522,12 @@ fn committed_followers_after_leader_killed(perturb: bool) -> (Fleet, serde_json:
     );
     kill_tree(&mut builds.0[lb]);
     let codes = exits(&mut builds, Some(lb), PATIENCE);
+    let as_meant = |&(i, c): &(usize, i32)| match perturb {
+        true => c == 101 && f.log(i).contains("run the build again"),
+        false => c == 0,
+    };
     assert!(
-        codes.iter().all(|&(_, c)| c == 0),
+        codes.iter().all(as_meant),
         "{codes:?}\n{}",
         f.diagnose(&mut builds)
     );
@@ -2543,7 +2548,8 @@ fn committed_follower_delivered_when_rmeta_equal() {
 }
 
 /// The re-elected leader's rmeta differs (`MMRC_TEST_PERTURB_RMETA`): the
-/// follower holding the old one reruns, and its build succeeds.
+/// follower holding the old one reruns. Its dependents may have been compiled against the old
+/// one, so the build ends there; run again, it succeeds.
 #[test]
 fn committed_follower_reruns_when_rmeta_differs() {
     let _one = heavy();
@@ -2552,6 +2558,13 @@ fn committed_follower_reruns_when_rmeta_differs() {
     assert_eq!(grew(&after, &before, "reelections"), 1, "{after}");
     assert_eq!(grew(&after, &before, "follower_reruns"), 1, "{after}");
     assert_eq!(f.compiles(), 3);
+    let mut again = f.start(3, &[("MMRC_TEST_PERTURB_RMETA", "1")]);
+    let codes = exits(&mut again, None, PATIENCE);
+    assert!(
+        codes.iter().all(|&(_, c)| c == 0),
+        "{codes:?}\n{}",
+        f.diagnose(&mut again)
+    );
 }
 
 /// A follower's rerun runs on the machine's pool: its rustc sees the daemon's

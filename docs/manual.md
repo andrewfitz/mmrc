@@ -460,8 +460,11 @@ next compiles it, not at once.
 
 **Threads.** When a compile starts, it gets as many front-end threads as the machine has free
 cores, up to eight; each takes its core from the same jobserver as rustc's code generation. The
-output doesn't depend on their number, so the unit's key names none and every machine shares
-it. rustc 1.88 or newer gets them. A stable rustc takes the option only with
+unit's key names no number, so every machine shares the result. Two compiles with several
+threads can differ in the crate's hash, so where a build goes on with a crate's metadata before
+the crate is finished on another machine, that machine compiles it with one thread: if the
+connection is lost then, this machine writes the same metadata again. Builds that wait for one
+another's compile get a threaded one when it is finished. rustc 1.88 or newer gets them. A stable rustc takes the option only with
 `RUSTC_BOOTSTRAP=1`, which mmrc sets for the compile, with `-Zallow-features=`: a crate that
 uses `#![feature(…)]` fails as before, with error E0725 for E0554. A build with `-Z` options of
 its own gets no threads. A compiler that crashes with several threads runs again with one.

@@ -173,7 +173,7 @@ impl RunSlot<'_> {
     /// Act on the wrapper's `Started` and `Exit` (other frames are the caller's).
     pub(crate) fn on_frame(&mut self, m: &ClientMsg) {
         match *m {
-            ClientMsg::Started { pid } => {
+            ClientMsg::Started { pid, .. } => {
                 self.started(pid);
             }
             ClientMsg::Exit { code, max_rss, .. } => self.exited(code, max_rss),
@@ -895,7 +895,7 @@ impl Handler<'_> {
                 crate::farm::JobEnd::Failed
             });
         }
-        let ClientMsg::Started { pid } = *m else {
+        let ClientMsg::Started { pid, .. } = *m else {
             return slot.on_frame(m);
         };
         let watching = slot.started(pid);

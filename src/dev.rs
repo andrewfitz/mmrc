@@ -14,7 +14,14 @@
 //!
 //! The compiler is the project's own. A stable rustc has the threads behind an unstable flag,
 //! which only `RUSTC_BOOTSTRAP` opens; with it goes `-Zallow-features=`, so the compiler
-//! refuses unstable features as before. The output doesn't depend on the number of threads.
+//! refuses unstable features as before.
+//!
+//! Several threads number what they find in the order they find it, so two such compiles of one
+//! crate can differ in their metadata, and in the crate's hash with it: each is a good compile,
+//! but what was built against one doesn't fit the other. One thread writes the same every time.
+//! So whoever is given a crate's metadata before its compile is over and safe gets one that can
+//! be written again ([`several_threads`]): a compile that is lost then is done over with one
+//! thread, for the same metadata.
 
 use crate::args::{self, RustcArgs};
 use crate::choices::Choice;
@@ -494,6 +501,22 @@ where
     })
 }
 
+/// Whether a rustc with `args` runs its front end on several threads (mmrc's or the build's
+/// own `-Zthreads`): compiling again may give other metadata, and another crate hash.
+pub fn several_threads<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
+    let mut z = false;
+    let mut last = None;
+    for a in args {
+        let a = a.as_ref().to_str().unwrap_or_default();
+        let opt = if z { Some(a) } else { a.strip_prefix("-Z") };
+        z = !z && a == "-Z";
+        if let Some(n) = opt.and_then(|o| o.strip_prefix("threads=")) {
+            last = Some(n.parse() != Ok(1));
+        }
+    }
+    last == Some(true)
+}
+
 /// The mode of a build with environment `env`, run in `cwd` with target dir `target`, from the
 /// choices in state dir `dir`. A dependency's compile runs in the dependency's own dir, so
 /// cargo's (process `cargo`) counts too.
@@ -763,6 +786,19 @@ mod tests {
         assert_eq!(with_threads(&given, 30), with("-Zthreads=8"));
         // The build's own number is its own.
         assert_eq!(with_threads(&v(&["rustc", "-Zthreads=1"]), 7), None);
+    }
+
+    #[test]
+    fn one_thread_or_several() {
+        assert!(!several_threads(&["a.rs", THREADS]));
+        assert!(!several_threads(&["a.rs"]));
+        assert!(!several_threads(&["-Z", "threads=1"]));
+        assert!(several_threads(&["-Zthreads=8"]));
+        assert!(several_threads(&["-Z", "threads=2", "a.rs"]));
+        // As many as there are cores.
+        assert!(several_threads(&["-Zthreads=0"]));
+        // rustc takes the last.
+        assert!(!several_threads(&["-Zthreads=8", "-Zthreads=1"]));
     }
 
     /// Off and on again keeps the settings.
