@@ -1326,6 +1326,8 @@ impl Conn {
     /// the last notice's figures), counted as sent. Then no more notices, as
     /// `wait_on(None)`.
     pub(crate) fn close_wait(&self, last: WaitState) {
+        // A notice the timer is writing right now counts as sent once it has the stream no more.
+        drop(lock(&self.out.inner.stream));
         let closing = {
             let g = self.out.inner.state();
             g.notices.as_ref().and_then(|n| {

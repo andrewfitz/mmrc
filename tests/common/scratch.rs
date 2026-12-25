@@ -19,12 +19,20 @@ impl Scratch {
         });
         let prefix = format!("{prefix}-{}-", std::process::id());
         let mut b = tempfile::Builder::new();
-        Scratch(b.prefix(&prefix).rand_bytes(LETTERS).tempdir().unwrap())
+        b.prefix(&prefix).rand_bytes(LETTERS);
+        Scratch(b.tempdir_in(temp_dir()).unwrap())
     }
 
     pub fn path(&self) -> &Path {
         self.0.path()
     }
+}
+
+/// The system's temp dir by its real path: macOS names it through a link, Windows sometimes by
+/// a short (8.3) name, and the tests compare paths with those a program tells.
+pub fn temp_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir();
+    mmrc::sys::fs::simplified(&dir.canonicalize().unwrap_or(dir))
 }
 
 const LETTERS: usize = 3;

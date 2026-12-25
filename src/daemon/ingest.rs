@@ -1589,6 +1589,8 @@ mod tests {
     fn compile_lib(td: &Path, src: &str) -> Compiled {
         use crate::config::{Config, Paths};
         use crate::daemon::server::Options;
+        // Cargo's working dir is a real path; macOS's temp dir is reached through a link.
+        let td = &crate::sys::fs::simplified(&td.canonicalize().unwrap());
         let paths = Paths {
             dir: td.join("state"),
             socket: td.join("state/d.sock"),

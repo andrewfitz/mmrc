@@ -644,6 +644,7 @@ pub fn run_build_script(real: &Path, args: &[OsString]) -> i32 {
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
+    crate::wrapper::home::enter_real(&env);
     // SAFETY: as above.
     unsafe { crate::wrapper::home::apply(crate::wrapper::home::script_vars(&env)) };
     if admit::disabled() {

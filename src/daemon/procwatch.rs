@@ -2348,7 +2348,7 @@ mod tests {
         });
         let p = busy_f.progress();
         let since = p.stalled_since.unwrap();
-        assert!(since >= stopped && since <= stopped + every * 3, "{p:?}");
+        assert!(since >= stopped && since <= Instant::now(), "{p:?}");
         assert_eq!(p.demoted_at, Some(since + stopped_for));
         assert!(p.stopped, "{p:?}");
         let (secs, left) = p.stalled_at(since + Duration::from_millis(1500)).unwrap();

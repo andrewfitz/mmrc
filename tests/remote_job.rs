@@ -968,6 +968,7 @@ fn a_job_sent_again_does_not_wait_for_its_dead_session() {
     let took = began.elapsed();
     silent.join().unwrap();
     assert_eq!(redial.redialed, 1);
+    eprintln!("{} after {took:?}", res.word());
     outputs(res);
     assert!(took < Duration::from_secs(90), "{took:?}");
 }
@@ -1927,7 +1928,15 @@ fn registry_args(r: &Rig, pkg: &Path, env: &[(String, String)]) -> Vec<String> {
 /// A registry-style package `reg-1.0.0` under `home` (a `CARGO_HOME`, or any dir), with a
 /// warning to compare and a `file!()` of its root.
 fn registry_package(home: &Path) -> PathBuf {
-    let pkg = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/reg-1.0.0");
+    // Part by part: cargo names it with the system's own separator only.
+    let pkg = [
+        "registry",
+        "src",
+        "index.crates.io-1949cf8c6b5b557f",
+        "reg-1.0.0",
+    ]
+    .iter()
+    .fold(home.to_path_buf(), |p, part| p.join(part));
     std::fs::create_dir_all(pkg.join("src")).unwrap();
     std::fs::write(
         pkg.join("src/lib.rs"),

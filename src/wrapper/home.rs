@@ -90,6 +90,17 @@ pub(crate) fn script_vars(env: &[(String, String)]) -> Vars {
     Homes::of(env).map_or_else(Vec::new, |h| place_vars(&h, env))
 }
 
+/// Go to the real place of the current dir if it is in the package of `env` under a slot's
+/// `CARGO_HOME` link. Cargo starts a package's compiles and build script in its dir. Unix names
+/// that dir by its real path whatever led there; Windows by the link, which the key and the
+/// outputs then had. Called before [`apply`] changes what `env` was read from.
+pub(crate) fn enter_real(env: &[(String, String)]) {
+    let real = Homes::of(env).and_then(|h| h.in_real(&std::env::current_dir().ok()?));
+    if let Some(dir) = real {
+        let _ = std::env::set_current_dir(dir);
+    }
+}
+
 /// [`PLACE_VARS`] of `env` under the real `CARGO_HOME`.
 fn place_vars(homes: &Homes, env: &[(String, String)]) -> Vars {
     PLACE_VARS
@@ -112,15 +123,20 @@ fn script_values(homes: &Homes, env: &[(String, String)]) -> Vars {
     }) else {
         return Vec::new();
     };
-    let slash = format!("{dir}/");
+    let moved = |v: &str| {
+        if v == dir {
+            return real.clone();
+        }
+        // Windows takes `/` too.
+        (['/', std::path::MAIN_SEPARATOR].into_iter()).fold(v.to_string(), |v, sep| {
+            v.replace(&format!("{dir}{sep}"), &format!("{real}{sep}"))
+        })
+    };
     env.iter()
-        .filter(|(k, v)| !PLACE_VARS.contains(&k.as_str()) && (v == dir || v.contains(&slash)))
-        .map(|(k, v)| {
-            let v = match v == dir {
-                true => real.clone(),
-                false => v.replace(&slash, &format!("{real}/")),
-            };
-            (k.clone(), Some(OsString::from(v)))
+        .filter(|(k, _)| !PLACE_VARS.contains(&k.as_str()))
+        .filter_map(|(k, v)| {
+            let to = moved(v);
+            (to != *v).then(|| (k.clone(), Some(OsString::from(to))))
         })
         .collect()
 }
@@ -141,24 +157,32 @@ pub(crate) unsafe fn apply(vars: Vars) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::fs::symlink;
 
     /// A real `CARGO_HOME` with a package in it, and a slot's link to an overlay that links the
     /// package: (temp dir, link, real, package dir relative to either).
     fn slot() -> (tempfile::TempDir, PathBuf, PathBuf, &'static str) {
         let td = tempfile::tempdir().unwrap();
-        let (real, overlay) = (td.path().join("home/.cargo"), td.path().join("overlay"));
-        let rel = "registry/src/idx/reg-1.0.0";
+        let (real, overlay) = (
+            td.path().join("home").join(".cargo"),
+            td.path().join("overlay"),
+        );
+        let rel = if cfg!(windows) {
+            r"registry\src\idx\reg-1.0.0"
+        } else {
+            "registry/src/idx/reg-1.0.0"
+        };
         std::fs::create_dir_all(real.join(rel).join("src")).unwrap();
         std::fs::write(real.join(rel).join("src/lib.rs"), "").unwrap();
         std::fs::write(real.join(rel).join("Cargo.toml"), "").unwrap();
         std::fs::create_dir_all(overlay.join(rel).parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(real.join(rel), overlay.join(rel)).unwrap();
-        let link = td.path().join("pool/slot-1.cargo-home");
+        symlink(real.join(rel), overlay.join(rel)).unwrap();
+        let link = td.path().join("pool").join("slot-1.cargo-home");
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&overlay, &link).unwrap();
+        symlink(&overlay, &link).unwrap();
         (td, link, real, rel)
     }
 
@@ -226,6 +250,7 @@ mod tests {
         let url = |home: &Path| format!("file://{}/src/images", s(&home.join(rel)));
         let beside = format!("{}-x/a", s(&link.join(rel)));
         env.push(("DOCS".into(), url(&link)));
+        env.push(("INCLUDE".into(), s(&link.join(rel).join("include"))));
         env.push(("ROOT".into(), s(&link.join(rel))));
         env.push(("BESIDE".into(), beside));
         let lib = os(&[s(&link.join(rel).join("src/lib.rs"))]);
@@ -235,6 +260,7 @@ mod tests {
             Some(v.1.clone()?.into_string().unwrap())
         };
         assert_eq!(of("DOCS"), Some(url(&real)));
+        assert_eq!(of("INCLUDE"), Some(s(&real.join(rel).join("include"))));
         assert_eq!(of("ROOT"), Some(s(&real.join(rel))));
         assert_eq!(of("BESIDE"), None);
     }
@@ -261,7 +287,11 @@ mod tests {
         assert!(odd(s(&link.join("registry/src/idx/gone-1.0.0/lib.rs"))));
 
         let at = link.canonicalize().unwrap().join(rel);
-        std::fs::remove_file(&at).unwrap();
+        if cfg!(windows) {
+            std::fs::remove_dir(&at).unwrap();
+        } else {
+            std::fs::remove_file(&at).unwrap();
+        }
         std::fs::create_dir_all(at.join("src")).unwrap();
         std::fs::write(at.join("src/lib.rs"), "").unwrap();
         assert!(plain_compile(&lib, &linked).is_none());

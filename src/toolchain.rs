@@ -412,8 +412,15 @@ impl std::fmt::Display for ToolchainOrigin {
 /// rustup's `settings.toml`.
 fn is_rustup_home(dir: &Path) -> bool {
     dir.file_name().is_some_and(|n| n == ".rustup")
-        || std::env::var_os("RUSTUP_HOME").is_some_and(|h| !h.is_empty() && Path::new(&h) == dir)
+        || std::env::var_os("RUSTUP_HOME").is_some_and(|h| same_dir(Path::new(&h), dir))
         || dir.join("settings.toml").is_file()
+}
+
+/// Whether `a`, as a variable names it, is `b`, also through links (a rustc tells its sysroot
+/// by its real path).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().ok();
+    !a.as_os_str().is_empty() && (a == b || real(a).is_some_and(|a| Some(a) == real(b)))
 }
 
 /// The origin of a toolchain installed at `root`, if `root` is a keg or a rustup toolchain.
@@ -3941,6 +3948,18 @@ fi
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_rustup_home_is_known_through_a_link() {
+        let td = tempfile::tempdir().unwrap();
+        let (home, link) = (td.path().join("home"), td.path().join("link"));
+        std::fs::create_dir(&home).unwrap();
+        crate::sys::fs::symlink(&home, &link).unwrap();
+        assert!(same_dir(&link, &home) && same_dir(&home, &home));
+        assert!(!same_dir(td.path(), &home) && !same_dir(Path::new(""), &home));
+        let gone = td.path().join("gone");
+        assert!(same_dir(&gone, &gone) && !same_dir(&gone, &home));
+    }
+
     #[test]
     fn origin_of_synthetic_paths() {
         let o = |s: &str| origin_at(&Path::new(s).join("bin/rustc"), Path::new(s));

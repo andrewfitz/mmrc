@@ -247,8 +247,10 @@ pub fn main(argv: Vec<OsString>) -> i32 {
         return exec_rustc(&argv);
     }
     let mut argv = argv;
-    if let Some((args, vars)) = home::plain_compile(&argv[ntools..], &utf8_env()) {
+    let env = utf8_env();
+    if let Some((args, vars)) = home::plain_compile(&argv[ntools..], &env) {
         argv.splice(ntools.., args);
+        home::enter_real(&env);
         // SAFETY: called first thing in `main`, before this process starts any thread.
         unsafe { home::apply(vars) };
     }

@@ -201,7 +201,9 @@ struct World {
 
 impl World {
     fn new(kind: LocalRustc) -> World {
-        let td = tempfile::Builder::new().prefix("rfs").tempdir().unwrap();
+        let td = (tempfile::Builder::new().prefix("rfs"))
+            .tempdir_in(common::scratch::temp_dir())
+            .unwrap();
         let t = td.path();
         let r = real();
         let sysroot = match kind {
@@ -1404,8 +1406,12 @@ fn setup_writes_no_runner_or_rustdoc() {
     let o = run(&mut w.mmrc_bin(&bin, &["setup", "--yes"]), "");
     assert_eq!(o.status.code(), Some(0), "{}", shown(&o));
     let after = std::fs::read_to_string(w.cargo_config()).unwrap();
+    // The keys, not the text: a path may name a user called `runner`.
+    let keys: Vec<&str> = (after.lines())
+        .filter_map(|l| Some(l.split_once('=')?.0.trim()))
+        .collect();
     assert!(
-        !after.contains("runner") && !after.contains("rustdoc"),
+        !keys.iter().any(|k| ["runner", "rustdoc"].contains(k)),
         "{after}"
     );
     let link = w.home().join(".mmrc/bin").join(exe("mmrc-rustdoc"));

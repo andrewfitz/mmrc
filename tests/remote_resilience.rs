@@ -154,13 +154,21 @@ impl TwoWays {
     }
 
     /// The client's one connected peer, asked for the blobs' entries: it serves pulls of the
-    /// blobs they name.
+    /// blobs they name. One whose session ends as it is asked is asked again on its next.
     fn peer(&self) -> PeerHandle {
-        let h = connected(self.st());
-        for (d, _) in &self.blobs {
-            assert!(h.get(d).unwrap().is_some());
-        }
-        h
+        wait_for("the blobs' entries", || {
+            let h = connected(self.st());
+            for (d, _) in &self.blobs {
+                match h.get(d) {
+                    Ok(e) => assert!(e.is_some()),
+                    Err(_) => {
+                        eprintln!("the session ended as it was asked: {:?}", self.paths());
+                        return None;
+                    }
+                }
+            }
+            Some(h)
+        })
     }
 }
 

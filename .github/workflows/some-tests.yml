@@ -1,0 +1,68 @@
+# A few tests on one system, started by hand:
+#   gh workflow run some-tests.yml -f os=windows-latest -f tests="--test local e2e::overlay_"
+name: Some tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: The system to run them on
+        type: choice
+        options: [ubuntu-latest, macos-latest, windows-latest]
+        default: windows-latest
+      tests:
+        description: The arguments of cargo test (a target, then name filters)
+        required: true
+      times:
+        description: How many times to run them
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ inputs.tests }} (${{ inputs.os }})
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          cache-on-failure: true
+      - name: this machine's limits
+        shell: bash
+        run: |
+          ulimit -a
+          if [ "$RUNNER_OS" = macOS ]; then
+            sysctl hw.ncpu hw.memsize kern.num_taskthreads kern.num_threads kern.maxprocperuid
+          fi
+      - shell: bash
+        run: |
+          failed=0
+          read -r -a args <<< "$TESTS"
+          target=(); names=()
+          while [ ${#args[@]} -gt 0 ]; do
+            case "${args[0]}" in
+              --test) target+=("${args[0]}" "${args[1]}"); args=("${args[@]:2}") ;;
+              -*) target+=("${args[0]}"); args=("${args[@]:1}") ;;
+              *) names+=("${args[0]}"); args=("${args[@]:1}") ;;
+            esac
+          done
+          for _ in $(seq "$TIMES"); do
+            cargo test --locked --features test-hooks "${target[@]}" -- --nocapture "${names[@]}" || failed=1
+          done
+          exit $failed
+        env:
+          TESTS: ${{ inputs.tests }}
+          TIMES: ${{ inputs.times }}
+          RUST_BACKTRACE: "1"
+          # As in ci.yml.
+          TEMP: ${{ runner.os == 'Windows' && 'C:\Users\runneradmin\AppData\Local\Temp' || '' }}
+          TMP: ${{ runner.os == 'Windows' && 'C:\Users\runneradmin\AppData\Local\Temp' || '' }}
