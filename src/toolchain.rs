@@ -1284,8 +1284,8 @@ fn hash_named(
 
 /// What a toolchain's source trees add to its identity: nothing ([`SRC_REMAPPED`]) for a rustc
 /// with a commit hash, whose trees the wrapper always remaps to `/rustc/<hash>` and
-/// `/rustc-dev/<hash>`: then rustc writes the same libraries, binaries, debuginfo and
-/// diagnostics with or without them. Without a hash nothing remaps them, so their contents
+/// `/rustc-dev/<hash>`: then rustc writes the same code, debuginfo and diagnostics with or
+/// without them (the crate hash may differ: [`crate::key::Srcs`]). Without a hash nothing remaps them, so their contents
 /// ([`src_digest`]) count: `digest` reads them, thousands of files, only then.
 fn src_identity(
     commit: &str,

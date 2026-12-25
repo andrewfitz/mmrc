@@ -2773,7 +2773,7 @@ impl Handler<'_> {
                         // Followers get one only this compile can write with the rest, at its
                         // end: should it be lost, theirs would not be written again.
                         if !threaded {
-                            flight.set_rmeta(rmeta);
+                            flight.set_rmeta(rmeta, crate::key::srcs_of(&unit.args.argv));
                             tracing::debug!(
                                 target_dir = ?unit.roots.target,
                                 "leader: rmeta published"
@@ -4276,7 +4276,8 @@ impl RemoteSink for RemoteLead<'_> {
                 self.conn.send(&ServerMsg::Stderr(line.clone()))?;
             }
             let line = self.stderr[i].clone();
-            self.flight.set_rmeta(path.to_path_buf());
+            let srcs = crate::key::srcs_of(&self.unit.args.argv);
+            self.flight.set_rmeta(path.to_path_buf(), srcs);
             self.flight.push_stderr(line.clone());
             self.conn.send(&ServerMsg::Stderr(line))?;
             self.sent = i + 1;

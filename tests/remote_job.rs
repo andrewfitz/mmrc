@@ -489,6 +489,28 @@ fn remote_compile_equivalent_to_local() {
     assert_same_streams(&sink.lines, &out.stdout, &out.stderr);
 }
 
+/// A peer whose toolchain has other std sources than the client's writes another crate hash than
+/// the client would: its rmeta comes with the rest, not ahead of it.
+#[test]
+fn an_rmeta_of_other_std_sources_comes_with_the_rest() {
+    let r = Rig::new();
+    let args = r.lib_args();
+    let mut p = r.prepare(&args, None);
+    let rust_src = r.tc.sysroot.join("lib/rustlib/src/rust");
+    if rust_src.is_dir() {
+        p.spec.args.remove(0);
+    } else {
+        let to = format!("--remap-path-prefix={}=/rustc/abc123", s(&rust_src));
+        p.spec.args.insert(0, to);
+    }
+    let mut sink = Sink::default();
+    r.restore(&outputs(r.run(&p, &mut sink)));
+    assert_eq!(sink.rmetas.len(), 0, "sent ahead");
+    for name in ["libfoo-abc.rlib", "libfoo-abc.rmeta", "foo-abc.d"] {
+        assert!(r.deps().join(name).is_file(), "{name}");
+    }
+}
+
 /// A job whose inputs and outputs move at each level (raw, zstd 1, 3, 6, 9) gives the same
 /// outputs, byte for byte, and the same streamed rmeta; above raw the outputs cross in fewer
 /// bytes than their plaintext.

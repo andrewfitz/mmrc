@@ -1649,8 +1649,9 @@ pub fn prekey_at(
         .take_while(|f| matches!(f, ArgField::SysrootRemap(..)))
         .count();
     // A source dir the wrapper remaps to the toolchain's own commit (a real dir, no link)
-    // keys as an absent one: rustc writes the same bytes and diagnostics either way
-    // ([`crate::toolchain::src_identity`]). Any other state is keyed as it is.
+    // keys as an absent one: rustc writes the same code and diagnostics either way
+    // ([`crate::toolchain::src_identity`]; for the crate hash see [`Srcs`]). Any other state is
+    // keyed as it is.
     let neutral: Vec<&str> = SYSROOT_SRCS
         .iter()
         .filter(|src| {
@@ -1965,6 +1966,38 @@ impl SysrootSrc {
             .strip_prefix(self.to)?;
         crate::toolchain::is_commit_hash(hash).then_some(hash)
     }
+}
+
+/// Which [`SYSROOT_SRCS`] dirs a toolchain has. rustc looks std's sources up in them, and a
+/// crate that uses a std macro gets another crate hash where they are than where they aren't,
+/// remapped or not: both are good compiles of it and share a key, but what was built against
+/// one doesn't fit the other.
+pub type Srcs = [bool; 2];
+
+/// The [`Srcs`] of the toolchain at `sysroot`.
+pub fn srcs_at(sysroot: &Path) -> Srcs {
+    SYSROOT_SRCS
+        .each_ref()
+        .map(|s| sysroot.join(s.dir).is_dir())
+}
+
+/// The [`Srcs`] of the toolchain that the wrapper made `args` for, by the remaps it put first.
+pub fn srcs_of(args: &[String]) -> Srcs {
+    let mut left = args.iter();
+    let mut next = left.next();
+    SYSROOT_SRCS.each_ref().map(|s| {
+        let found = next
+            .and_then(|a| a.strip_prefix("--remap-path-prefix="))
+            .and_then(|v| v.rsplit_once('='))
+            .is_some_and(|(from, to)| {
+                (from.strip_suffix(s.dir)).is_some_and(|h| h.ends_with(['/', '\\']))
+                    && (to.strip_prefix(s.to)).is_some_and(crate::toolchain::is_commit_hash)
+            });
+        if found {
+            next = left.next();
+        }
+        found
+    })
 }
 
 /// How [`prekey`] hashes one argv entry.
@@ -3456,6 +3489,41 @@ mod tests {
             commit: String::new(),
             sysroot: root.join("sysroot"),
         }
+    }
+
+    /// The sources a toolchain has are read alike from its dirs and from the arguments the
+    /// wrapper made for it, on this machine or another; a remap of the user's is none.
+    #[test]
+    fn srcs_of_a_toolchain_and_of_its_arguments() {
+        let td = tempfile::tempdir().unwrap();
+        let args = |a: &[&str]| -> Vec<String> { a.iter().map(|x| x.to_string()).collect() };
+        for srcs in [[false; 2], [true, false], [false, true], [true; 2]] {
+            let sysroot = td.path().join(format!("{srcs:?}"));
+            fs::create_dir_all(&sysroot).unwrap();
+            let mut v = Vec::new();
+            for (src, _) in SYSROOT_SRCS.iter().zip(srcs).filter(|(_, has)| *has) {
+                let dir = sysroot.join(src.dir);
+                fs::create_dir_all(&dir).unwrap();
+                v.push(format!("--remap-path-prefix={}={}abc123", s(&dir), src.to));
+            }
+            v.extend(args(&["--remap-path-prefix=/w=/mmrc-src", "src/lib.rs"]));
+            assert_eq!(srcs_at(&sysroot), srcs);
+            assert_eq!(srcs_of(&v), srcs, "{v:?}");
+        }
+        let windows = r"--remap-path-prefix=C:\t\lib/rustlib/src/rust=/rustc/abc123";
+        assert_eq!(srcs_of(&args(&[windows])), [true, false]);
+        for other in [
+            "--remap-path-prefix=/t/lib/rustlib/src/rust=/mine",
+            "--remap-path-prefix=/t/mylib/rustlib/src/rust=/rustc/abc123",
+            "--crate-name",
+        ] {
+            assert_eq!(srcs_of(&args(&[other])), [false; 2], "{other}");
+        }
+        let later = args(&[
+            "--crate-name",
+            "--remap-path-prefix=/t/lib/rustlib/src/rust=/rustc/a",
+        ]);
+        assert_eq!(srcs_of(&later), [false; 2], "not the wrapper's place");
     }
 
     /// Link facts pinned to one SDK and OS build (no host tools run).

@@ -9,6 +9,7 @@ use crate::daemon::listen::Arrival;
 use crate::daemon::slots::Admission;
 use crate::daemon::state::State;
 use crate::depinfo::DepInfo;
+use crate::key::Srcs;
 use crate::net::identity::PublicKey;
 use crate::protocol::read_frame_bounded;
 use crate::remote::basis::StoreBases;
@@ -1099,7 +1100,7 @@ fn has(state: &State, msg: &PeerMsg) -> (bool, Option<Digest>) {
             fingerprint,
             toolchain,
             ..
-        } => match find_tools(&state.tcs, fingerprint, toolchain) {
+        } => match find_tools(&state.tcs, fingerprint, toolchain, None) {
             Some((_, tc)) => (true, Some(tc.link_tools)),
             None => (false, None),
         },
@@ -1110,7 +1111,7 @@ fn has(state: &State, msg: &PeerMsg) -> (bool, Option<Digest>) {
             identity,
             ..
         } => (
-            find_target_tools(state, toolchain, *clippy, target, identity).is_some(),
+            find_target_tools(state, toolchain, *clippy, target, identity, None).is_some(),
             None,
         ),
         _ => (false, None),
@@ -1125,7 +1126,7 @@ fn warm_target_cfg(state: &State, msg: &PeerMsg) {
             fingerprint,
             toolchain,
             ..
-        } => (find_tools(&state.tcs, fingerprint, toolchain), None),
+        } => (find_tools(&state.tcs, fingerprint, toolchain, None), None),
         PeerMsg::HasTarget {
             toolchain,
             clippy,
@@ -1133,7 +1134,7 @@ fn warm_target_cfg(state: &State, msg: &PeerMsg) {
             identity,
             ..
         } => (
-            find_target_tools(state, toolchain, *clippy, target, identity),
+            find_target_tools(state, toolchain, *clippy, target, identity, None),
             Some(target.clone()),
         ),
         _ => return,
@@ -1171,14 +1172,15 @@ fn entry(state: &State, key: &Digest) -> Option<Entry> {
 /// The tools of a local toolchain whose fingerprint is `fp`, as the client keyed them:
 /// `[rustc]`, or `[clippy-driver, rustc]` for a clippy fingerprint, and that
 /// toolchain. Only candidates whose `-vV` identity is `id` are fingerprinted, lazily and
-/// memoized by `tcs`; the first match in listing order wins. The one lookup for both
-/// `HasToolchain` and a job.
+/// memoized by `tcs`; the first match in listing order wins, one with the std sources `like`
+/// (a job's client's) before any other. The one lookup for both `HasToolchain` and a job.
 pub fn find_tools(
     tcs: &ToolchainCache,
     fp: &Digest,
     id: &ToolchainId,
+    like: Option<Srcs>,
 ) -> Option<(Vec<PathBuf>, Arc<Toolchain>)> {
-    find_tools_in(&crate::setup::local_toolchains(), tcs, fp, id)
+    find_tools_in(&crate::setup::local_toolchains(), tcs, fp, id, like)
 }
 
 /// [`find_tools`] among the listing `list`. Each candidate runs with only `HOME`, in it. The
@@ -1188,9 +1190,11 @@ pub(crate) fn find_tools_in(
     tcs: &ToolchainCache,
     fp: &Digest,
     id: &ToolchainId,
+    like: Option<Srcs>,
 ) -> Option<(Vec<PathBuf>, Arc<Toolchain>)> {
     let home = crate::fsutil::home_dir();
     let env = [("HOME".to_string(), home.display().to_string())];
+    let mut other = None;
     for (_, rustc) in list.iter().filter(|(info, _)| info.id == *id) {
         let clippy = rustc.with_file_name(crate::sys::fs::exe_name("clippy-driver"));
         let with_clippy = clippy.is_file().then(|| vec![clippy, rustc.clone()]);
@@ -1201,11 +1205,19 @@ pub(crate) fn find_tools_in(
             if let Ok(tc) = tcs.get(&tools, &env, &home)
                 && tc.fingerprint == *fp
             {
-                return Some((tools, tc));
+                if is_like(&tc, like) {
+                    return Some((tools, tc));
+                }
+                other.get_or_insert((tools, tc));
             }
         }
     }
-    None
+    other
+}
+
+/// Whether `tc` has the std sources `like`, if any are asked for.
+fn is_like(tc: &Toolchain, like: Option<Srcs>) -> bool {
+    like.is_none_or(|l| crate::key::srcs_at(&tc.sysroot) == l)
 }
 
 /// The tools of a local rustup toolchain, of whatever host, that compile for `target` as the
@@ -1219,21 +1231,24 @@ pub fn find_target_tools(
     clippy: bool,
     target: &str,
     identity: &Digest,
+    like: Option<Srcs>,
 ) -> Option<(Vec<PathBuf>, Arc<Toolchain>)> {
     let list = crate::setup::local_toolchains();
-    find_target_tools_in(&list, &state.tcs, &state.hc, id, clippy, target, identity)
+    let ids = (target, identity);
+    find_target_tools_in(&list, &state.tcs, &state.hc, id, clippy, ids, like)
 }
 
 /// [`find_target_tools`] among the listing `list`. Each candidate runs with only `HOME`, in
-/// it; the first match in listing order wins.
+/// it; the first match in listing order wins, one with the std sources `like` before any other.
+/// `(target, identity)` as there.
 pub(crate) fn find_target_tools_in(
     list: &[(ToolchainInfo, PathBuf)],
     tcs: &ToolchainCache,
     hc: &crate::hashcache::HashCache,
     id: &ToolchainId,
     clippy: bool,
-    target: &str,
-    identity: &Digest,
+    (target, identity): (&str, &Digest),
+    like: Option<Srcs>,
 ) -> Option<(Vec<PathBuf>, Arc<Toolchain>)> {
     if !crate::toolchain::is_commit_hash(&id.commit) {
         return None;
@@ -1245,6 +1260,7 @@ pub(crate) fn find_target_tools_in(
             && info.id.commit == id.commit
             && matches!(info.origin, ToolchainOrigin::Rustup { .. })
     };
+    let mut other = None;
     for (_, rustc) in list.iter().filter(|(info, _)| same(info)) {
         let tools = if clippy {
             let driver = rustc.with_file_name(crate::sys::fs::exe_name("clippy-driver"));
@@ -1263,10 +1279,13 @@ pub(crate) fn find_target_tools_in(
             .flatten()
             == Some(*identity)
         {
-            return Some((tools, tc));
+            if is_like(&tc, like) {
+                return Some((tools, tc));
+            }
+            other.get_or_insert((tools, tc));
         }
     }
-    None
+    other
 }
 
 /// A pull session: for each `Pull`, stream the blobs asked for that entries `client` got here
@@ -2026,13 +2045,18 @@ mod tests {
         assert_ne!(plain.fingerprint, clippy.fingerprint);
 
         let peer = ToolchainCache::new();
-        let found = find_tools_in(&list, &peer, &clippy.fingerprint, &id).expect("the clippy set");
+        let found =
+            find_tools_in(&list, &peer, &clippy.fingerprint, &id, None).expect("the clippy set");
         assert_eq!(found.0, [driver, rustc.clone()]);
         assert_eq!(found.1.fingerprint, clippy.fingerprint);
         assert_eq!(found.1.sysroot, plain.sysroot, "the job's sysroot");
-        let found = find_tools_in(&list, &peer, &plain.fingerprint, &id).expect("the plain set");
+        let found =
+            find_tools_in(&list, &peer, &plain.fingerprint, &id, None).expect("the plain set");
         assert_eq!(found.0, [rustc]);
-        assert!(find_tools_in(&list, &peer, &[0; 32], &id).is_none());
+        assert!(find_tools_in(&list, &peer, &[0; 32], &id, None).is_none());
+        // Without the client's std sources it is still found.
+        let like = Some([true, false]);
+        assert!(find_tools_in(&list, &peer, &plain.fingerprint, &id, like).is_some());
     }
 
     /// A rustup toolchain of another host with the client's release, commit and std for a
@@ -2089,7 +2113,15 @@ mod tests {
         };
         let peer = ToolchainCache::new();
         let find = |list: &[(ToolchainInfo, PathBuf)]| {
-            find_target_tools_in(list, &peer, &hc, &tc.id(), false, "target-a", &identity)
+            find_target_tools_in(
+                list,
+                &peer,
+                &hc,
+                &tc.id(),
+                false,
+                ("target-a", &identity),
+                None,
+            )
         };
         let same = make("same", "host-b", "abc", Some(b"std1"));
         let found = find(&[listed(same.clone(), rustup("1.0.0-host-b"))]).expect("the same tools");
@@ -2101,6 +2133,24 @@ mod tests {
             find(&[listed(same.clone(), ToolchainOrigin::Other)]).is_none(),
             "not rustup's"
         );
+        // Of two, the one with the client's std sources, wherever it is listed.
+        let with_src = make("with-src", "host-b", "abc", Some(b"std1"));
+        let src = fake.path().join("with-src/lib/rustlib/src/rust");
+        std::fs::create_dir_all(src).unwrap();
+        let both = [
+            listed(same.clone(), rustup("1.0.0-host-b")),
+            listed(with_src.clone(), rustup("stable-host-b")),
+        ];
+        for (like, tool) in [
+            (None, &same),
+            (Some([false; 2]), &same),
+            (Some([true, false]), &with_src),
+            (Some([true; 2]), &same),
+        ] {
+            let ids = ("target-a", &identity);
+            let found = find_target_tools_in(&both, &peer, &hc, &tc.id(), false, ids, like);
+            assert_eq!(found.unwrap().0, std::slice::from_ref(tool), "{like:?}");
+        }
         let other_std = make("other-std", "host-b", "abc", Some(b"std2"));
         assert!(find(&[listed(other_std, rustup("a"))]).is_none());
         let no_std = make("no-std", "host-b", "abc", None);
@@ -2114,8 +2164,8 @@ mod tests {
             &hc,
             &tc.id(),
             true,
-            "target-a",
-            &identity,
+            ("target-a", &identity),
+            None,
         );
         assert!(clippy.is_none());
     }

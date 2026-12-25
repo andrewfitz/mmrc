@@ -382,9 +382,16 @@ impl Handler<'_> {
                     }
                 }
                 Event::Rmeta(path) => {
+                    let view = self.verify(unit, flight);
+                    // This request's rustc could not write that one again, should the leader be
+                    // lost: it comes with the rest, once the leader is done.
+                    if view == View::Same
+                        && flight.srcs() != Some(crate::key::srcs_of(&unit.args.argv))
+                    {
+                        continue;
+                    }
                     // Hashed once per flight, by the first follower here.
                     let digest = flight.commit_rmeta(&path);
-                    let view = self.verify(unit, flight);
                     let ok = view == View::Same
                         && digest.is_some()
                         && match carry.rmeta {

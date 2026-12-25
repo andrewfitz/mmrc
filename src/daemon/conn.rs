@@ -2204,6 +2204,11 @@ mod tests {
             matches!(n2.state, WaitState::Queued { position: 1, .. }),
             "{n2:?}"
         );
+        // Counted once written: this thread may have read it first.
+        let until = Instant::now() + Duration::from_secs(60);
+        while sent.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(sent.load(Ordering::SeqCst), 2);
         // The wait is over: heartbeats only, for well past the next notice's time.
         conn.wait_on(None);

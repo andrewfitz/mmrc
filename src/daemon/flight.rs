@@ -100,6 +100,8 @@ pub struct LeaderView {
 struct Inner {
     events: Vec<Event>,
     rmeta: Option<PathBuf>,
+    /// The std sources of the toolchain that wrote it.
+    srcs: Option<crate::key::Srcs>,
     outcome: Option<Outcome>,
     view: Option<LeaderView>,
     /// The leader's rustc exited (code) and when its handler last made progress since.
@@ -196,9 +198,11 @@ impl Flight {
         self.push(Event::Stderr(line));
     }
 
-    pub fn set_rmeta(&self, path: PathBuf) {
+    /// The leader's rmeta is at `path`, written by a toolchain with `srcs`.
+    pub fn set_rmeta(&self, path: PathBuf, srcs: crate::key::Srcs) {
         let mut g = self.lock();
         if g.outcome.is_none() {
+            g.srcs = Some(srcs);
             g.rmeta = Some(path.clone());
             g.events.push(Event::Rmeta(path));
             drop(g);
@@ -409,6 +413,11 @@ impl Flight {
 
     pub fn leader_view(&self) -> Option<LeaderView> {
         self.lock().view.clone()
+    }
+
+    /// The std sources of the toolchain that wrote the leader's rmeta.
+    pub fn srcs(&self) -> Option<crate::key::Srcs> {
+        self.lock().srcs
     }
 
     pub fn rmeta(&self) -> Option<PathBuf> {
@@ -931,7 +940,7 @@ mod tests {
         };
         assert_eq!(flights.list(), vec![(key(1), 1)]);
         let mut cur = f2.subscribe();
-        flight.set_rmeta(PathBuf::from("/x/a.rmeta"));
+        flight.set_rmeta(PathBuf::from("/x/a.rmeta"), [false; 2]);
         let t = std::thread::spawn(move || {
             let mut evs = vec![];
             loop {

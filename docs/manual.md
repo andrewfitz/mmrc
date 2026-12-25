@@ -464,7 +464,11 @@ unit's key names no number, so every machine shares the result. Two compiles wit
 threads can differ in the crate's hash, so where a build goes on with a crate's metadata before
 the crate is finished on another machine, that machine compiles it with one thread: if the
 connection is lost then, this machine writes the same metadata again. Builds that wait for one
-another's compile get a threaded one when it is finished. rustc 1.88 or newer gets them. A stable rustc takes the option only with
+another's compile get a threaded one when it is finished. The same holds between a toolchain
+with the `rust-src` component and one without: they share results, but their crate hashes differ,
+so metadata goes ahead only between machines that both have it or both lack it.
+
+rustc 1.88 or newer gets the threads. A stable rustc takes the option only with
 `RUSTC_BOOTSTRAP=1`, which mmrc sets for the compile, with `-Zallow-features=`: a crate that
 uses `#![feature(…)]` fails as before, with error E0725 for E0554. A build with `-Z` options of
 its own gets no threads. A compiler that crashes with several threads runs again with one.

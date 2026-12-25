@@ -588,13 +588,14 @@ fn serve(
     // One front-end thread where the client's build goes on with the rmeta while the rest is
     // compiled: should this job be lost then, the client writes the same one again
     // (`crate::dev`). (Arguments in a file keep their one, too.)
-    let threaded = if streams_early(&parsed) {
+    let same_srcs = crate::key::srcs_at(&sysroot) == crate::key::srcs_of(&spec.args);
+    let threaded = if same_srcs && streams_early(&parsed) {
         None
     } else {
         crate::dev::with_threads(&args, free)
     };
     let args = threaded.as_ref().unwrap_or(&args);
-    let again = !crate::dev::several_threads(&expand_argfile(args)?);
+    let again = same_srcs && !crate::dev::several_threads(&expand_argfile(args)?);
     let run = rustc_spec(&rustc, clippy, args, &env, &cwd);
     let priority = crate::power::job_priority();
     let mut child = Child::new(
@@ -1263,15 +1264,20 @@ fn accept(
     scratch_root: &Path,
     own_lld: bool,
 ) -> Result<Accepted, Refusal> {
-    // The same lookup as `HasToolchain` (`HasTarget`) answers with.
+    // The same lookup as `HasToolchain` (`HasTarget`) answers with, but that one with the std
+    // sources the client's has is taken first: its rmeta can go ahead (`crate::key::Srcs`).
+    let like = Some(crate::key::srcs_of(&spec.args));
     let found = match &spec.cross {
-        None => crate::remote::server::find_tools(&state.tcs, &spec.toolchain, &spec.toolchain_id),
+        None => {
+            crate::remote::server::find_tools(&state.tcs, &spec.toolchain, &spec.toolchain_id, like)
+        }
         Some(c) => crate::remote::server::find_target_tools(
             state,
             &spec.toolchain_id,
             spec.clippy,
             &c.target,
             &c.identity,
+            like,
         ),
     };
     let Some((tools, tc)) = found else {
