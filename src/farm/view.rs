@@ -179,7 +179,7 @@ pub fn cells(r: &Row, mine: Option<&crate::net::iface::Iface>) -> Vec<String> {
     let slots = if stub {
         NONE.to_string()
     } else {
-        format!("{}/{}", s.slots_in_use, s.slots_total)
+        s.slots_text()
     };
     let mem = match (s.mem_used, s.mem_total) {
         (Some(u), Some(t)) if t > 0 => format!("{}%", u * 100 / t),

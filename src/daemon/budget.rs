@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// The folder takes at most this share of its drive, in percent, unless `storage_share` says
@@ -88,14 +89,19 @@ pub fn short_of_reserve(volume: u64, free: u64) -> Option<u64> {
     (free < pct(LOW_PERCENT)).then(|| pct(RESERVE_PERCENT) - free)
 }
 
+/// What a drive of `volume` bytes with `free` bytes free is short of [`LOW_PERCENT`] free.
+pub fn short_of_low(volume: u64, free: u64) -> u64 {
+    (volume / 100 * LOW_PERCENT).saturating_sub(free)
+}
+
 /// The cap of the store, its own cap `own` and charged `charged` bytes, that frees `short`
 /// bytes: never less than `own / STORE_FLOOR_DIVISOR`.
 pub fn cap_making_room(charged: u64, short: u64, own: u64) -> u64 {
     charged.saturating_sub(short).max(own / STORE_FLOOR_DIVISOR)
 }
 
-/// Superseded units holding less than this of a folder's budget `budget` in a workspace are not
-/// pruned over budget: a prune walks the whole workspace twice, lists all processes three times
+/// Superseded units holding less than this of a folder's budget `budget` in a workspace, and a
+/// workspace that holds less, are left over budget: a prune walks the whole workspace twice, lists all processes three times
 /// and holds cargo's locks meanwhile, so a build starting there waits for it. A tidy pass takes
 /// them in time.
 pub fn prune_least(budget: u64) -> u64 {
@@ -262,6 +268,95 @@ fn still(r: &Read, mtime: SystemTime, now: SystemTime) -> bool {
         && now.duration_since(r.at).is_ok_and(|a| a < REWALK_EVERY)
 }
 
+/// The most threads a measure reads dirs on.
+const WALKERS: usize = 6;
+
+/// What a [`Walk`] read and met.
+#[derive(Debug, Default)]
+struct Found {
+    dirs: HashMap<PathBuf, Read>,
+    seen: HashSet<PathBuf>,
+    read: u64,
+}
+
+/// A walk at `now`, given what earlier ones read.
+struct Walk<'a> {
+    sizer: Sizer,
+    known: &'a HashMap<PathBuf, Read>,
+    now: SystemTime,
+    found: Found,
+}
+
+impl<'a> Walk<'a> {
+    fn new(sizer: Sizer, known: &'a HashMap<PathBuf, Read>, now: SystemTime) -> Walk<'a> {
+        Walk {
+            sizer,
+            known,
+            now,
+            found: Found::default(),
+        }
+    }
+
+    fn bytes_of(&mut self, p: &Path) -> u64 {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => self.dir(p, &m),
+            Ok(m) => (self.sizer)(p, &m).bytes,
+            Err(_) => 0,
+        }
+    }
+
+    fn dir(&mut self, d: &Path, m: &std::fs::Metadata) -> u64 {
+        let now = self.now;
+        self.found.seen.insert(d.to_path_buf());
+        let mtime = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let kept =
+            (self.found.dirs.get(d).or_else(|| self.known.get(d))).filter(|r| still(r, mtime, now));
+        let (files, subdirs) = match kept {
+            Some(r) => (r.files, r.subdirs.clone()),
+            None => {
+                self.found.read += 1;
+                let (mut files, mut shared, mut subdirs) = (0, false, Vec::new());
+                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                    match e.file_type() {
+                        Ok(t) if t.is_dir() => subdirs.push(e.file_name()),
+                        // `DirEntry::metadata` does not follow a symlink.
+                        Ok(_) => {
+                            if let Ok(fm) = e.metadata() {
+                                let c = (self.sizer)(&e.path(), &fm);
+                                files += c.bytes;
+                                shared |= c.shared;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let subdirs: Arc<[OsString]> = subdirs.into();
+                self.found.dirs.insert(
+                    d.to_path_buf(),
+                    Read {
+                        mtime,
+                        at: now,
+                        files,
+                        shared,
+                        subdirs: subdirs.clone(),
+                    },
+                );
+                (files, subdirs)
+            }
+        };
+        let mut total = files;
+        for s in subdirs.iter() {
+            let p = d.join(s);
+            if let Ok(sm) = std::fs::symlink_metadata(&p)
+                && sm.is_dir()
+            {
+                total += self.dir(&p, &sm);
+            }
+        }
+        total
+    }
+}
+
 /// Dir sizes as last measured. Each measure stats every dir, and reads again (lists and stats
 /// its files) only one whose modification time changed, one read within [`READ_SETTLE`] of
 /// its change, one read [`REWALK_EVERY`] ago, and one holding a file that shares blocks with
@@ -299,60 +394,56 @@ impl Sizes {
 
     /// The bytes of `p` at `now`: a file's, or a dir's files' (following no link).
     pub fn bytes_of(&mut self, p: &Path, now: SystemTime) -> u64 {
-        match std::fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => self.dir(p, &m, now),
-            Ok(m) => (self.sizer)(p, &m).bytes,
-            Err(_) => 0,
-        }
+        let mut w = Walk::new(self.sizer, &self.dirs, now);
+        let n = w.bytes_of(p);
+        let found = w.found;
+        self.take(found);
+        n
     }
 
-    fn dir(&mut self, d: &Path, m: &std::fs::Metadata, now: SystemTime) -> u64 {
-        self.seen.insert(d.to_path_buf());
-        let mtime = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let kept = self.dirs.get(d).filter(|r| still(r, mtime, now));
-        let (files, subdirs) = match kept {
-            Some(r) => (r.files, r.subdirs.clone()),
-            None => {
-                self.read += 1;
-                let (mut files, mut shared, mut subdirs) = (0, false, Vec::new());
-                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-                    match e.file_type() {
-                        Ok(t) if t.is_dir() => subdirs.push(e.file_name()),
-                        // `DirEntry::metadata` does not follow a symlink.
-                        Ok(_) => {
-                            if let Ok(fm) = e.metadata() {
-                                let c = (self.sizer)(&e.path(), &fm);
-                                files += c.bytes;
-                                shared |= c.shared;
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-                let subdirs: Arc<[OsString]> = subdirs.into();
-                self.dirs.insert(
-                    d.to_path_buf(),
-                    Read {
-                        mtime,
-                        at: now,
-                        files,
-                        shared,
-                        subdirs: subdirs.clone(),
-                    },
-                );
-                (files, subdirs)
+    fn take(&mut self, f: Found) {
+        self.dirs.extend(f.dirs);
+        self.seen.extend(f.seen);
+        self.read += f.read;
+    }
+
+    /// [`Sizes::bytes_of`] each of `ps`, on several threads: a drive answers many at once, and
+    /// a folder of a hundred build dirs is read for minutes by one.
+    fn bytes_of_all(&mut self, ps: &[PathBuf], now: SystemTime) -> Vec<u64> {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = (cores / 2).clamp(1, WALKERS).min(ps.len().max(1));
+        let next = AtomicUsize::new(0);
+        let (sizer, dirs) = (self.sizer, &self.dirs);
+        let walk = || {
+            let mut w = Walk::new(sizer, dirs, now);
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(p) = ps.get(i) else {
+                    return (out, w.found);
+                };
+                out.push((i, w.bytes_of(p)));
             }
         };
-        let mut total = files;
-        for s in subdirs.iter() {
-            let p = d.join(s);
-            if let Ok(sm) = std::fs::symlink_metadata(&p)
-                && sm.is_dir()
-            {
-                total += self.dir(&p, &sm, now);
+        let parts: Vec<_> = std::thread::scope(|s| {
+            // One that can't be started: the others do its part.
+            let more: Vec<_> = (1..threads)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, walk).ok())
+                .collect();
+            let mine = walk();
+            let others = more
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+            std::iter::once(mine).chain(others).collect()
+        });
+        let mut bytes = vec![0; ps.len()];
+        for (part, found) in parts {
+            for (i, n) in part {
+                bytes[i] = n;
             }
+            self.take(found);
         }
-        total
+        bytes
     }
 
     /// The newest modification time of the dirs below `ws` down to `depth`, trash dirs left
@@ -388,31 +479,28 @@ impl Sizes {
         self.seen.clear();
         self.read = 0;
         let mut m = Measured::default();
+        // Every entry two levels down, and whether its parent is a dir.
+        let mut all: Vec<(PathBuf, bool, bool)> = Vec::new();
         for (part, pool) in [(BUILD, false), (POOLS, true)] {
-            let mut total = 0;
             for a in children(&storage.join(part)) {
-                let real_dir = std::fs::symlink_metadata(&a).is_ok_and(|md| md.is_dir());
-                if !real_dir {
-                    total += self.bytes_of(&a, now);
-                    continue;
-                }
-                for b in children(&a) {
-                    let n = self.bytes_of(&b, now);
-                    total += n;
-                    let dir_of_its_own = std::fs::symlink_metadata(&b).is_ok_and(|md| md.is_dir());
-                    if dir_of_its_own && workspace_of(storage, &b).as_deref() == Some(b.as_path()) {
-                        m.workspaces.push(Workspace {
-                            dir: b,
-                            pool_slot: pool,
-                            bytes: n,
-                        });
-                    }
+                if std::fs::symlink_metadata(&a).is_ok_and(|md| md.is_dir()) {
+                    all.extend(children(&a).into_iter().map(|b| (b, pool, true)));
+                } else {
+                    all.push((a, pool, false));
                 }
             }
-            if pool {
-                m.pools = total;
-            } else {
-                m.build = total;
+        }
+        let paths: Vec<PathBuf> = all.iter().map(|(p, ..)| p.clone()).collect();
+        let bytes = self.bytes_of_all(&paths, now);
+        for ((p, pool, below), n) in all.into_iter().zip(bytes) {
+            *(if pool { &mut m.pools } else { &mut m.build }) += n;
+            let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|md| md.is_dir());
+            if below && is_dir && workspace_of(storage, &p).as_deref() == Some(p.as_path()) {
+                m.workspaces.push(Workspace {
+                    dir: p,
+                    pool_slot: pool,
+                    bytes: n,
+                });
             }
         }
         let seen = std::mem::take(&mut self.seen);
@@ -489,6 +577,25 @@ pub struct Idle {
     /// Idle a shorter while (step 4).
     pub last: Duration,
 }
+
+impl Idle {
+    /// The same on a drive of `volume` bytes with `free` free: once it is nearly full
+    /// ([`short_of_reserve`]), a workspace is reclaimed after a sixth of [`Idle::last`]. What it
+    /// shares with the store is freed only once both let go of it.
+    pub fn on_drive(self, volume: Option<u64>, free: Option<u64>) -> Idle {
+        let short = volume.zip(free).and_then(|(v, f)| short_of_reserve(v, f));
+        match short {
+            Some(_) => Idle {
+                last: self.last / SHORT_IDLE_DIVISOR,
+                ..self
+            },
+            None => self,
+        }
+    }
+}
+
+/// See [`Idle::on_drive`].
+const SHORT_IDLE_DIVISOR: u32 = 6;
 
 /// The order of a pass over budget, as indexes into its candidates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -653,6 +760,24 @@ mod tests {
         assert_eq!(low_water(100 * GIB), 90 * GIB);
         assert_eq!(goal(101, 100), 90);
         assert_eq!(goal(100, 100), 100);
+    }
+
+    /// An hour idle is enough for a workspace to go as the last resort; ten minutes on a drive
+    /// nearly full. The other waits stay, and so do all where the drive can't be read.
+    #[test]
+    fn a_workspace_goes_sooner_from_a_nearly_full_drive() {
+        let idle = Idle {
+            gone: HOUR,
+            stale: 24 * HOUR,
+            last: HOUR,
+        };
+        let tb = 1000 * GIB;
+        assert_eq!(idle.on_drive(Some(tb), Some(100 * GIB)), idle);
+        assert_eq!(idle.on_drive(Some(tb), None), idle);
+        assert_eq!(idle.on_drive(None, Some(0)), idle);
+        let short = idle.on_drive(Some(tb), Some(99 * GIB));
+        assert_eq!(short.last, Duration::from_secs(600));
+        assert_eq!((short.gone, short.stale), (idle.gone, idle.stale));
     }
 
     #[test]

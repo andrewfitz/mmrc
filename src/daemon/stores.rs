@@ -132,6 +132,9 @@ struct Hygiene {
     maintenance: Arc<janitor::Maintenance>,
 }
 
+/// On a nearly full drive, what the stores' blobs share is measured again this often.
+const REMEASURE_EVERY: Duration = Duration::from_secs(3 * 60);
+
 impl Stores {
     /// The stores for `opts` (default root, overrides, hooks) and `cfg` (cap, free-space
     /// floor).
@@ -654,6 +657,28 @@ impl Stores {
         }
     }
 
+    /// Whether the storage folder's drive is nearly full ([`budget::short_of_reserve`]).
+    pub fn drive_is_low(&self) -> bool {
+        let root = &self.default_root;
+        if !self.in_folder(root) || self.hung(root).is_some() || !root.is_dir() {
+            return false;
+        }
+        store::volume_bytes(root)
+            .zip(read_free(&self.hooks, root))
+            .is_some_and(|(v, f)| budget::short_of_reserve(v, f).is_some())
+    }
+
+    /// What the pools' drive is short of [`budget::LOW_PERCENT`] free. In a storage folder its
+    /// budget sees to that instead: 0.
+    fn pools_short(&self) -> u64 {
+        let root = self.cfg().pool_root_dir();
+        if self.in_folder(&root) || !root.is_dir() {
+            return 0;
+        }
+        (store::volume_bytes(&root).zip(read_free(&self.hooks, &root)))
+            .map_or(0, |(v, f)| budget::short_of_low(v, f))
+    }
+
     /// Between budget passes, and after a start before the first has measured the folder: once
     /// the storage folder's drive is nearly full ([`budget::short_of_reserve`]), the stores in
     /// the folder are held to what frees the shortfall, until the next pass. Their blobs'
@@ -679,9 +704,18 @@ impl Stores {
         let own = self.own_cap(root);
         let held = *self.budget_cap.lock().unwrap_or_else(|p| p.into_inner());
         let stores = self.folder_stores();
-        if held.is_some_and(|h| h <= own / budget::STORE_FLOOR_DIVISOR)
-            || stores.iter().any(|s| s.evicting())
-        {
+        if stores.iter().any(|s| s.evicting()) {
+            return false;
+        }
+        if held.is_some_and(|h| h <= own / budget::STORE_FLOOR_DIVISOR) {
+            // Held to the least already; but a target dir deleted since leaves the blobs it
+            // shared to the store alone, which then owes them.
+            for s in stores.iter().filter(|s| s.measured_before(REMEASURE_EVERY)) {
+                s.refresh_charges();
+                if s.over_cap() {
+                    self.evict_in_background(s);
+                }
+            }
             return false;
         }
         for s in &stores {
@@ -894,7 +928,7 @@ impl Stores {
         for s in self.open_stores() {
             self.evict_in_background(&s);
         }
-        match crate::pool::evict_pools(&self.cfg()) {
+        match crate::pool::evict_pools_short(&self.cfg(), self.pools_short()) {
             Ok(0) => {}
             Ok(n) => tracing::info!("pools: freed {n} bytes"),
             Err(e) => tracing::error!("pool eviction failed: {e}"),
@@ -1503,6 +1537,11 @@ mod tests {
         st.stores.evict_now(&s);
         assert!(s.bytes() < held, "{} of {held}", s.bytes());
         assert!(!st.stores.make_room(), "down to the least already");
+        assert!(st.stores.drive_is_low());
+        st.stores
+            .hooks
+            .set_free_bytes(Arc::new(move |_| Some(volume / 2)));
+        assert!(!st.stores.drive_is_low());
     }
 
     /// The bytes copied instead of cloned only grow: a store opened again (its

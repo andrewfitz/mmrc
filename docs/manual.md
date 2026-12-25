@@ -200,7 +200,8 @@ From the top:
 - **Machines:** one row each. The symbol is its health: `●` ok, `◐` serving or sending
   switched off, `▲` a problem, `↑` an older mmrc, `◌` lost or still starting, `↻`
   upgrading, `✕` offline or an upgrade failed (`↑` in its detail as `newer mmrc`: this machine is
-  the one to upgrade). Then its state in words, its OS and CPU, compile SLOTS busy of all, compiles
+  the one to upgrade). Then its state in words, its OS and CPU, compile SLOTS busy of all (`3/12+7`: 7
+  more jobs sent there are moving their files and take no slot yet, or no longer), compiles
   QUEUED there, CPU use (`█` mmrc's compiles, `▒` other programs), GPU use (all programs; `—` where the machine has none or can't say), memory, today's cache HIT rate,
   its NET interface (`Wi-Fi`, `1 GbE`, `10 GbE`, `cable`, `USB 1 GbE`, `vpn` when
   all its peers are reached over one; for a peer the slower end), the LINK from this machine (`direct`, `local`, `vpn`, `routed`), PING (a round trip to it from here: the median of the last 10 seconds', yellow from 200 ms), DISK free on the store's
@@ -1168,7 +1169,8 @@ the GUI don't read login profiles, so they run cargo without the shim (on Window
 **The pool** (`mmrc cargo`, and plain cargo as above): `pool_size` target dirs per checkout,
 more while all are busy ([`mmrc cargo`](#mmrc-cargo)), all together within `pool_max_gb` (by
 default 20% of their volume, at most 200 GiB, least recently used slots first), each reclaimed
-after `pool_idle_days` (7) unused. With a target dir set in a config or variable, `mmrc cargo`
+after `pool_idle_days` (7) unused. While less than 10% of their drive is free, slots not used
+for ten minutes go too, least recently used first. With a target dir set in a config or variable, `mmrc cargo`
 builds there while it is free, and always for `build` and `doc`. A program that a pooled
 `cargo run` starts gets `CARGO_BUILD_BUILD_DIR` set to the slot (unless you set it), so a cargo
 it starts builds there too.
@@ -1232,7 +1234,8 @@ inputs and outputs of their jobs: the next job that needs one is not sent it aga
 **The storage folder's budget** (with a storage folder): its store, pools and build dirs
 together stay within `min(storage_share of the drive, what they hold + free space - 15% of the
 drive)`, at least 5% of the drive. `storage_share` is 50% unless set (5 to 95); the store's part
-never goes above `cache_size_gb` when that is set. A budget pass runs every half hour, in the
+never goes above `cache_size_gb` when that is set. A budget pass runs every half hour (every five
+minutes while less than 10% of the drive is free), in the
 tidy pass, and at start once the store is counted (minutes for a large one; until then
 `mmrc status` shows the part counted so far). Between passes, and before the first, the drive
 is looked at every 30 seconds: with less than 10% of it free, the store gives up its coldest
@@ -1244,7 +1247,8 @@ blocks it does not share with the store). Over budget it frees, down to 90% of t
 2. superseded units (no build of the latest state needs them), least recently used workspace
    first;
 3. the store's coldest entries, its cap lowered down to half of its own;
-4. build dirs and pool slots idle for an hour, least recently used first;
+4. build dirs and pool slots idle for an hour (ten minutes while less than 10% of the drive is
+   free), least recently used first;
 5. more of the store, down to a quarter of its own cap.
 
 A workspace that comes back rebuilds from the store. A running build (its cargo lock, or a pool

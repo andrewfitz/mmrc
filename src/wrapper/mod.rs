@@ -282,6 +282,7 @@ pub fn main(argv: Vec<OsString>) -> i32 {
         fifo_jobserver,
         shown: std::cell::RefCell::new(Shown::default()),
         printed: Printed::new(std::env::current_dir().unwrap_or_default()),
+        answers: std::cell::RefCell::default(),
     };
     replay::compiling(&ctx.paths.dir, ctx.cargo_pid, &ctx.argv[ntools..]);
     let code = ctx.compile(ntools);
@@ -444,6 +445,8 @@ struct Ctx {
     shown: std::cell::RefCell<Shown>,
     /// Every artifact notification printed for this compile, on any path.
     printed: Printed,
+    /// What the daemon answered, in order: for [`Ctx::keep_both`].
+    answers: std::cell::RefCell<Vec<String>>,
 }
 
 /// How one conversation with the daemon ended.
@@ -526,6 +529,7 @@ impl Ctx {
             }
             // Anything else but a heartbeat ends the wait (a `Follow` begins one).
             self.close_wait(&msg, false);
+            self.answered(&msg);
             let next = match msg {
                 Ok(ServerMsg::Queued | ServerMsg::Heartbeat) => continue,
                 Ok(ServerMsg::RunLocal { cache, jobserver }) => {
@@ -592,6 +596,9 @@ impl Ctx {
             None => Cow::Borrowed(&self.argv),
         };
         if let Some(threaded) = crate::dev::with_threads(&argv, free) {
+            self.answers
+                .borrow_mut()
+                .push("with several threads".into());
             let code = run_threaded(&threaded, stream, cache, &self.printed, &env);
             return Next::Exit(code.unwrap_or_else(|| {
                 eprintln!(
@@ -616,11 +623,19 @@ impl Ctx {
     fn same_again(&self, run: impl FnOnce() -> i32) -> i32 {
         let hash = |p: &Path| crate_hash(&self.argv[0], p);
         let before = (self.printed.metadata()).and_then(|p| hash(&p).map(|h| (p, h)));
+        let first = before.as_ref().and_then(|(p, _)| self.keep_first(p));
         let code = run();
-        if code == 0
-            && let Some((p, h)) = before
-            && hash(&p).is_some_and(|now| now != h)
-        {
+        let differs = code == 0
+            && (before.as_ref()).is_some_and(|(p, h)| hash(p).is_some_and(|now| now != *h));
+        if let Some(first) = first {
+            match &before {
+                Some((p, _)) if differs => self.keep_both(&first, p),
+                _ => {
+                    let _ = crate::sys::fs::remove_file(&first);
+                }
+            }
+        }
+        if differs {
             eprintln!(
                 "mmrc: {} was compiled twice, with different results, and crates that use it may \
                  have been compiled against the first; run the build again",
@@ -629,6 +644,59 @@ impl Ctx {
             return 1;
         }
         code
+    }
+
+    /// Note a decision of the daemon's for [`Ctx::keep_both`].
+    fn answered(&self, msg: &io::Result<ServerMsg>) {
+        let what = match msg {
+            Ok(ServerMsg::Hit) => "a stored result".into(),
+            Ok(ServerMsg::Follow) => "another build's compile".into(),
+            Ok(ServerMsg::Remote { host }) => format!("compiled on {host}"),
+            Ok(ServerMsg::RunLocal { .. }) => "compiled here".into(),
+            Ok(ServerMsg::GiveUp(why)) => format!("given up on: {why:?}"),
+            Err(e) => format!("daemon lost: {e}"),
+            _ => return,
+        };
+        let mut answers = self.answers.borrow_mut();
+        if answers.len() < 64 {
+            answers.push(what);
+        }
+    }
+
+    /// A clone of the metadata at `p` in [`TWICE_DIR`], before it is written again.
+    fn keep_first(&self, p: &Path) -> Option<PathBuf> {
+        let dir = self.paths.dir.join(TWICE_DIR);
+        crate::store::make_private_dir(&dir).ok()?;
+        let to = dir.join(format!("{}-{}.first", self.krate, std::process::id()));
+        let _ = crate::sys::fs::remove_file(&to);
+        crate::store::clone_file(p, &to).ok().map(|()| to)
+    }
+
+    /// Two compiles of this unit differ, which they never should: keep both, with the command
+    /// line and where each came from, for whoever looks for the cause. The latest
+    /// [`TWICE_KEPT`] stay.
+    fn keep_both(&self, first: &Path, second: &Path) {
+        let _ = crate::store::clone_file(second, &first.with_extension("second"));
+        let mut text = self.answers.borrow().join("\n");
+        for a in &self.argv {
+            text.push('\n');
+            text.push_str(&a.to_string_lossy());
+        }
+        let _ = std::fs::write(first.with_extension("txt"), text);
+        let Some(Ok(dir)) = first.parent().map(std::fs::read_dir) else {
+            return;
+        };
+        let mut old: Vec<(std::time::SystemTime, PathBuf)> = (dir.flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+            .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+            .collect();
+        old.sort();
+        let gone = old.len().saturating_sub(TWICE_KEPT);
+        for (_, p) in old.drain(..gone) {
+            for x in ["first", "second", "txt"] {
+                let _ = crate::sys::fs::remove_file(p.with_extension(x));
+            }
+        }
     }
 
     /// The daemon's jobserver for this rustc, if it reads that form ([`Ctx::fifo_jobserver`]):
@@ -702,6 +770,7 @@ impl Ctx {
             // The follower's wait ends with the leader's result, a rerun, or a give-up (the
             // rmeta line relayed meanwhile does not end it).
             self.close_wait(&msg, emitted);
+            self.answered(&msg);
             match msg {
                 Ok(ServerMsg::Notice(n)) => self.show(n),
                 Ok(ServerMsg::Stdout(b)) => {
@@ -784,6 +853,12 @@ impl Ctx {
         self.same_again(|| run_local(&self.argv, None, false, &self.printed, &env))
     }
 }
+
+/// Where [`Ctx::keep_both`] keeps metadata that differed between two compiles, in the state dir.
+const TWICE_DIR: &str = "twice";
+
+/// How many pairs it keeps.
+const TWICE_KEPT: usize = 8;
 
 /// The crate hash in the metadata at `rmeta`, as `rustc` reads it. `None` if it can't.
 fn crate_hash(rustc: &std::ffi::OsStr, rmeta: &Path) -> Option<String> {
@@ -1917,6 +1992,7 @@ mod tests {
             fifo_jobserver,
             shown: std::cell::RefCell::new(Shown::default()),
             printed: Printed::new(dir.to_path_buf()),
+            answers: std::cell::RefCell::default(),
         }
     }
 
@@ -1944,8 +2020,22 @@ mod tests {
         assert!(c.printed.first(said.as_bytes()));
         assert_eq!(c.printed.metadata(), Some(out.clone()));
         assert_eq!(c.same_again(|| compile("pub fn b() {}")), 0);
+        let kept = |x: &str| {
+            let name = format!("t-{}.{x}", std::process::id());
+            std::fs::read(td.path().join(TWICE_DIR).join(name))
+        };
+        assert!(
+            kept("first").is_err(),
+            "the same twice: nothing to look into"
+        );
+        c.answered(&Ok(ServerMsg::Follow));
+        let b = std::fs::read(&out).unwrap();
         assert_eq!(c.same_again(|| compile("pub fn c() {}")), 1);
+        assert_eq!(kept("first").unwrap(), b);
+        assert_eq!(kept("second").unwrap(), std::fs::read(&out).unwrap());
+        assert_eq!(kept("txt").unwrap(), b"another build's compile\nrustc");
         assert_eq!(c.same_again(|| 101), 101);
+        assert!(kept("first").is_err());
     }
 
     const ARTIFACT: &[u8] = b"{\"artifact\":\"/x/libp.rmeta\",\"emit\":\"metadata\"}\n";

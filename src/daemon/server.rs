@@ -130,6 +130,9 @@ pub const UNIT_KEEP: Duration = Duration::from_secs(7 * 86_400);
 /// The watchdog queues a budget pass over the storage folder this often (see
 /// [`crate::daemon::budget`]).
 pub const BUDGET_EVERY: Duration = Duration::from_secs(1800);
+/// While the storage folder's drive is nearly full, a budget pass is queued this many times as
+/// often.
+const LOW_BUDGET_DIVISOR: u32 = 6;
 /// Over budget, a superseded unit unused this long may be pruned.
 pub const PRESSURE_KEEP: Duration = Duration::from_secs(2 * 3600);
 /// Over budget, how long a workspace must be idle to be reclaimed: its checkout gone, not
@@ -1966,7 +1969,9 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
                     last = now;
                     last_budget = now;
                     state.janitor.tidy();
-                } else if due(last_budget, budget_every) {
+                } else if due(last_budget, budget_every / LOW_BUDGET_DIVISOR)
+                    && (due(last_budget, budget_every) || state.stores.drive_is_low())
+                {
                     last_budget = now;
                     state.janitor.budget();
                 }

@@ -431,6 +431,7 @@ impl Handler<'_> {
         seen: &Seen,
     ) -> anyhow::Result<Followed> {
         let committed = seen.committed;
+        let given = carry.rmeta.filter(|_| committed);
         let (code, compile_ms) = match outcome {
             // Its leader went away or was demoted: join again.
             Outcome::Abandoned => return Ok(Followed::Rejoin(None)),
@@ -475,8 +476,7 @@ impl Handler<'_> {
                 if let Some(r) = self.verify_uncommitted(unit, flight, carry, committed) {
                     return r;
                 }
-                let Some(compile_ms) =
-                    self.restore_from_leader(unit, flight, &entry_key, committed)
+                let Some(compile_ms) = self.restore_from_leader(unit, flight, &entry_key, given)
                 else {
                     return self.rerun(flight);
                 };
@@ -584,15 +584,16 @@ impl Handler<'_> {
         Ok(Followed::Done)
     }
 
-    /// Restore the leader's stored entry for this request (keeping the rmeta it was already
-    /// given, if `committed`). Its compile time (ms, on this machine's terms), or `None` if it
-    /// is unusable here.
+    /// Restore the leader's stored entry for this request, keeping the rmeta it was already
+    /// `given` (its digest), which must be the entry's: another compile of the unit may have
+    /// been stored under the key since, and its other outputs don't fit this one's rmeta. Its
+    /// compile time (ms, on this machine's terms), or `None` if it is unusable here.
     fn restore_from_leader(
         &self,
         unit: &Unit,
         flight: &Flight,
         entry_key: &crate::Digest,
-        committed: bool,
+        given: Option<Digest>,
     ) -> Option<u64> {
         let st = self.state;
         let view = flight.leader_view()?;
@@ -610,10 +611,14 @@ impl Handler<'_> {
         if entry.dir_bound && *flight.leader_roots() != unit.roots {
             return None;
         }
+        if given.is_some_and(|d| !entry.outputs.iter().any(|o| o.digest == d)) {
+            tracing::debug!(krate = %self.admit.krate, "follower: another compile's result");
+            return None;
+        }
         if self.conn.dead() {
             return None;
         }
-        let keep = committed.then(|| rmeta_path(&unit.args)).flatten();
+        let keep = given.and_then(|_| rmeta_path(&unit.args));
         let progress = || self.conn.progress();
         let restored = restore_entry_except(
             st,

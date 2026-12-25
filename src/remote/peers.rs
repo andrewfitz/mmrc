@@ -945,6 +945,8 @@ struct Peer {
     /// What a job here costs beyond its compile, and its speed against this machine
     /// ([`PeerModel`]; a leaf lock).
     model: Mutex<PeerModel>,
+    /// When a job sent here was last lost with it ([`PeerHandle::lost_lately`]; a leaf lock).
+    lost_job: Mutex<Option<Instant>>,
     /// When a unit last went here whatever the planner said ([`PeerHandle::try_probe`]; a
     /// leaf lock).
     last_probe: Mutex<Option<Instant>>,
@@ -1367,6 +1369,7 @@ impl Peer {
             plain_received: AtomicU64::new(0),
             level: std::sync::atomic::AtomicU8::new(0),
             model: Mutex::new(PeerModel::default()),
+            lost_job: Mutex::new(None),
             last_probe: Mutex::new(None),
             held_for: Mutex::default(),
             ids: Arc::new(AtomicU64::new(0)),
@@ -2582,6 +2585,12 @@ impl std::fmt::Debug for PeerHandle {
     }
 }
 
+/// How long a peer that a job was lost with counts as one that may lose the next: its rmetas
+/// come with the rest of their outputs, never ahead of them. A crate given to cargo ahead and
+/// then compiled again elsewhere may come out with another hash: rustc notes in it whether it
+/// could read the sources of the macros it uses, which are on one machine and not on another.
+pub const LOST_LATELY: Duration = Duration::from_secs(60 * 60);
+
 /// `Load`s that must come after the peer admitted a job before one surely counts it: the first
 /// may have been sent before the admission (it travels on another session than the job's
 /// `Ready`); the next was sent a `load_every` later.
@@ -3682,6 +3691,17 @@ impl PeerHandle {
         }
         let before = st.waiting().saturating_sub(mine);
         slot_wait(l.slots_in_use, before, typical.mul_f64(speed))
+    }
+
+    /// A job was lost with the peer: it went silent or broke off (a crash, a bad network).
+    pub fn lost_job(&self) {
+        *(self.peer.lost_job.lock()).unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+
+    /// Whether a job was lost with the peer in the last [`LOST_LATELY`]: the next may be too.
+    pub fn lost_lately(&self) -> bool {
+        (*(self.peer.lost_job.lock()).unwrap_or_else(|p| p.into_inner()))
+            .is_some_and(|at| at.elapsed() < LOST_LATELY)
     }
 
     /// The peer refused a job `Busy` (compiles of its own queued, as many sessions as it

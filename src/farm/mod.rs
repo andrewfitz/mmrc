@@ -170,6 +170,24 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Other machines' jobs here that hold no compile slot and wait for none: their files are
+    /// still coming, or their results going back.
+    pub fn moving_files(&self) -> u32 {
+        (self.local_jobs.saturating_add(self.served_jobs))
+            .saturating_sub(self.slots_in_use.saturating_add(self.queued))
+            .min(self.served_jobs)
+    }
+
+    /// Its compile slots in a few characters: busy of all, and after a `+` the jobs that move
+    /// files ([`Summary::moving_files`]): `3/12+7`.
+    pub fn slots_text(&self) -> String {
+        let moving = match self.moving_files() {
+            0 => String::new(),
+            n => format!("+{n}"),
+        };
+        format!("{}/{}{moving}", self.slots_in_use, self.slots_total)
+    }
+
     /// The summary as relayed one hop further: no per-core figures (they are for the machine's
     /// own detail), so 50 relayed rows stay small.
     pub fn relayed(&self) -> Summary {
@@ -794,6 +812,28 @@ mod tests {
     use super::*;
 
     /// Every platform in the width of its column.
+    /// Jobs of other machines that hold no slot and wait for none move files; never more than
+    /// it serves, whatever its own compiles do.
+    #[test]
+    fn slots_show_the_jobs_that_move_files() {
+        let text = |in_use, queued, local_jobs, served_jobs| {
+            let s = Summary {
+                slots_total: 12,
+                slots_in_use: in_use,
+                queued,
+                local_jobs,
+                served_jobs,
+                ..Summary::default()
+            };
+            s.slots_text()
+        };
+        assert_eq!(text(0, 0, 0, 7), "0/12+7");
+        assert_eq!(text(10, 3, 0, 19), "10/12+6");
+        assert_eq!(text(12, 8, 20, 0), "12/12", "its own only");
+        assert_eq!(text(2, 0, 9, 3), "2/12+3", "at most those it serves");
+        assert_eq!(text(12, 0, 0, 3), "12/12", "compiles that take several");
+    }
+
     #[test]
     fn platforms_are_short_and_told_apart() {
         for (triple, short) in [

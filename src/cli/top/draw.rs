@@ -241,7 +241,7 @@ const MCOLS: [Col; 17] = [
     Col::elastic("MACHINE", 0, 10, 20, true),
     Col::elastic("STATE", 1, 8, 18, false),
     Col::fixed("ARCH", false, 5, 14),
-    Col::fixed("SLOTS", true, 2, 7),
+    Col::fixed("SLOTS", true, 2, 8),
     Col::fixed("QUEUED", true, 3, 7),
     Col::fixed("CPU", true, 4, 4),
     Col::fixed("█mmrc ▒other", false, 11, BAR),
@@ -419,15 +419,13 @@ fn machine_cells(
             vec![Span::raw(arch)]
         },
         figure(!stub, &|| {
-            let st = if s.slots_in_use == 0 {
+            let text = s.slots_text();
+            let st = if s.slots_in_use == 0 && s.moving_files() == 0 {
                 DIM
             } else {
                 Style::new()
             };
-            vec![Span::styled(
-                format!("{}/{}", s.slots_in_use, s.slots_total),
-                st,
-            )]
+            vec![Span::styled(text, st)]
         }),
         figure(!stub, &|| {
             let st = if s.queued == 0 { DIM } else { BOLD };
@@ -1379,6 +1377,11 @@ fn detail_now(
     if s.slots_stopped > 0 {
         slots.push_str(&format!(" ({} stopped)", s.slots_stopped));
     }
+    match s.moving_files() {
+        0 => {}
+        1 => slots.push_str(" · 1 job moving its files"),
+        n => slots.push_str(&format!(" · {n} jobs moving their files")),
+    }
     if d.is_some_and(|d| held_by_memory(r, d).is_some()) {
         slots.push_str(&format!(" · {}", crate::farm::WAITS_FOR_MEMORY));
     }
@@ -1915,7 +1918,7 @@ fn help_lines(words: bool, pal: Pal) -> Vec<Line<'static>> {
     };
     if words {
         return vec![
-            key("SLOTS", "compiles it runs at once: busy / all"),
+            key("SLOTS", "compiles at once: busy / all, + jobs moving files"),
             key("QUEUED", "compiles waiting there for a slot or for memory"),
             key(
                 "CPU",

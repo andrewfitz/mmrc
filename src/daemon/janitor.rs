@@ -3123,7 +3123,8 @@ impl Janitor {
                 dead[i].1 = paths;
                 dead[i].2 = with_files;
             }
-            order = budget::order(&cands, now, &self.budget_idle);
+            let idle = self.budget_idle.on_drive(drive, self.free(&storage));
+            order = budget::order(&cands, now, &idle);
         }
         let reclaim_some = |steps: &[(usize, &'static str)],
                             cands: &[budget::Candidate],
@@ -3138,6 +3139,11 @@ impl Janitor {
                     continue;
                 };
                 if protect.iter().any(|p| p.starts_with(&rec.dir)) {
+                    continue;
+                }
+                // Next to nothing in it (an emptied slot): the looks at every process that a
+                // reclaim takes would hold up those that free something.
+                if budget::allocated_in(&rec.dir) < budget::prune_least(budget) {
                     continue;
                 }
                 // A pool slot is reclaimed under its lease, which every run of it holds.

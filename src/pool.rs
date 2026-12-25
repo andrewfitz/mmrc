@@ -791,7 +791,7 @@ fn run_cargo(
         }
     }
     if let Some(t) = target {
-        if configs.contains(&TARGET_DIR_KEY) {
+        if configs.contains(&TARGET_DIR_KEY) && !starts_builds_after(args) {
             // It would win over the `--config`.
             c.env_remove("CARGO_TARGET_DIR");
         } else {
@@ -835,6 +835,15 @@ fn run_cargo(
     };
     cargo_is(Cargo::Done(code));
     code
+}
+
+/// Whether `cargo <args>` starts programs that may build with cargo what its tests then look
+/// for next to themselves: nextest's setup scripts. They are told the slot in the environment,
+/// or they would build in the checkout's own dir and the tests run what an earlier build left in
+/// the slot. Its own build is over by then, so none waits for the other's lock; a build script
+/// is not told ([`target_dir_asked`]).
+fn starts_builds_after(args: &[OsString]) -> bool {
+    nextest_run(args).is_some()
 }
 
 /// The first cargo with `build.build-dir` (stable in 1.91).
@@ -1239,6 +1248,16 @@ fn remember_pool_bytes(root: PathBuf, n: u64) {
 /// never touched. Returns the bytes freed. With a config loaded for a state dir (the daemon's),
 /// also merges the cargo usage pooled runs left pending there ([`crate::fetch::merge_pending`]).
 pub fn evict_pools(cfg: &Config) -> std::io::Result<u64> {
+    evict_pools_short(cfg, 0)
+}
+
+/// How long an unleased slot was not used before a nearly full drive takes it.
+const SHORT_IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// [`evict_pools`] on a drive `short` bytes short of what is to be free there: until as much is
+/// freed, the least recently used slots go that nobody used for [`SHORT_IDLE`], whatever all
+/// pools may take.
+pub fn evict_pools_short(cfg: &Config, short: u64) -> std::io::Result<u64> {
     if let Some(dir) = cfg.loaded_for_dir() {
         crate::fetch::merge_pending(dir, crate::fetch::MUTATE_LOCK_WAIT);
     }
@@ -1246,10 +1265,12 @@ pub fn evict_pools(cfg: &Config) -> std::io::Result<u64> {
     let slots = all_slots(&root)?;
     let mut total: u64 = slots.iter().map(|s| s.bytes).sum();
     let idle_since = SystemTime::now().checked_sub(cfg.pool_idle());
+    let short_since = SystemTime::now().checked_sub(SHORT_IDLE);
     let mut freed = 0;
     for s in &slots {
         let idle = idle_since.is_some_and(|t| s.used < t);
-        if idle || total > cfg.pool_max_bytes() {
+        let room = freed < short && short_since.is_some_and(|t| s.used < t);
+        if idle || room || total > cfg.pool_max_bytes() {
             let n = remove_slot(s);
             total = total.saturating_sub(n);
             freed += n;
@@ -2084,6 +2105,8 @@ mod tests {
         assert_eq!(p(&["nextest", "run", "--profile", "ci"]), "debug");
         assert_eq!(p(&["nextest", "run", "--cargo-profile=x"]), "x");
         assert_eq!(p(&["nextest", "run", "--release"]), "release");
+        assert!(starts_builds_after(&os(&["nextest", "run", "-p", "a"])));
+        assert!(!starts_builds_after(&os(&["test", "-p", "a"])));
         assert_eq!(p(&["test", "--profile", "ci"]), "ci");
         assert_eq!(
             with_slot(
@@ -2189,6 +2212,29 @@ mod tests {
         assert!(dir.exists() && !dir.join("debug").exists());
         assert_eq!(freed.unwrap(), 1 << 20);
         assert_eq!(pool_bytes(&cfg), 0);
+    }
+
+    /// On a nearly full drive the least recently used slots go until what it is short of is
+    /// freed, though all fit in what pools may take; never one used in the last ten minutes.
+    #[test]
+    fn a_short_drive_takes_the_least_recently_used_slots() {
+        let d = tempfile::tempdir().unwrap();
+        let pools = d.path().join("pools");
+        let slot = |n: u32, minutes: u64| {
+            let base = pools.join(format!("{n:016x}"));
+            slot_of(&base, 0, 1 << 20, Duration::from_secs(minutes * 60))
+        };
+        let (oldest, old, fresh) = (slot(1, 60), slot(2, 30), slot(3, 2));
+        let cfg = Config {
+            pool_root: Some(pools.clone()),
+            pool_max_gb: Some(1),
+            ..Config::default()
+        };
+        assert_eq!(evict_pools(&cfg).unwrap(), 0, "all fit");
+        assert_eq!(evict_pools_short(&cfg, 1).unwrap(), 1 << 20);
+        assert!(!oldest.exists() && old.exists() && fresh.exists());
+        assert_eq!(evict_pools_short(&cfg, 1 << 30).unwrap(), 1 << 20);
+        assert!(!old.exists() && fresh.exists(), "used just now");
     }
 
     /// A pool base for checkout `root` (made, then deleted) under `pools`, used once: slot 0

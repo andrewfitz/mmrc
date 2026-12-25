@@ -666,6 +666,9 @@ const UNUSED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// say the store owes something.
 const MEASURE_EVERY: Duration = Duration::from_secs(30 * 60);
 
+/// The fewest blobs a thread of [`Store::refresh_charges`] is started for.
+const PART_LEAST: usize = 1000;
+
 /// After an eviction pass the store rests this many times as long as it took, before it is
 /// evicted again for the free-space floor ([`Store::resting`]).
 const EVICT_REST: u32 = 20;
@@ -1796,8 +1799,32 @@ impl Store {
     pub fn refresh_charges(&self) {
         *lock(&self.measured) = Some(Instant::now());
         let blobs: Vec<Digest> = self.index().blobs.keys().copied().collect();
+        // A store has a million of them: on several threads.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = (cores / 2).clamp(1, 6);
+        let part = blobs.len().div_ceil(threads).max(PART_LEAST);
+        std::thread::scope(|s| {
+            let mut parts = blobs.chunks(part);
+            let mine = parts.next().unwrap_or_default();
+            for p in parts {
+                let more = std::thread::Builder::new();
+                // One that can't be started: this thread does its part.
+                if more.spawn_scoped(s, || self.measure_charges(p)).is_err() {
+                    self.measure_charges(p);
+                }
+            }
+            self.measure_charges(mine);
+        });
+    }
+
+    /// Whether the blobs' charges were last measured at least `ago` ago, or never.
+    pub fn measured_before(&self, ago: Duration) -> bool {
+        lock(&self.measured).is_none_or(|t| t.elapsed() >= ago)
+    }
+
+    fn measure_charges(&self, blobs: &[Digest]) {
         for d in blobs {
-            let p = file_path(&self.root, false, Kind::Blob, &d);
+            let p = file_path(&self.root, false, Kind::Blob, d);
             let private = fs::symlink_metadata(&p)
                 .ok()
                 .and_then(|m| private_bytes_of(&p, &m));
@@ -1805,8 +1832,8 @@ impl Store {
             self.measures.fetch_add(1, Ordering::Relaxed);
             let mut ix = self.index();
             match private {
-                Some(n) => ix.charge(&d, n),
-                None => ix.uncharge(&d),
+                Some(n) => ix.charge(d, n),
+                None => ix.uncharge(d),
             }
         }
     }

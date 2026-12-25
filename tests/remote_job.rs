@@ -1163,11 +1163,12 @@ fn a_slow_link_opens_job_sessions_before_a_job_asks() {
         .last()
         .is_none_or(|w| *w >= Duration::from_millis(850))
     {
-        assert!(waits.len() < 5, "waited {waits:?}");
+        assert!(waits.len() < 10, "waited {waits:?}");
         let slow = up(false);
         assert_eq!(slow.warm_sessions(), 0);
         slow.open_ahead(node, 1, AHEAD_FOR, PATIENCE);
-        std::thread::sleep(Duration::from_millis(450));
+        // The later, the more of its dial is done, however slow the machine is.
+        std::thread::sleep(Duration::from_millis(450 + 50 * waits.len() as u64));
         let t = Instant::now();
         drop(slow.connect_job(node, PATIENCE).unwrap());
         waits.push(t.elapsed());

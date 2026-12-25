@@ -1032,6 +1032,38 @@ fn hung_peer_falls_back_after_silence() {
         s["fallback_reasons"]["silence"].as_u64().unwrap_or(0) >= 1,
         "{s}"
     );
+    // The peer is back: what it compiles next is not given to cargo before all of it is here.
+    peer.signal(libc::SIGCONT);
+    c.warm(&hw.root, "again");
+    std::fs::remove_file(&marker).unwrap();
+    let gen_rmeta = || {
+        let o = Command::new("find")
+            .arg(hw.target("a"))
+            .args(["-name", "libgen-*.rmeta"])
+            .output()
+            .unwrap();
+        let path = String::from_utf8(o.stdout).unwrap();
+        let path = path.lines().next()?;
+        Some(std::fs::metadata(path).unwrap().modified().unwrap())
+    };
+    let before = gen_rmeta().expect("gen was built");
+    std::fs::write(
+        ws.join("gen/src/lib.rs"),
+        std::fs::read_to_string(ws.join("gen/src/lib.rs")).unwrap() + "\npub fn more() {}\n",
+    )
+    .unwrap();
+    let second = hw.root.join("second");
+    std::fs::create_dir(&second).unwrap();
+    let parked = Parked::start(&c, &second);
+    let build = spawn(
+        &mut c.cargo(&ws, &hw.target("a"), &["build", "-p", "app", "-j4"]),
+        "second build",
+    );
+    wait_until("gen reached the peer's output", || marker.exists());
+    assert_eq!(gen_rmeta(), Some(before), "given before the rest came");
+    peer.signal(libc::SIGSTOP);
+    parked.release();
+    harness::check(build.wait(), "second build");
     peer.signal(libc::SIGCONT);
     drop(peer);
 }

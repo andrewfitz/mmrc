@@ -3016,8 +3016,10 @@ impl Handler<'_> {
             looked: began,
             broke: false,
             not_worth: false,
-            unsettled: job_client::hides_macros(&unit.args)
-                && !(self.admit.class.as_ref()).is_some_and(|c| st.class_notes.hint(c).is_some()),
+            unsettled: peer.lost_lately()
+                || job_client::hides_macros(&unit.args)
+                    && !(self.admit.class.as_ref())
+                        .is_some_and(|c| st.class_notes.hint(c).is_some()),
             bound: kept_off || st.opts.hooks.always_send(),
             here: self
                 .expected()
@@ -3209,6 +3211,9 @@ impl Handler<'_> {
                 _
             )
         );
+        if lost {
+            peer.lost_job();
+        }
         let waits = matches!(result, RemoteResult::Busy) || (lost && retry.lost < LOST_MAX);
         if kept_off && nothing_out && local_slot.is_none() && waits {
             if lost {
@@ -4027,8 +4032,9 @@ struct RemoteLead<'h> {
     broke: bool,
     /// Given up while it sent: it is done sooner here ([`RemoteLead::worth_going_on`]).
     not_worth: bool,
-    /// A macro hidden from the peer may yet belie an rmeta it streams early
-    /// ([`job_client::hides_macros`]), and no compile of its class showed otherwise.
+    /// Its rmeta waits for the rest: a macro hidden from the peer may yet belie one streamed
+    /// early ([`job_client::hides_macros`]), and no compile of its class showed otherwise; or
+    /// the peer lost a job lately ([`PeerHandle::lost_lately`]).
     unsettled: bool,
     /// It compiles there however long sending it takes.
     bound: bool,

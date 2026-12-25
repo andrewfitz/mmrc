@@ -2436,6 +2436,11 @@ fn queued_past_safety_net_gives_up() {
         next(&mut c),
         ServerMsg::GiveUp(mmrc::protocol::GiveUpReason::QueueTimeout)
     );
+    // Its ticket goes right after the answer: this thread may have read that first.
+    let until = Instant::now() + Duration::from_secs(60);
+    while h.state.admission.waiting() > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(h.state.admission.waiting(), 0, "it left the queue");
     let _ = work.kill();
     let _ = work.wait();

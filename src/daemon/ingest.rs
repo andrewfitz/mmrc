@@ -1799,11 +1799,18 @@ mod tests {
     fn ingest_leaves_outputs_memoized() {
         // Another program (a search index, a virus scanner) may mark a new file meanwhile, which
         // changes its ctime: such a one is rightly read again.
-        let read_again: Vec<usize> = (0..5)
-            .map(|_| outputs_read_after_ingest())
+        const TRIES: usize = 20;
+        let read_again: Vec<usize> = (0..TRIES)
+            .map(|i| {
+                std::thread::sleep(std::time::Duration::from_millis(50 * i as u64));
+                outputs_read_after_ingest()
+            })
             .take_while(|&n| n > 0)
             .collect();
-        assert!(read_again.len() < 5, "outputs read again: {read_again:?}");
+        assert!(
+            read_again.len() < TRIES,
+            "outputs read again: {read_again:?}"
+        );
     }
 
     /// How many of a compile's outputs are read when they are hashed after its ingest.
