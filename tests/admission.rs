@@ -222,8 +222,9 @@ fn stopped_leader_demoted_and_follower_reelected() {
     // Compiling it itself now: `status` no longer shows it following the old leader.
     let builds = h.status().builds;
     assert!(builds.iter().all(|b| b.following.is_empty()), "{builds:?}");
-    assert_eq!(h.stat("leader_demotions"), 1);
-    assert_eq!(h.stats().leader_demotion_causes["stopped"], 1);
+    until("the demotion counted", || {
+        h.stat("leader_demotions") == 1 && h.stats().leader_demotion_causes["stopped"] == 1
+    });
     assert_eq!(h.stat("reelections"), 1);
     compile(&rb).finish(&mut c2, 0);
     let mut c3 = h.connect(unit(&h, &tc));
@@ -322,8 +323,10 @@ fn no_cpu_leader_demoted_committed_follower_keeps_equal_rmeta() {
     }
     let (mut lead, r, req, _) = rx.recv().unwrap();
     assert_eq!(r.end, Some(lead.run_local(true)), "{r:?}");
-    assert_eq!(h.stat("leader_demotions"), 1);
-    assert_eq!(h.stats().leader_demotion_causes["no_cpu"], 1);
+    // Counted once the followers were told.
+    until("the demotion counted", || {
+        h.stat("leader_demotions") == 1 && h.stats().leader_demotion_causes["no_cpu"] == 1
+    });
     compile(&req).finish(&mut lead, 0);
     let (_, r, _, t) = rx.recv().unwrap();
     assert_eq!(r.end, Some(ServerMsg::Done { code: 0 }), "{r:?}");
@@ -383,8 +386,9 @@ fn stopped_leader_demoted_after_two_abandoned_reelections() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the stopped third leader was never demoted");
     assert_eq!(r.end, Some(last.run_local(true)), "re-elected");
-    assert_eq!(h.stat("leader_demotions"), 1);
-    assert_eq!(h.stats().leader_demotion_causes["stopped"], 1);
+    until("the demotion counted", || {
+        h.stat("leader_demotions") == 1 && h.stats().leader_demotion_causes["stopped"] == 1
+    });
     assert_eq!(h.stat("reelections"), 3);
     compile(&rd).finish(&mut last, 0);
     assert!(rlib(&td).is_file());

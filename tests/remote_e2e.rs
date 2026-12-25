@@ -137,13 +137,17 @@ fn shared_sysroot() -> &'static Path {
             h.finish()
         };
         let dir = base.join(format!("mmrc-e2e-sysroot-{release}-{from:016x}"));
-        if !dir.join("bin/rustc").is_file() {
+        // Whole only with its last file: a cache of the target dir may bring back part of one.
+        let whole = dir.join("whole");
+        if !whole.is_file() || !dir.join("bin/rustc").is_file() {
+            let _ = std::fs::remove_dir_all(&dir);
             let tmp = base.join(format!("mmrc-e2e-sysroot-tmp-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp).unwrap();
             for sub in ["bin", "lib"] {
                 copy_dir(&real_sysroot().join(sub), &tmp.join(sub));
             }
+            std::fs::write(tmp.join("whole"), "").unwrap();
             if std::fs::rename(&tmp, &dir).is_err() {
                 let _ = std::fs::remove_dir_all(&tmp);
             }

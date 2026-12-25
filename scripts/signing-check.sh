@@ -26,6 +26,17 @@ try "by hash, its keychain" -s "$hash" --keychain "$kc"
 try "by name, its keychain" -s check --keychain "$kc"
 real=$(cd "$d" && pwd -P)/t.keychain-db
 try "by hash, its keychain's real path" -s "$hash" --keychain "$real"
+# A search list of its own, under a HOME of its own: the user's stays as it is.
+mkdir -p "$d/home/Library/Preferences"
+HOME="$d/home" security list-keychains -d user -s "$kc"; echo "own list: exit $?"
+find "$d/home" -type f
+echo "-- the own list"; HOME="$d/home" security list-keychains -d user
+echo "-- the user's list"; security list-keychains -d user
+cp /usr/bin/true "$d/true"
+echo "-- by hash, own HOME"
+HOME="$d/home" /usr/bin/codesign -f -s "$hash" --keychain "$kc" --timestamp=none "$d/true"; echo "exit $?"
+/usr/bin/codesign -v "$d/true"; echo "verified: exit $?"
+echo "-- the user's list after"; security list-keychains -d user
 security list-keychains -d user > "$d/list"
 sed 's/^ *//' "$d/list" | xargs security list-keychains -d user -s "$kc"
 try "by hash, listed" -s "$hash"

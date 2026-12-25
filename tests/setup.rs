@@ -130,13 +130,17 @@ fn shared_sysroot() -> &'static Path {
             "mmrc-setup-sysroot-{}-{short}-{from:016x}",
             r.release
         ));
-        if !dir.join("bin").join(exe("rustc")).is_file() {
+        // Whole only with its last file: a cache of the target dir may bring back part of one.
+        let whole = dir.join("whole");
+        if !whole.is_file() || !dir.join("bin").join(exe("rustc")).is_file() {
+            let _ = std::fs::remove_dir_all(&dir);
             let tmp = base.join(format!("mmrc-setup-sysroot-tmp-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp).unwrap();
             for sub in ["bin", "lib"] {
                 copy(&r.sysroot.join(sub), &tmp.join(sub));
             }
+            std::fs::write(tmp.join("whole"), "").unwrap();
             if std::fs::rename(&tmp, &dir).is_err() {
                 // Another test run made it meanwhile.
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -3178,6 +3182,25 @@ fn file_id(p: &Path) -> (u64, u64) {
     mmrc::sys::fs::file_id(p).unwrap()
 }
 
+/// Prints what the daemons of these state dirs logged if the test fails.
+struct LogsOnPanic([PathBuf; 2]);
+
+impl Drop for LogsOnPanic {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for d in &self.0 {
+            let logs = std::fs::read_dir(d.join("logs")).into_iter().flatten();
+            let logs = logs.flatten().map(|e| e.path());
+            for f in logs.chain([d.join("test-daemon.log")]) {
+                let text = std::fs::read_to_string(&f).unwrap_or_default();
+                eprintln!("--- {}\n{text}", f.display());
+            }
+        }
+    }
+}
+
 /// A member at an older peer protocol gets the client's binary (renamed over its own), its
 /// daemon drains into it and restarts, and the client connects.
 #[test]
@@ -3190,7 +3213,8 @@ fn older_peer_upgraded() {
     let c = td.path().join("client");
     // The client packs its own binary first: an unoptimized one of some 100 MB takes a busy
     // machine most of a minute.
-    let state = peer_state_when(&c, Duration::from_secs(180), |s| s == "connected");
+    let _logs = LogsOnPanic([p.clone(), c.clone()]);
+    let state = peer_state_when(&c, Duration::from_secs(600), |s| s == "connected");
     assert_eq!(state, "connected");
     let bin = p.join(".mmrc/bin").join(exe("mmrc"));
     assert_eq!(std::fs::read(&bin).unwrap(), std::fs::read(BIN).unwrap());

@@ -98,6 +98,10 @@ jobs:
           TMP: ${{ runner.os == 'Windows' && 'C:\Users\runneradmin\AppData\Local\Temp' || '' }}
       - if: runner.os == 'macOS'
         run: python3 scripts/soak-agents.py --self-test
+      # The tests' own copies of toolchains: large, and the cache keeps parts of them.
+      - if: always()
+        shell: bash
+        run: rm -rf target/tmp
 
   msrv:
     name: minimum Rust version

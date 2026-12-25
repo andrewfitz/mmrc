@@ -68,3 +68,7 @@ jobs:
           # As in ci.yml.
           TEMP: ${{ runner.os == 'Windows' && 'C:\Users\runneradmin\AppData\Local\Temp' || '' }}
           TMP: ${{ runner.os == 'Windows' && 'C:\Users\runneradmin\AppData\Local\Temp' || '' }}
+      # The tests' own copies of toolchains: large, and the cache keeps parts of them.
+      - if: always()
+        shell: bash
+        run: rm -rf target/tmp
