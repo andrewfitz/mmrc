@@ -27,8 +27,11 @@ const IDENTITY: &str = "identity";
 const LOCK: &str = "lock";
 /// The `HOME` codesign is given where it looks for an identity in the listed keychains only.
 const HOME: &str = "home";
-/// What codesign says there.
-const NOT_LISTED: &str = "no identity found";
+/// What codesign says there: macOS 26, then macOS 15.
+const NOT_LISTED: [&str; 2] = [
+    "no identity found",
+    "The specified item could not be found in the keychain",
+];
 
 /// The tools, by absolute path: the system's, never one a `PATH` puts first.
 const OPENSSL: &str = "/usr/bin/openssl";
@@ -318,7 +321,7 @@ impl Signer {
                 &t,
             ];
             match run(CODESIGN, &args) {
-                Err(e) if e.to_string().contains(NOT_LISTED) => {
+                Err(e) if NOT_LISTED.iter().any(|m| e.to_string().contains(m)) => {
                     run_at(CODESIGN, &args, Some(&self.listed_home()?))?
                 }
                 signed => signed?,
