@@ -1046,9 +1046,13 @@ fn hung_peer_falls_back_after_silence() {
 fn hit_after_streamed_rmeta_fallback_prints_artifacts_once() {
     let w = PeerWorld::new();
     let marker = w.root.path().join("job-output");
+    let armed = w.root.path().join("armed");
     let peer = PeerProcess::start(
         &w,
-        &[("MMRC_TEST_JOB_OUTPUT_MARKER", marker.to_str().unwrap())],
+        &[
+            ("MMRC_TEST_JOB_OUTPUT_MARKER", marker.to_str().unwrap()),
+            ("MMRC_TEST_ARMED", armed.to_str().unwrap()),
+        ],
     );
     let c = Client::start(
         &w,
@@ -1058,6 +1062,7 @@ fn hit_after_streamed_rmeta_fallback_prints_artifacts_once() {
     let hw = harness::World::new();
     let ws = hw.checkout("ws");
     c.warm_fixture(&ws, &hw.target("a"));
+    std::fs::write(&armed, b"").unwrap();
     // gen, a library, is the one unit to compile (core_lib and app wait for it): it goes to
     // the peer, which streams its rmeta, then stops; gen compiles here and is stored.
     touch(&ws.join("gen/src/lib.rs"));
@@ -1121,9 +1126,13 @@ fn hit_after_streamed_rmeta_fallback_prints_artifacts_once() {
 fn remote_fallback_after_rmeta_prints_each_line_once_in_order() {
     let w = PeerWorld::new();
     let marker = w.root.path().join("job-output");
+    let armed = w.root.path().join("armed");
     let peer = PeerProcess::start(
         &w,
-        &[("MMRC_TEST_JOB_OUTPUT_MARKER", marker.to_str().unwrap())],
+        &[
+            ("MMRC_TEST_JOB_OUTPUT_MARKER", marker.to_str().unwrap()),
+            ("MMRC_TEST_ARMED", armed.to_str().unwrap()),
+        ],
     );
     let pause = w.root.path().join("pause");
     mkfifo(&with_suffix(&pause, ".go"));
@@ -1133,11 +1142,13 @@ fn remote_fallback_after_rmeta_prints_each_line_once_in_order() {
         &[
             ("MMRC_TEST_REMOTE_SILENCE_MS", OsStr::new("3000")),
             ("MMRC_TEST_PAUSE_BEFORE_JOB", pause.as_os_str()),
+            ("MMRC_TEST_ARMED", armed.as_os_str()),
         ],
     );
     let hw = harness::World::new();
     let ws = hw.checkout("ws");
     c.warm_fixture(&ws, &hw.target("a"));
+    std::fs::write(&armed, b"").unwrap();
     // gen, now with a warning, is the one unit to compile: it goes to the peer, which streams
     // its rmeta, then stops; gen compiles here.
     let lib = ws.join("gen/src/lib.rs");
@@ -2249,9 +2260,15 @@ fn job_at_queued_peer_refused_busy_runs_locally() {
     let (p, peer) = peer_in_process(&w, 4, |_| {});
     let pause = w.root.path().join("pause");
     mkfifo(&with_suffix(&pause, ".go"));
-    let c = Client::start(&w, &p, &[("MMRC_TEST_PAUSE_BEFORE_JOB", pause.as_os_str())]);
+    let armed = w.root.path().join("armed");
+    let env = [
+        ("MMRC_TEST_PAUSE_BEFORE_JOB", pause.as_os_str()),
+        ("MMRC_TEST_ARMED", armed.as_os_str()),
+    ];
+    let c = Client::start(&w, &p, &env);
     let hw = harness::World::new();
     c.warm(&hw.root, "warm");
+    std::fs::write(&armed, b"").unwrap();
     let parked = Parked::start(&c, &hw.root);
     let ws = solo(&hw.root, "busy");
     let build = spawn(
@@ -2283,9 +2300,15 @@ fn a_refused_unit_goes_to_whichever_machine_is_free_first() {
     let (p, peer) = peer_in_process(&w, 4, |_| {});
     let pause = w.root.path().join("pause");
     mkfifo(&with_suffix(&pause, ".go"));
-    let c = Client::start(&w, &p, &[("MMRC_TEST_PAUSE_BEFORE_JOB", pause.as_os_str())]);
+    let armed = w.root.path().join("armed");
+    let env = [
+        ("MMRC_TEST_PAUSE_BEFORE_JOB", pause.as_os_str()),
+        ("MMRC_TEST_ARMED", armed.as_os_str()),
+    ];
+    let c = Client::start(&w, &p, &env);
     let hw = harness::World::new();
     c.warm(&hw.root, "warm");
+    std::fs::write(&armed, b"").unwrap();
     let parked = Parked::start(&c, &hw.root);
     let ws = solo(&hw.root, "busy");
     let build = spawn(
@@ -2437,9 +2460,15 @@ fn a_unit_kept_off_this_machine_waits_out_a_busy_peer() {
     let (p, peer) = peer_in_process(&w, 4, |_| {});
     let pause = w.root.path().join("pause");
     mkfifo(&with_suffix(&pause, ".go"));
-    let c = Client::start(&w, &p, &[("MMRC_TEST_PAUSE_BEFORE_JOB", pause.as_os_str())]);
+    let armed = w.root.path().join("armed");
+    let env = [
+        ("MMRC_TEST_PAUSE_BEFORE_JOB", pause.as_os_str()),
+        ("MMRC_TEST_ARMED", armed.as_os_str()),
+    ];
+    let c = Client::start(&w, &p, &env);
     let hw = harness::World::new();
     c.warm(&hw.root, "warm");
+    std::fs::write(&armed, b"").unwrap();
     let ws = solo(&hw.root, "busy");
     let before = c.stats();
     let mut cmd = c.cargo(&ws, &hw.root.join("t/busy"), &["build", "-j4"]);

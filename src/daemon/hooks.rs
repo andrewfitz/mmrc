@@ -586,6 +586,8 @@ impl Hooks {
     ///   parks there ([`park_once`]), holding its serve slot;
     /// - `MMRC_TEST_PAUSE_BEFORE_JOB=<p>`: the first remote leader to reach
     ///   [`HookPoint::BeforeOpenJob`] parks there ([`park_once`]);
+    /// - `MMRC_TEST_ARMED=<file>`: the three above do nothing until this file exists (a test's
+    ///   warm-up build may send units too);
     /// - `MMRC_TEST_OWNER`: `self` (this node owns every pre-key) or `peer` (its one peer
     ///   does) ([`Hooks::owner`]);
     /// - `MMRC_TEST_LOAD_JITTER_MS`: [`Hooks::load_jitter`];
@@ -601,10 +603,16 @@ impl Hooks {
             id.cc = cc;
             h.set_link_identity(id);
         }
+        let armed = getenv("MMRC_TEST_ARMED").map(PathBuf::from);
+        let armed = move || armed.as_ref().is_none_or(|f| f.exists());
         if let Some(marker) = getenv("MMRC_TEST_JOB_OUTPUT_MARKER") {
+            let armed = armed.clone();
             h.on(
                 HookPoint::BeforeJobOutput,
                 Arc::new(move || {
+                    if !armed() {
+                        return;
+                    }
                     let _ = std::fs::write(&marker, b"");
                     std::thread::sleep(std::time::Duration::from_secs(3600));
                 }),
@@ -616,7 +624,15 @@ impl Hooks {
         ] {
             if let Some(p) = getenv(var) {
                 let p = PathBuf::from(p);
-                h.on(point, Arc::new(move || park_once(&p)));
+                let armed = armed.clone();
+                h.on(
+                    point,
+                    Arc::new(move || {
+                        if armed() {
+                            park_once(&p);
+                        }
+                    }),
+                );
             }
         }
         if let Some(v) = getenv("MMRC_TEST_PROTOCOL").and_then(|v| v.trim().parse().ok()) {
