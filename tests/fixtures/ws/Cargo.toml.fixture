@@ -1,0 +1,8 @@
+# End-to-end fixture for mmrc (tests/e2e.rs). Path dependencies only, no registry.
+[workspace]
+resolver = "2"
+members = ["macros", "core_lib", "gen", "app", "baker", "broken", "mdir"]
+
+# mmrc never caches incremental compiles; workspace members are incremental by default.
+[profile.dev]
+incremental = false

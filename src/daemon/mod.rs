@@ -1,0 +1,36 @@
+//! The per-machine daemon: cache, single-flight and scheduling.
+
+pub mod budget;
+pub mod cold;
+pub mod conn;
+pub mod control;
+pub mod critical;
+pub mod daily;
+pub mod dirlock;
+pub mod drive;
+pub mod flight;
+pub mod follow;
+pub mod handle;
+pub mod handoff;
+pub mod hooks;
+pub mod ingest;
+pub mod janitor;
+pub mod jobserver;
+pub mod keep;
+pub mod lead;
+pub mod listen;
+pub mod memory;
+pub mod prefetch;
+pub mod procwatch;
+pub mod saved;
+pub mod scripts;
+pub mod server;
+pub mod sessions;
+pub mod slots;
+pub mod speculate;
+pub mod state;
+pub mod stats;
+pub mod stores;
+pub mod tidy;
+pub mod tune;
+pub mod unmanaged;

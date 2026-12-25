@@ -1,0 +1,14 @@
+# Fixture: a build script that runs `/usr/bin/make -j` (3.81 on macOS) on 6 targets,
+# handing it cargo's jobserver the way the cmake and autotools crates do
+# (`MAKEFLAGS` = `CARGO_MAKEFLAGS`). Each target records how many ran at its start in
+# `$OUT_DIR/counts`; `$OUT_DIR/peak` holds the largest.
+[package]
+name = "bs-make"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[profile.dev]
+incremental = false

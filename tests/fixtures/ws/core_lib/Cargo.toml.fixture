@@ -1,0 +1,14 @@
+[package]
+name = "core_lib"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+macros = { path = "../macros" }
+gen = { path = "../gen" }
+# Outside the workspace (like a registry crate): shared between checkouts.
+ext = { path = "../../vendor/ext" }

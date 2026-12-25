@@ -1,0 +1,11 @@
+name: Feature request
+description: Something mmrc should do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What you want
+      description: What you want mmrc to do, and the build or setup where you need it.
+    validations:
+      required: true

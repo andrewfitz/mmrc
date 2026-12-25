@@ -1,0 +1,12 @@
+# Fixture: a package whose bin (`build-script-x`, crate `build_script_x`) and example
+# (`build_script_ex`) are named like build scripts, beside a real build script.
+[package]
+name = "build-script-x"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[profile.dev]
+incremental = false

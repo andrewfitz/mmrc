@@ -1,0 +1,1794 @@
+//! Set-and-forget storage inside live target dirs: the units each request names,
+//! the rule that makes a superseded unit dead, and the prune that moves dead units' files into
+//! the janitor's journaled trash.
+//!
+//! A unit is one `<name>-<hash>` of one profile dir, as cargo lays it out:
+//! - cargo 1.100's build-dir layout (checked with `cargo -V` against a real target dir): one
+//!   dir per unit, `<profile>/build/<pkg>/<hash>/`, holding `fingerprint/`, `out/` (the
+//!   compile's `--out-dir`, or a build script's `OUT_DIR`) and, for a build-script run, `run/`. The unit is named by that dir: `<pkg>`, `<hash>`;
+//! - the classic layout: `<profile>/deps/{lib<crate>-<hash>.*,<crate>-<hash>[.*]}` named by
+//!   `--crate-name` and `-C extra-filename`, its `.fingerprint/<pkg>-<hash>` only where that dir
+//!   proves to be the same unit (see [`unit_paths`]), and a build script's run dir
+//!   `build/<pkg>-<hash>` named by its `OUT_DIR`.
+//!
+//! Safety: only units mmrc recorded are pruned,
+//! every `.cargo-*lock` of the target dir is held through the moves, no live process may use
+//! a file (looked at twice, and again after the moves), and the files go to a journaled trash
+//! dir that the janitor deletes later (also when the prune was cut short: never put back). A
+//! unit whose files can't be told with certainty, and a build script's compile dir, are never
+//! pruned.
+
+use crate::daemon::janitor::{self, JournalLock, TargetRecord};
+use crate::sys::fs::OsStrExt;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// One unit in one profile dir: "<name>-<hash>" as cargo names its deps/, .fingerprint/ and
+/// build/ entries (in the build-dir layout, `<name>` is the package of `build/<name>/<hash>`).
+/// The profile dir is shared: [`Units`] keeps one copy of each.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub struct UnitId {
+    pub profile_dir: Arc<Path>,
+    pub name: String,
+    pub hash: String,
+}
+
+/// What mmrc knows of a unit.
+#[derive(Clone, Debug)]
+pub struct UnitRecord {
+    pub id: UnitId,
+    /// What it builds, so only a newer unit of the same target and emit supersedes it (b):
+    /// `lib <crate>`, `bin <crate>`, `test <crate>` (a compile that links), the same with
+    /// `-meta` (`cargo check`, clippy: metadata only, `lib-meta <crate>`), or `run` (a build
+    /// script's run). One known only from an `.rmeta` it was named by starts with
+    /// [`KIND_UNSURE`]: it neither supersedes nor is superseded.
+    pub kind: String,
+    /// When it was first seen (compiled, hit, or named as an input).
+    pub produced: SystemTime,
+    /// When a request last compiled or hit it (`UNIX_EPOCH`: only ever named as an input).
+    pub last_seen: SystemTime,
+    /// When a request last named it as an input.
+    pub last_referenced: SystemTime,
+    /// The build of the request that last saw it.
+    pub last_build: u64,
+    /// The units it was built from: its `--extern`s and its build script's run.
+    pub inputs: Vec<UnitId>,
+}
+
+/// The units recorded, in the state dir (written aside as `units.tmp-<pid>`).
+pub const UNITS_FILE: &str = "units";
+
+/// `<dir>/units` starts with this byte; anything else reads as no records, so nothing is pruned
+/// until units are seen again.
+const UNITS_FORMAT: u8 = 1;
+
+/// The manifest a prune's trash dir holds (the paths moved, relative to the profile dir, one
+/// per line): it marks the dir as a prune's, which the janitor deletes even when the prune was
+/// cut short ([`is_prune_trash`]).
+pub const PRUNE_MANIFEST: &str = ".mmrc-prune";
+
+/// A role of an input.
+pub const KIND_RUN: &str = "run";
+
+/// Starts the kind of a unit whose emit is not known (see [`UnitRecord::kind`]).
+pub const KIND_UNSURE: char = '?';
+
+/// `<dir>/units` after its format byte (postcard): profile dirs once, records naming theirs and
+/// their inputs by index.
+#[derive(Serialize, Deserialize)]
+struct SavedUnits {
+    /// Saved as the daemon exited: nothing seen since is missing.
+    clean: bool,
+    dirs: Vec<PathBuf>,
+    records: Vec<Saved>,
+}
+
+/// A [`UnitRecord`] as saved: times in ms since the epoch (0: never), inputs as indexes into
+/// [`SavedUnits::records`] (an input with no record is dropped).
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    dir: u32,
+    name: String,
+    hash: String,
+    kind: String,
+    produced: u64,
+    last_seen: u64,
+    last_referenced: u64,
+    last_build: u64,
+    inputs: Vec<u32>,
+}
+
+fn to_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn from_ms(ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms)
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    records: HashMap<UnitId, Arc<UnitRecord>>,
+    /// One copy of each profile dir the records name.
+    dirs: HashSet<Arc<Path>>,
+    dirty: bool,
+    saved_at: Option<Instant>,
+}
+
+impl Inner {
+    /// `id` naming the shared copy of its profile dir.
+    fn intern(&mut self, mut id: UnitId) -> UnitId {
+        match self.dirs.get(&id.profile_dir) {
+            Some(d) => id.profile_dir = d.clone(),
+            None => {
+                self.dirs.insert(id.profile_dir.clone());
+            }
+        }
+        id
+    }
+}
+
+/// `id` with its profile dir's `..` resolved ([`janitor::resolve_parents`]), each profile dir
+/// resolved once per `memo`. Read outside the records' lock: a sick volume holds up no other
+/// request.
+fn resolved(mut id: UnitId, memo: &mut HashMap<Arc<Path>, Arc<Path>>) -> UnitId {
+    if id
+        .profile_dir
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        let at = (memo.entry(id.profile_dir.clone()))
+            .or_insert_with_key(|p| janitor::resolve_parents(p).into())
+            .clone();
+        id.profile_dir = at;
+    }
+    id
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The units requests named, kept in `<dir>/units` (a format byte, then postcard). Requests only
+/// change the records in memory; the file is written by [`Units::save_if_due`] (the daemon's
+/// timer and the tidy pass: at most once a [`janitor::SAVE_EVERY`], and only if something
+/// changed) and at exit, from a snapshot taken without copying the records.
+#[derive(Debug)]
+pub struct Units {
+    path: PathBuf,
+    inner: Mutex<Inner>,
+    /// Held while the file is written.
+    writing: Mutex<()>,
+    /// The daemon drains: the next one owns the file (see [`Units::hand_over`]).
+    handed_over: std::sync::atomic::AtomicBool,
+}
+
+impl Units {
+    /// The records saved at `path` (none if it is missing, unreadable or of another format). A
+    /// file not saved at exit may lack the uses of up to [`janitor::SAVE_EVERY`] after it was
+    /// written: the records seen or referenced within [`janitor::LOST_USE_WINDOW`] before it
+    /// was written count as referenced then; the others keep their times.
+    pub fn open(path: &Path) -> Units {
+        let saved = fs::read(path).ok().and_then(|b| match b.split_first() {
+            Some((&UNITS_FORMAT, rest)) => postcard::from_bytes::<SavedUnits>(rest).ok(),
+            _ => None,
+        });
+        let mut inner = Inner::default();
+        if let Some(s) = saved {
+            let floor = janitor::unsaved_floor(path, s.clean);
+            let dirs: Vec<Arc<Path>> = s.dirs.into_iter().map(Arc::from).collect();
+            let ids: Vec<Option<UnitId>> = (s.records.iter())
+                .map(|r| {
+                    Some(UnitId {
+                        profile_dir: dirs.get(r.dir as usize)?.clone(),
+                        name: r.name.clone(),
+                        hash: r.hash.clone(),
+                    })
+                })
+                .collect();
+            for (r, id) in s.records.into_iter().zip(&ids) {
+                let Some(id) = id.clone() else {
+                    continue;
+                };
+                let mut last_referenced = from_ms(r.last_referenced);
+                if let Some((f, since)) = floor
+                    && from_ms(r.last_seen.max(r.last_referenced)) >= since
+                {
+                    last_referenced = last_referenced.max(f);
+                }
+                let rec = UnitRecord {
+                    id: id.clone(),
+                    kind: r.kind,
+                    produced: from_ms(r.produced),
+                    last_seen: from_ms(r.last_seen),
+                    last_referenced,
+                    last_build: r.last_build,
+                    inputs: (r.inputs.iter())
+                        .filter_map(|i| ids.get(*i as usize).cloned().flatten())
+                        .collect(),
+                };
+                inner.records.insert(id, Arc::new(rec));
+            }
+            inner.dirs = dirs.into_iter().collect();
+        }
+        Units {
+            path: path.to_path_buf(),
+            inner: Mutex::new(inner),
+            writing: Mutex::new(()),
+            handed_over: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The daemon drains, and another may serve the state dir now: the file is never
+    /// written again (see [`janitor::Targets::hand_over`]).
+    pub fn hand_over(&self) {
+        self.handed_over
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A request compiled or hit `unit` (a `kind`, see [`UnitRecord::kind`]) of build `build`
+    /// at `now`, built from `inputs` (each with its kind), which are referenced too. Only the
+    /// records in memory change. A profile dir spelled with `..` is recorded resolved, as its
+    /// target dir is ([`janitor::resolve_parents`]).
+    pub fn seen(
+        &self,
+        unit: UnitId,
+        kind: &str,
+        inputs: Vec<(UnitId, String)>,
+        build: u64,
+        now: SystemTime,
+    ) {
+        let mut memo = HashMap::new();
+        let unit = resolved(unit, &mut memo);
+        let inputs: Vec<(UnitId, String)> = (inputs.into_iter())
+            .map(|(u, k)| (resolved(u, &mut memo), k))
+            .collect();
+        let mut i = lock(&self.inner);
+        let inputs: Vec<UnitId> = (inputs.into_iter())
+            .map(|(input, k)| {
+                let input = i.intern(input);
+                reference(&mut i, &input, &k, now);
+                input
+            })
+            .collect();
+        let unit = i.intern(unit);
+        let r = i.records.entry(unit.clone()).or_insert_with(|| {
+            Arc::new(UnitRecord {
+                id: unit,
+                kind: kind.to_string(),
+                produced: now,
+                last_seen: UNIX_EPOCH,
+                last_referenced: UNIX_EPOCH,
+                last_build: build,
+                inputs: Vec::new(),
+            })
+        });
+        let r = Arc::make_mut(r);
+        if r.kind != kind {
+            r.kind = kind.to_string();
+        }
+        r.last_seen = r.last_seen.max(now);
+        r.last_build = build;
+        r.inputs = inputs;
+        i.dirty = true;
+    }
+
+    /// `unit` (a `kind`) was named as an input at `now`.
+    pub fn referenced(&self, unit: &UnitId, kind: &str, now: SystemTime) {
+        let unit = resolved(unit.clone(), &mut HashMap::new());
+        let mut i = lock(&self.inner);
+        let unit = i.intern(unit);
+        reference(&mut i, &unit, kind, now);
+    }
+
+    /// Forget every unit inside `target_dir` (reclaimed, or gone).
+    pub fn forget_dir(&self, target_dir: &Path) {
+        let mut i = lock(&self.inner);
+        let before = i.records.len();
+        i.records
+            .retain(|id, _| !id.profile_dir.starts_with(target_dir));
+        i.dirs.retain(|d| !d.starts_with(target_dir));
+        if i.records.len() != before {
+            i.dirty = true;
+        }
+    }
+
+    /// Forget `units` (pruned).
+    pub fn forget(&self, units: &[UnitId]) {
+        let mut i = lock(&self.inner);
+        for u in units {
+            if i.records.remove(u).is_some() {
+                i.dirty = true;
+            }
+        }
+    }
+
+    /// Every record (shared, not copied).
+    pub fn list(&self) -> Vec<Arc<UnitRecord>> {
+        lock(&self.inner).records.values().cloned().collect()
+    }
+
+    /// Write the file if something changed and it was last written
+    /// [`janitor::SAVE_EVERY`] ago or more.
+    pub fn save_if_due(&self) {
+        self.save(false);
+    }
+
+    /// Write the file now, marked as saved at exit.
+    pub fn save_at_exit(&self) {
+        self.save(true);
+    }
+
+    fn save(&self, at_exit: bool) {
+        if self.handed_over.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let due = |i: &Inner| {
+            i.dirty
+                && i.saved_at
+                    .is_none_or(|t| t.elapsed() >= janitor::SAVE_EVERY)
+        };
+        if !at_exit && !due(&lock(&self.inner)) {
+            return;
+        }
+        let _one = if at_exit {
+            lock(&self.writing)
+        } else {
+            match self.writing.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        };
+        // The snapshot: one pointer per record, under the lock; everything else outside it.
+        let records: Vec<Arc<UnitRecord>> = {
+            let mut i = lock(&self.inner);
+            if !at_exit && !due(&i) {
+                return;
+            }
+            i.dirty = false;
+            i.saved_at = Some(Instant::now());
+            i.records.values().cloned().collect()
+        };
+        let res = encode(&records, at_exit)
+            .map_err(io::Error::other)
+            .and_then(|b| write_aside(&self.path, &b));
+        if let Err(e) = res {
+            lock(&self.inner).dirty = true;
+            crate::log::limited("units_save", |n| {
+                tracing::warn!("saving {}: {e}{}", self.path.display(), crate::log::more(n))
+            });
+        }
+    }
+}
+
+/// `records` as the units file's bytes (see [`SavedUnits`]).
+fn encode(records: &[Arc<UnitRecord>], clean: bool) -> postcard::Result<Vec<u8>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut dir_ix: HashMap<&Path, u32> = HashMap::new();
+    let index: HashMap<&UnitId, u32> = (records.iter().enumerate())
+        .map(|(n, r)| (&r.id, n as u32))
+        .collect();
+    let saved: Vec<Saved> = (records.iter())
+        .map(|r| {
+            let dir = *dir_ix.entry(&r.id.profile_dir).or_insert_with(|| {
+                dirs.push(r.id.profile_dir.to_path_buf());
+                (dirs.len() - 1) as u32
+            });
+            Saved {
+                dir,
+                name: r.id.name.clone(),
+                hash: r.id.hash.clone(),
+                kind: r.kind.clone(),
+                produced: to_ms(r.produced),
+                last_seen: to_ms(r.last_seen),
+                last_referenced: to_ms(r.last_referenced),
+                last_build: r.last_build,
+                inputs: r
+                    .inputs
+                    .iter()
+                    .filter_map(|i| index.get(i).copied())
+                    .collect(),
+            }
+        })
+        .collect();
+    let all = SavedUnits {
+        clean,
+        dirs,
+        records: saved,
+    };
+    postcard::to_extend(&all, vec![UNITS_FORMAT])
+}
+
+/// Write `bytes` to `path` aside (`<path>.tmp-<pid>`), then rename it into place.
+fn write_aside(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let res = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Record that `unit` (a `kind`, its profile dir interned) was named as an input at `now`. A
+/// kind only told from an `.rmeta` ([`KIND_UNSURE`]) never replaces a sure one; a sure one
+/// replaces it.
+fn reference(i: &mut Inner, unit: &UnitId, kind: &str, now: SystemTime) {
+    let r = i.records.entry(unit.clone()).or_insert_with(|| {
+        Arc::new(UnitRecord {
+            id: unit.clone(),
+            kind: kind.to_string(),
+            produced: now,
+            last_seen: UNIX_EPOCH,
+            last_referenced: UNIX_EPOCH,
+            last_build: 0,
+            inputs: Vec::new(),
+        })
+    });
+    let r = Arc::make_mut(r);
+    r.last_referenced = r.last_referenced.max(now);
+    if r.kind.starts_with(KIND_UNSURE) && !kind.starts_with(KIND_UNSURE) {
+        r.kind = kind.to_string();
+    }
+    i.dirty = true;
+}
+
+/// `s` is a hash as cargo writes them: 8 to 64 lowercase hex digits.
+pub(crate) fn is_hash(s: &str) -> bool {
+    (8..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `<name>-<hash>`, split, if it has that shape.
+fn name_hash(s: &str) -> Option<(&str, &str)> {
+    let (n, h) = s.rsplit_once('-')?;
+    (!n.is_empty() && is_hash(h)).then_some((n, h))
+}
+
+fn file_name(p: &Path) -> Option<&str> {
+    p.file_name()?.to_str()
+}
+
+/// The unit of an artifact path, as cargo lays them out (see the module docs), or `None`:
+/// - classic: `<profile>/deps/lib<n>-<h>.{rlib,rmeta,so,dylib,a}` and `<profile>/deps/<n>-<h>`
+///   or `<n>-<h>.d` (`<n>` the crate), `<profile>/.fingerprint/<n>-<h>` and
+///   `<profile>/build/<n>-<h>` (`<n>` the package), or a path inside either of the last two;
+/// - build-dir layout: `<profile>/build/<pkg>/<h>`, or a path inside its `out/`,
+///   `fingerprint/` or `run/`.
+///
+/// Anchored at the end of the path: a `deps/` entry is classic wherever the target dir is, and
+/// a `build/<x>/<hex>` the target dir sits under (`…/build/proj/2024abcd/target/…`) names no
+/// unit.
+pub fn unit_of_path(p: &Path) -> Option<UnitId> {
+    let comps: Vec<&str> = p
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<_>>()?;
+    let id = |i: usize, name: &str, hash: &str| -> Option<UnitId> {
+        let profile: PathBuf = p.components().take(i).collect();
+        profile.parent()?;
+        Some(UnitId {
+            profile_dir: profile.into(),
+            name: name.to_string(),
+            hash: hash.to_string(),
+        })
+    };
+    let n = comps.len();
+    // Classic: an entry of `deps/`.
+    if n >= 2 && comps[n - 2] == "deps" {
+        let f = comps[n - 1];
+        let (stem, ext) = match f.split_once('.') {
+            Some((s, e)) => (s, Some(e)),
+            None => (f, None),
+        };
+        let (name, hash) = name_hash(stem)?;
+        let name = match ext {
+            None | Some("d") => name,
+            Some("rlib" | "rmeta" | "so" | "dylib" | "a") => name.strip_prefix("lib")?,
+            Some(_) => return None,
+        };
+        return (!name.is_empty()).then(|| id(n - 2, name, hash)).flatten();
+    }
+    // The build-dir layout: `build/<pkg>/<hash>` ending the path, or followed by one of a
+    // unit dir's own dirs.
+    for i in (0..n).rev() {
+        if comps[i] == "build"
+            && let (Some(pkg), Some(h)) = (comps.get(i + 1), comps.get(i + 2))
+            && is_hash(h)
+            && !pkg.is_empty()
+            && comps
+                .get(i + 3)
+                .is_none_or(|c| matches!(*c, "out" | "fingerprint" | "run"))
+        {
+            return id(i, pkg, h);
+        }
+    }
+    // Classic: `.fingerprint/<n>-<h>` and `build/<n>-<h>`, and below.
+    for i in (0..n.saturating_sub(1)).rev() {
+        if comps[i] == ".fingerprint" || comps[i] == "build" {
+            let (name, hash) = name_hash(comps[i + 1])?;
+            return id(i, name, hash);
+        }
+    }
+    None
+}
+
+/// The unit a compile writes: its `--out-dir` `out_dir` (absolute), `--crate-name` and
+/// `-C extra-filename`. In the build-dir layout the out dir names it
+/// (`<profile>/build/<pkg>/<hash>/out`); in the classic layout it is `<profile>/deps` and the
+/// crate name and extra filename name it, or, for a build script's compile (`build_script_*`),
+/// its out dir `<profile>/build/<pkg>-<hash>`. Anything else has none. A build script's
+/// compile is recorded so that its inputs stay reachable; [`unit_paths`] never prunes it.
+pub fn unit_of_compile(out_dir: &Path, crate_name: &str, extra_filename: &str) -> Option<UnitId> {
+    if file_name(out_dir) == Some("out") {
+        let u = unit_of_path(out_dir.parent()?)?;
+        let dir = u.profile_dir.join("build").join(&u.name).join(&u.hash);
+        return (dir == out_dir.parent()?).then_some(u);
+    }
+    if crate_name.starts_with("build_script_") {
+        let u = unit_of_path(out_dir)?;
+        let dir = (u.profile_dir.join("build")).join(format!("{}-{}", u.name, u.hash));
+        return (dir == out_dir).then_some(u);
+    }
+    if file_name(out_dir) == Some("deps") {
+        let hash = extra_filename.strip_prefix('-').filter(|h| is_hash(h))?;
+        return Some(UnitId {
+            profile_dir: out_dir.parent()?.into(),
+            name: crate_name.to_string(),
+            hash: hash.to_string(),
+        });
+    }
+    None
+}
+
+/// A build script's run, named by the `OUT_DIR` it gave a compile: `<profile>/build/<pkg>/<h>/out`
+/// or `<profile>/build/<pkg>-<h>/out`.
+pub fn unit_of_out_dir(out_dir: &Path) -> Option<UnitId> {
+    if file_name(out_dir) != Some("out") {
+        return None;
+    }
+    let dir = out_dir.parent()?;
+    let u = unit_of_path(dir)?;
+    let new = u.profile_dir.join("build").join(&u.name).join(&u.hash);
+    let classic = u
+        .profile_dir
+        .join("build")
+        .join(format!("{}-{}", u.name, u.hash));
+    (dir == new || dir == classic).then_some(u)
+}
+
+/// What a compile builds (see [`UnitRecord::kind`]): `link` false for a metadata-only compile
+/// (`cargo check`, clippy).
+pub fn kind_of(crate_name: &str, bin: bool, test: bool, link: bool) -> String {
+    let role = if test {
+        "test"
+    } else if bin {
+        "bin"
+    } else {
+        "lib"
+    };
+    let meta = if link { "" } else { "-meta" };
+    format!("{role}{meta} {crate_name}")
+}
+
+/// The kind of an `--extern` file `lib<crate>-<hash>.<ext>`: `lib <crate>` for what only a
+/// linking compile writes (`.rlib`, `.so`, `.dylib`, `.a`); for an `.rmeta`, which both a
+/// check and a pipelined build write, `?lib <crate>` ([`KIND_UNSURE`]).
+pub fn extern_kind(p: &Path) -> Option<String> {
+    let f = file_name(p)?;
+    let (stem, ext) = f.split_once('.')?;
+    let (name, _) = name_hash(stem)?;
+    let name = name.strip_prefix("lib")?;
+    match ext {
+        "rmeta" => Some(format!("{KIND_UNSURE}lib {name}")),
+        "rlib" | "so" | "dylib" | "a" => Some(format!("lib {name}")),
+        _ => None,
+    }
+}
+
+/// The units that can go: each has a record (a), a newer unit of the same name and
+/// kind in the same profile dir (b), was neither seen nor referenced within `keep_for` (c),
+/// and can't be reached through recorded inputs from a kept unit (d): one seen or referenced
+/// within `keep_for`, one of the newest build of its profile dir, or one no newer unit
+/// supersedes. A unit of the newest build is never dead, however long ago it was seen; a check
+/// unit never supersedes a build unit, nor the other way round ([`UnitRecord::kind`]).
+pub fn dead_units(records: &[Arc<UnitRecord>], now: SystemTime, keep_for: Duration) -> Vec<UnitId> {
+    let recent = |r: &UnitRecord| {
+        now.duration_since(r.last_seen.max(r.last_referenced))
+            .map_or(true, |d| d <= keep_for)
+    };
+    // The newest build of each profile dir: that of its most recently seen unit (all of them,
+    // on a tie).
+    let mut newest: HashMap<&Path, (SystemTime, HashSet<u64>)> = HashMap::new();
+    for r in records.iter().filter(|r| r.last_seen > UNIX_EPOCH) {
+        let e = newest
+            .entry(&*r.id.profile_dir)
+            .or_insert_with(|| (r.last_seen, HashSet::new()));
+        if r.last_seen > e.0 {
+            *e = (r.last_seen, HashSet::new());
+        }
+        if r.last_seen == e.0 {
+            e.1.insert(r.last_build);
+        }
+    }
+    let of_newest = |r: &UnitRecord| {
+        r.last_seen > UNIX_EPOCH
+            && newest
+                .get(&*r.id.profile_dir)
+                .is_some_and(|(_, b)| b.contains(&r.last_build))
+    };
+    fn key(r: &UnitRecord) -> (&Path, &str, &str) {
+        (&r.id.profile_dir, &r.id.name, &r.kind)
+    }
+    // The newest production of each (profile dir, name, kind) whose kind is sure.
+    let mut latest: HashMap<(&Path, &str, &str), SystemTime> = HashMap::new();
+    for r in records.iter().filter(|r| !r.kind.starts_with(KIND_UNSURE)) {
+        let e = latest.entry(key(r)).or_insert(r.produced);
+        *e = (*e).max(r.produced);
+    }
+    let superseded = |r: &UnitRecord| latest.get(&key(r)).is_some_and(|t| *t > r.produced);
+    // Kept, and so are their inputs: units seen or referenced lately, of the newest build, or
+    // superseded by nothing.
+    let by_id: HashMap<&UnitId, &UnitRecord> = records.iter().map(|r| (&r.id, &**r)).collect();
+    let mut reachable: HashSet<&UnitId> = HashSet::new();
+    let mut todo: Vec<&UnitId> = records
+        .iter()
+        .filter(|r| recent(r) || of_newest(r) || !superseded(r))
+        .map(|r| &r.id)
+        .collect();
+    while let Some(id) = todo.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        if let Some(r) = by_id.get(id) {
+            todo.extend(r.inputs.iter().filter(|i| !reachable.contains(i)));
+        }
+    }
+    let mut dead: Vec<UnitId> = records
+        .iter()
+        .filter(|r| !reachable.contains(&r.id))
+        .map(|r| r.id.clone())
+        .collect();
+    dead.sort();
+    dead
+}
+
+/// `p` is a real directory (not a link).
+fn real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// `profile` is a real directory inside `target`, with no link between them.
+fn inside(target: &Path, profile: &Path) -> bool {
+    let Ok(rel) = profile.strip_prefix(target) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let mut at = target.to_path_buf();
+    rel.components().all(|c| {
+        at.push(c);
+        matches!(c, std::path::Component::Normal(_)) && real_dir(&at)
+    })
+}
+
+/// Entries of `d`, by name (none if it can't be read).
+fn entries(d: &Path) -> Vec<String> {
+    fs::read_dir(d)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect()
+}
+
+/// `s` with `-` as `_` (a package name as a crate name).
+fn crate_form(s: &str) -> String {
+    s.replace('-', "_")
+}
+
+/// A build script's compile: `build/<pkg>/<hash>` holding its binary or its compile
+/// fingerprint (build-dir layout), or `build/<pkg>-<hash>` holding `build-script-*` or
+/// `build_script_*` (classic, whatever the script is named). Only a whole-dir reclaim takes
+/// these.
+fn build_script_compile(dir: &Path) -> bool {
+    let named = |d: &Path, prefixes: &[&str]| {
+        entries(d)
+            .iter()
+            .any(|n| prefixes.iter().any(|p| n.starts_with(p)))
+    };
+    named(dir, &["build-script-", "build_script_"])
+        || named(&dir.join("out"), &["build_script_", "build-script-"])
+        || named(&dir.join("fingerprint"), &["build-script-"])
+}
+
+/// Whether classic `.fingerprint/<x>-<hash>` dir `d` is unit `u`'s: its package part is the
+/// unit's name (modulo `-`/`_`), or one of its fingerprint files names the unit's target
+/// (`lib-<crate>`, `bin-<crate>`, `test-lib-<crate>`, ...). A build script's compile
+/// fingerprint never is.
+fn fingerprint_of(d: &Path, u: &UnitId) -> bool {
+    let Some((pkg, _)) = file_name(d).and_then(name_hash) else {
+        return false;
+    };
+    let files = entries(d);
+    if files
+        .iter()
+        .any(|f| f.starts_with("build-script-build") || f.starts_with("dep-build-script"))
+    {
+        return false;
+    }
+    let want = crate_form(&u.name);
+    crate_form(pkg) == want
+        || files.iter().any(|f| {
+            let f = f.strip_suffix(".json").unwrap_or(f);
+            crate_form(f)
+                .strip_suffix(&want)
+                .is_some_and(|rest| rest.ends_with('_') && !rest.starts_with("dep_"))
+        })
+}
+
+/// The files of dead units `dead`, as (profile dir, path relative to it), for those of
+/// `target` whose profile dir is a real dir inside it:
+/// - build-dir layout: the unit's dir `build/<name>/<hash>`, unless it is a build script's
+///   compile;
+/// - classic: `deps/` entries named `<name>-<hash>`, `lib<name>-<hash>` (and anything after a
+///   `.`), the `.fingerprint/*-<hash>` dir that proves to be the unit's ([`fingerprint_of`]),
+///   and a build script's run dir `build/<name>-<hash>`.
+pub fn unit_paths(target: &Path, dead: &[UnitId]) -> Vec<(PathBuf, PathBuf)> {
+    unit_paths_counted(target, dead).0
+}
+
+/// [`unit_paths`], and how many of `dead` have files among them (a build script's compile,
+/// or a unit whose files are gone, has none).
+pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, PathBuf)>, u64) {
+    let mut out = Vec::new();
+    let mut with_files = 0;
+    let mut listed: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut list = |d: PathBuf| {
+        listed
+            .entry(d.clone())
+            .or_insert_with(|| entries(&d))
+            .clone()
+    };
+    for u in dead {
+        let p = &u.profile_dir;
+        if !inside(target, p) {
+            continue;
+        }
+        let before = out.len();
+        let unit_dir = Path::new("build").join(&u.name).join(&u.hash);
+        if real_dir(&p.join(&unit_dir)) && is_hash(&u.hash) {
+            if !build_script_compile(&p.join(&unit_dir)) {
+                out.push((p.to_path_buf(), unit_dir));
+                with_files += 1;
+            }
+            continue;
+        }
+        let base = format!("{}-{}", u.name, u.hash);
+        for f in list(p.join("deps")) {
+            let rest = f.strip_prefix("lib").and_then(|r| r.strip_prefix(&base));
+            let ours = f == base
+                || f.strip_prefix(&base).is_some_and(|r| r.starts_with('.'))
+                || rest.is_some_and(|r| r.starts_with('.'));
+            if ours {
+                out.push((p.to_path_buf(), Path::new("deps").join(f)));
+            }
+        }
+        let suffix = format!("-{}", u.hash);
+        for f in list(p.join(".fingerprint")) {
+            let d = p.join(".fingerprint").join(&f);
+            if f.ends_with(&suffix) && real_dir(&d) && fingerprint_of(&d, u) {
+                out.push((p.to_path_buf(), Path::new(".fingerprint").join(f)));
+            }
+        }
+        let run = Path::new("build").join(&base);
+        if real_dir(&p.join(&run)) && !build_script_compile(&p.join(&run)) {
+            out.push((p.to_path_buf(), run));
+        }
+        if out.len() > before {
+            with_files += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    (out, with_files)
+}
+
+/// The newest modification time of `p` and everything under it, following no link.
+fn newest_mtime(p: &Path) -> Option<SystemTime> {
+    let m = fs::symlink_metadata(p).ok()?;
+    let mut t = m.modified().ok()?;
+    if m.is_dir() {
+        for e in fs::read_dir(p).ok()?.flatten() {
+            t = t.max(newest_mtime(&e.path())?);
+        }
+    }
+    Some(t)
+}
+
+/// The profile dirs of `target`: `<target>/<profile>` and `<target>/<triple>/<profile>`,
+/// real dirs only.
+fn profile_dirs(target: &Path) -> Vec<PathBuf> {
+    let subdirs = |d: &Path| -> Vec<PathBuf> {
+        entries(d)
+            .into_iter()
+            .map(|n| d.join(n))
+            .filter(|p| real_dir(p))
+            .collect()
+    };
+    let top = subdirs(target);
+    top.iter()
+        .cloned()
+        .chain(top.iter().flat_map(|d| subdirs(d)))
+        .collect()
+}
+
+/// `incremental/<name>-<hash>` dirs of `target`'s profile dirs (as (profile dir, relative
+/// path)) whose newest file is older than `cutoff`: incremental state (cargo's, or the
+/// `cache-first` mode's) no compile used since. Anything unreadable stays.
+pub fn stale_incremental(target: &Path, cutoff: SystemTime) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    for p in profile_dirs(target) {
+        let inc = p.join("incremental");
+        if !real_dir(&inc) {
+            continue;
+        }
+        for f in entries(&inc) {
+            let d = inc.join(&f);
+            // `<crate>-<base-36 hash>`, as rustc names a crate's sessions dir.
+            let named = f.rsplit_once('-').is_some_and(|(n, h)| {
+                !n.is_empty()
+                    && h.len() >= 8
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+            });
+            if named && real_dir(&d) && newest_mtime(&d).is_some_and(|t| t < cutoff) {
+                out.push((p.clone(), Path::new("incremental").join(f)));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Bytes `p` frees once deleted along with the rest of a prune, as a whole-dir reclaim counts
+/// them ([`janitor::freed_by`]): a file's private bytes, none of the blocks a
+/// clone shares with the store (a cache hit's restore); a file with more links only once the
+/// prune has met them all (`links` counts them).
+fn freed_bytes(p: &Path, links: &mut HashMap<(u64, u64), u64>) -> u64 {
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return 0;
+    };
+    if m.is_dir() {
+        fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| freed_bytes(&e.path(), links))
+            .sum()
+    } else if m.is_file() {
+        janitor::freed_by(p, &m, links)
+    } else {
+        0
+    }
+}
+
+/// Prune dead units `dead` of target dir `target_dir` (their [`unit_paths`]) under
+/// [`prune_paths`]'s checks. `None`: a `.cargo-lock` is held or a file is in use.
+pub fn prune(
+    target_dir: &Path,
+    dead: &[UnitId],
+    trash: &JournalLock<'_>,
+) -> io::Result<Option<u64>> {
+    prune_paths(target_dir, &unit_paths(target_dir, dead), trash)
+}
+
+/// One profile dir's moves into its trash dir.
+struct Moves {
+    profile: PathBuf,
+    trash: PathBuf,
+    moved: Vec<PathBuf>,
+}
+
+/// Move `paths` ((profile dir, path relative to it), all inside target dir `target_dir`) into
+/// the journaled trash, with the checks:
+/// 1. refuse a dir that is not a plain cargo target dir (an `InvalidInput` error);
+/// 2. take every `.cargo-*lock` in it, non-blocking, and hold them;
+/// 3. refuse while a process may use one of the files ([`janitor::idle_twice`]);
+/// 4. per profile dir, journal `<profile>.mmrc-trash-<n>` as pending, write its manifest,
+///    and move the files into it (same relative paths);
+/// 5. check again (new locks, processes on the files where they were and where they are): if
+///    anything is in use, put everything back; else mark the trash dirs ready.
+///
+/// `Ok(None)` if anything is held or in use (nothing moved); `Some(bytes)` freed once the
+/// janitor empties the trash.
+pub fn prune_paths(
+    target_dir: &Path,
+    paths: &[(PathBuf, PathBuf)],
+    trash: &JournalLock<'_>,
+) -> io::Result<Option<u64>> {
+    if paths.is_empty() {
+        return Ok(Some(0));
+    }
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not pruning in {}: {why}", target_dir.display()),
+        ))
+    };
+    let record = TargetRecord {
+        dir: target_dir.to_path_buf(),
+        dev: None,
+        checkouts: Vec::new(),
+        last_used: UNIX_EPOCH,
+    };
+    if let Some(why) = janitor::unsafe_to_reclaim(&record) {
+        return refuse(why);
+    }
+    let mut by_profile: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
+    for (p, rel) in paths {
+        let plain = rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || !inside(target_dir, p) {
+            return refuse("a path outside its profile dirs");
+        }
+        by_profile.entry(p).or_default().push(rel);
+    }
+    let found = match janitor::scan(target_dir)? {
+        Ok(s) => s,
+        Err(why) => return refuse(why),
+    };
+    let mut held = janitor::Held::default();
+    if !held.take(&found.locks)? {
+        return Ok(None);
+    }
+    let files: Vec<PathBuf> = paths.iter().map(|(p, rel)| p.join(rel)).collect();
+    if !janitor::idle_twice(&files, &[]) {
+        return Ok(None);
+    }
+    let mut links = HashMap::new();
+    let bytes: u64 = files.iter().map(|f| freed_bytes(f, &mut links)).sum();
+    let mut done: Vec<Moves> = Vec::new();
+    for (profile, rels) in by_profile {
+        match move_into_trash(profile, &rels, trash) {
+            Ok(m) => done.push(m),
+            Err(e) => {
+                put_back(&done, trash);
+                return Err(e);
+            }
+        }
+    }
+    // Test hook: the daemon dies with the files moved and the trash still pending.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("MMRC_TEST_PRUNE_EXIT").is_some() {
+        std::process::exit(86);
+    }
+    let mut watched: Vec<PathBuf> = files.clone();
+    for m in &done {
+        watched.push(m.trash.clone());
+    }
+    let still_free = match janitor::scan(target_dir) {
+        Ok(Ok(again)) => held.take(&again.locks).unwrap_or(false),
+        _ => false,
+    } && matches!(janitor::in_use(&watched, &[]), Ok(false));
+    if !still_free {
+        put_back(&done, trash);
+        return Ok(None);
+    }
+    for m in &done {
+        if let Err(e) = trash.ready(&m.trash) {
+            put_back(&done, trash);
+            return Err(e);
+        }
+    }
+    drop(held);
+    Ok(Some(bytes))
+}
+
+/// Journal a trash dir for `profile`, write its manifest of `rels`, and move them into it.
+/// On an error, what moved is put back.
+fn move_into_trash(profile: &Path, rels: &[&Path], trash: &JournalLock<'_>) -> io::Result<Moves> {
+    let t = janitor::trash_name(profile);
+    trash.add(&t)?;
+    let mut m = Moves {
+        profile: profile.to_path_buf(),
+        trash: t.clone(),
+        moved: Vec::new(),
+    };
+    let mut manifest = Vec::new();
+    for r in rels {
+        manifest.extend_from_slice(r.as_os_str().as_bytes());
+        manifest.push(b'\n');
+    }
+    let res = fs::create_dir(&t).and_then(|()| fs::write(t.join(PRUNE_MANIFEST), manifest));
+    if let Err(e) = res {
+        put_back(std::slice::from_ref(&m), trash);
+        return Err(e);
+    }
+    for r in rels {
+        let (from, to) = (profile.join(r), t.join(r));
+        let res = to
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::rename(&from, &to));
+        match res {
+            Ok(()) => m.moved.push(r.to_path_buf()),
+            // Gone meanwhile: nothing to prune.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                put_back(std::slice::from_ref(&m), trash);
+                return Err(e);
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// Put back what `done` moved (where nothing is in its place now), and drop their trash dirs
+/// from the journal; a trash dir left empty is removed. One that could not be emptied stays,
+/// out of the journal (logged): it is never deleted unchecked.
+fn put_back(done: &[Moves], trash: &JournalLock<'_>) {
+    for m in done {
+        let mut left = false;
+        for r in &m.moved {
+            let (from, to) = (m.trash.join(r), m.profile.join(r));
+            if fs::symlink_metadata(&to).is_ok() || fs::rename(&from, &to).is_err() {
+                left = true;
+            }
+        }
+        trash.remove(&m.trash);
+        if left {
+            tracing::error!(
+                "putting back pruned files of {} (in use): some stay in {}",
+                m.profile.display(),
+                m.trash.display()
+            );
+        } else if let Err(e) = remove_emptied(&m.trash) {
+            tracing::warn!("removing {}: {e}", m.trash.display());
+        }
+    }
+}
+
+/// Remove trash dir `t` whose moved files went back: only its manifest and directories are
+/// left, which is checked file by file.
+fn remove_emptied(t: &Path) -> io::Result<()> {
+    fn only_dirs(d: &Path, top: bool) -> io::Result<bool> {
+        for e in fs::read_dir(d)? {
+            let e = e?;
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                if !only_dirs(&e.path(), false)? {
+                    return Ok(false);
+                }
+            } else if !(top && e.file_name() == PRUNE_MANIFEST) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    match fs::symlink_metadata(t) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    if only_dirs(t, true)? {
+        fs::remove_dir_all(t)
+    } else {
+        Err(io::Error::other("it still holds files"))
+    }
+}
+
+/// Whether trash dir `t` is a prune's (it holds [`PRUNE_MANIFEST`]). One whose prune was cut
+/// short (still pending in the journal) is deleted, not put back: putting files
+/// back would write into a live target dir without cargo's locks, while cargo rebuilds a unit
+/// whose files are missing.
+pub fn is_prune_trash(t: &Path) -> bool {
+    fs::symlink_metadata(t.join(PRUNE_MANIFEST)).is_ok_and(|m| m.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    fn uid(profile: &str, name: &str, hash: &str) -> UnitId {
+        UnitId {
+            profile_dir: Path::new(profile).into(),
+            name: name.into(),
+            hash: hash.into(),
+        }
+    }
+
+    #[test]
+    fn unit_of_path_shapes() {
+        let u = |p: &str| unit_of_path(Path::new(p));
+        assert_eq!(
+            u("/t/debug/deps/libfoo_bar-0123abcd.rlib"),
+            Some(uid("/t/debug", "foo_bar", "0123abcd"))
+        );
+        for ext in ["rmeta", "so", "dylib", "a"] {
+            assert_eq!(
+                u(&format!("/t/debug/deps/libfoo_bar-0123abcd.{ext}")),
+                Some(uid("/t/debug", "foo_bar", "0123abcd")),
+                "{ext}"
+            );
+        }
+        assert_eq!(
+            u("/t/debug/deps/app-0123abcd"),
+            Some(uid("/t/debug", "app", "0123abcd"))
+        );
+        assert_eq!(
+            u("/t/debug/deps/app-0123abcd.d"),
+            Some(uid("/t/debug", "app", "0123abcd"))
+        );
+        assert_eq!(
+            u("/t/debug/.fingerprint/foo-bar-0123abcd"),
+            Some(uid("/t/debug", "foo-bar", "0123abcd"))
+        );
+        assert_eq!(
+            u("/t/debug/build/foo-0123abcd"),
+            Some(uid("/t/debug", "foo", "0123abcd"))
+        );
+        assert_eq!(
+            u("/t/debug/build/foo-0123abcd/out"),
+            Some(uid("/t/debug", "foo", "0123abcd"))
+        );
+        assert_eq!(u("/t/debug/deps/foo"), None);
+        assert_eq!(u("/t/debug/deps/libfoo.rlib"), None);
+        // An rlib must be `lib`-prefixed; an unknown extension is not a unit's.
+        assert_eq!(u("/t/debug/deps/foo-0123abcd.rlib"), None);
+        assert_eq!(u("/t/debug/deps/foo-0123abcd.txt"), None);
+        // Not hex, or too short.
+        assert_eq!(u("/t/debug/deps/libfoo-bar.rlib"), None);
+        assert_eq!(u("/t/debug/deps/libfoo-0123.rlib"), None);
+        // cargo 1.100's build-dir layout: the unit's dir names it, wherever in it.
+        assert_eq!(
+            u("/t/debug/build/a-dep/d7f0fdd8ebb64f46/out/libalib-d7f0fdd8ebb64f46.rlib"),
+            Some(uid("/t/debug", "a-dep", "d7f0fdd8ebb64f46"))
+        );
+        assert_eq!(
+            u("/t/debug/build/a-dep/40365d2e0c46577b/out"),
+            Some(uid("/t/debug", "a-dep", "40365d2e0c46577b"))
+        );
+        assert_eq!(
+            u("/t/aarch64-apple-darwin/release/build/app/294834d43348cdee"),
+            Some(uid(
+                "/t/aarch64-apple-darwin/release",
+                "app",
+                "294834d43348cdee"
+            ))
+        );
+        assert_eq!(u("/t/debug/build/app"), None);
+        // Anchored: a target dir under a `build/<x>/<hex>` of its own.
+        let deep = "/w/build/proj/2024abcd/target/debug";
+        assert_eq!(
+            u(&format!("{deep}/deps/libfoo-0123abcd0123abcd.rlib")),
+            Some(uid(deep, "foo", "0123abcd0123abcd"))
+        );
+        assert_eq!(
+            u(&format!(
+                "{deep}/build/a-dep/d7f0fdd8ebb64f46/out/libalib-d7f0fdd8ebb64f46.rlib"
+            )),
+            Some(uid(deep, "a-dep", "d7f0fdd8ebb64f46"))
+        );
+        assert_eq!(
+            u(&format!("{deep}/.fingerprint/foo-0123abcd0123abcd/lib-foo")),
+            Some(uid(deep, "foo", "0123abcd0123abcd"))
+        );
+        assert_eq!(u(&format!("{deep}/examples/ex")), None);
+        assert_eq!(u("/w/build/proj/2024abcd/target"), None);
+    }
+
+    #[test]
+    fn units_of_compiles_and_out_dirs() {
+        let p = Path::new;
+        // Build-dir layout: the out dir names the unit, a build script's compile's too.
+        assert_eq!(
+            unit_of_compile(p("/t/debug/build/app/294834d43348cdee/out"), "app", ""),
+            Some(uid("/t/debug", "app", "294834d43348cdee"))
+        );
+        assert_eq!(
+            unit_of_compile(
+                p("/t/debug/build/a-dep/aeab97ac92c4715c/out"),
+                "build_script_build",
+                ""
+            ),
+            Some(uid("/t/debug", "a-dep", "aeab97ac92c4715c"))
+        );
+        // Classic: a build script's compile is named by its out dir in `build`.
+        assert_eq!(
+            unit_of_compile(
+                p("/t/debug/build/a-dep-aeab97ac92c4715c"),
+                "build_script_build",
+                "-aeab97ac92c4715c"
+            ),
+            Some(uid("/t/debug", "a-dep", "aeab97ac92c4715c"))
+        );
+        assert_eq!(
+            unit_of_compile(
+                p("/t/debug/deps"),
+                "build_script_build",
+                "-aeab97ac92c4715c"
+            ),
+            None
+        );
+        // Classic: the crate and its extra filename, in `deps`.
+        assert_eq!(
+            unit_of_compile(p("/t/debug/deps"), "foo_bar", "-0123abcd0123abcd"),
+            Some(uid("/t/debug", "foo_bar", "0123abcd0123abcd"))
+        );
+        assert_eq!(unit_of_compile(p("/t/debug/deps"), "foo_bar", ""), None);
+        assert_eq!(
+            unit_of_compile(p("/t/debug/examples"), "x", "-0123abcd"),
+            None
+        );
+        assert_eq!(
+            unit_of_out_dir(p("/t/debug/build/a-dep/40365d2e0c46577b/out")),
+            Some(uid("/t/debug", "a-dep", "40365d2e0c46577b"))
+        );
+        assert_eq!(
+            unit_of_out_dir(p("/t/debug/build/a-dep-40365d2e0c46577b/out")),
+            Some(uid("/t/debug", "a-dep", "40365d2e0c46577b"))
+        );
+        assert_eq!(unit_of_out_dir(p("/somewhere/out")), None);
+        assert_eq!(
+            extern_kind(p("/t/debug/deps/libfoo_bar-0123abcd.rlib")).as_deref(),
+            Some("lib foo_bar")
+        );
+        // An `.rmeta` is written by a check and by a pipelined build alike: unsure.
+        assert_eq!(
+            extern_kind(p("/t/debug/deps/libfoo_bar-0123abcd.rmeta")).as_deref(),
+            Some("?lib foo_bar")
+        );
+        assert_eq!(kind_of("it", false, true, true), "test it");
+        assert_eq!(kind_of("app", true, false, true), "bin app");
+        assert_eq!(kind_of("alib", false, false, true), "lib alib");
+        // `cargo check`, clippy: metadata only.
+        assert_eq!(kind_of("alib", false, false, false), "lib-meta alib");
+        assert_eq!(kind_of("app", true, false, false), "bin-meta app");
+    }
+
+    /// A record at `now - seen_ago` (seen), produced `produced_ago` before `now`.
+    fn rec(
+        now: SystemTime,
+        id: &UnitId,
+        kind: &str,
+        produced_ago: Duration,
+        seen_ago: Option<Duration>,
+        build: u64,
+        inputs: &[&UnitId],
+    ) -> UnitRecord {
+        UnitRecord {
+            id: id.clone(),
+            kind: kind.into(),
+            produced: now - produced_ago,
+            last_seen: seen_ago.map_or(UNIX_EPOCH, |a| now - a),
+            last_referenced: UNIX_EPOCH,
+            last_build: build,
+            inputs: inputs.iter().map(|i| (*i).clone()).collect(),
+        }
+    }
+
+    #[test]
+    fn dead_units_rule() {
+        let now = SystemTime::now();
+        let keep = 7 * DAY;
+        let p = "/t/debug";
+        // `a`: an old version and the newest; `top` 2 builds them.
+        let (a1, a2) = (
+            uid(p, "a", "0000000000000001"),
+            uid(p, "a", "0000000000000002"),
+        );
+        let (top1, top2) = (
+            uid(p, "top", "0000000000000011"),
+            uid(p, "top", "0000000000000012"),
+        );
+        // Everything old, and a newer build (9) in this profile dir.
+        let base = vec![
+            rec(now, &a1, "lib a", 40 * DAY, Some(30 * DAY), 1, &[]),
+            rec(now, &a2, "lib a", 20 * DAY, Some(10 * DAY), 2, &[]),
+            rec(now, &top1, "bin top", 40 * DAY, Some(30 * DAY), 1, &[&a1]),
+            rec(now, &top2, "bin top", 20 * DAY, Some(10 * DAY), 2, &[&a2]),
+        ];
+        let dead = |rs: &[UnitRecord]| {
+            let shared: Vec<Arc<UnitRecord>> = rs.iter().cloned().map(Arc::new).collect();
+            dead_units(&shared, now, keep)
+        };
+        // Build 2 is the newest: its units stay; build 1's are dead.
+        assert_eq!(dead(&base), vec![a1.clone(), top1.clone()]);
+
+        // (a): an unrecorded unit is never returned (only records are judged).
+        let unrecorded = uid(p, "zzz", "00000000deadbeef");
+        assert!(!dead(&base).contains(&unrecorded));
+
+        // (b) alone keeps: the newest of its name (and kind) is never dead, however old.
+        let mut b = base.clone();
+        b.push(rec(
+            now,
+            &uid(p, "solo", "0000000000000021"),
+            "lib solo",
+            90 * DAY,
+            Some(60 * DAY),
+            1,
+            &[],
+        ));
+        assert_eq!(dead(&b), vec![a1.clone(), top1.clone()]);
+        // A newer unit of another kind (a test of `a`) supersedes nothing.
+        let mut b = base.clone();
+        b[0].kind = "test a".into();
+        assert_eq!(dead(&b), vec![top1.clone()]);
+
+        // (c) alone keeps: referenced, or seen, within the window (top1 still dead: a1 being
+        // used does not reach top1).
+        let mut c = base.clone();
+        c[0].last_referenced = now - 6 * DAY;
+        assert_eq!(dead(&c), vec![top1.clone()]);
+        let mut c = base.clone();
+        c[0].last_seen = now - DAY;
+        // Build 2 stays the newest.
+        c[1].last_seen = now - Duration::from_secs(3600);
+        c[3].last_seen = now - Duration::from_secs(3600);
+        assert_eq!(dead(&c), vec![top1.clone()]);
+
+        // (d) alone keeps: reachable from a unit seen within the window...
+        let mut d = base.clone();
+        let user = uid(p, "user", "0000000000000031");
+        d.push(rec(now, &user, "bin user", DAY, Some(DAY), 2, &[&top1]));
+        // ...through two edges (user -> top1 -> a1).
+        assert_eq!(dead(&d), Vec::<UnitId>::new());
+        // ...or from a unit of the newest build, seen 30 days ago.
+        let mut d = base.clone();
+        for r in &mut d {
+            r.last_seen = now - 31 * DAY;
+        }
+        d[3].last_seen = now - 30 * DAY;
+        d[3].last_build = 5;
+        d[3].inputs = vec![a1.clone()];
+        // top2 is of the newest build (5) and reaches a1; a2 is reachable from nothing and
+        // superseded by nothing; top1 is superseded and unreachable.
+        assert_eq!(dead(&d), vec![top1.clone()]);
+
+        // Units of another profile dir are judged within their own.
+        let q = "/t/release";
+        let mut e = base.clone();
+        e.push(rec(
+            now,
+            &uid(q, "a", "0000000000000041"),
+            "lib a",
+            DAY,
+            Some(DAY),
+            7,
+            &[],
+        ));
+        assert_eq!(dead(&e), vec![a1.clone(), top1.clone()]);
+
+        // Failing all four: dead.
+        let all = dead(&base);
+        assert!(all.contains(&a1) && all.contains(&top1));
+
+        // A check (metadata only) never supersedes a build, nor the other way round: `cargo
+        // check` after `cargo build`, and `cargo build` after `cargo check`.
+        let (am, topm) = (
+            uid(p, "a", "00000000000000a1"),
+            uid(p, "top", "00000000000000b1"),
+        );
+        let mut f = base.clone();
+        f.truncate(1);
+        f.push(rec(
+            now,
+            &top1,
+            "bin top",
+            40 * DAY,
+            Some(30 * DAY),
+            1,
+            &[&a1],
+        ));
+        f.push(rec(
+            now,
+            &am,
+            "lib-meta a",
+            20 * DAY,
+            Some(10 * DAY),
+            2,
+            &[],
+        ));
+        f.push(rec(
+            now,
+            &topm,
+            "bin-meta top",
+            20 * DAY,
+            Some(10 * DAY),
+            2,
+            &[&am],
+        ));
+        assert_eq!(dead(&f), Vec::<UnitId>::new(), "a check pruned a build");
+        for r in &mut f {
+            r.kind = match r.kind.as_str() {
+                "lib a" => "lib-meta a".into(),
+                "bin top" => "bin-meta top".into(),
+                "lib-meta a" => "lib a".into(),
+                _ => "bin top".into(),
+            };
+        }
+        assert_eq!(dead(&f), Vec::<UnitId>::new(), "a build pruned a check");
+        // A unit only known from an `.rmeta` neither supersedes nor is superseded.
+        let mut g = base.clone();
+        g[0].kind = "?lib a".into();
+        g[0].last_seen = UNIX_EPOCH;
+        assert_eq!(dead(&g), vec![top1.clone()]);
+        let mut g = base.clone();
+        g[1].kind = "?lib a".into();
+        assert_eq!(dead(&g), vec![top1.clone()]);
+        // A kept (not superseded) unit keeps its inputs, even when old and of an old build.
+        let mut h = base.clone();
+        let run1 = uid(p, "a", "00000000000000c1");
+        let run2 = uid(p, "a", "00000000000000c2");
+        h.push(rec(now, &run1, KIND_RUN, 40 * DAY, None, 0, &[]));
+        h.push(rec(now, &run2, KIND_RUN, 20 * DAY, None, 0, &[]));
+        h.push(rec(
+            now,
+            &am,
+            "lib-meta a",
+            40 * DAY,
+            Some(30 * DAY),
+            1,
+            &[&run1],
+        ));
+        let got = dead(&h);
+        assert!(!got.contains(&run1) && !got.contains(&am), "{got:?}");
+    }
+
+    /// A unit's kind and inputs follow its last sighting; a referenced input gets a record.
+    #[test]
+    fn units_record_seen_and_referenced() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join(UNITS_FILE);
+        let now = SystemTime::now();
+        let units = Units::open(&path);
+        let (top, run) = (
+            uid("/t/debug", "top", "0000000000000011"),
+            uid("/t/debug", "top", "0000000000000012"),
+        );
+        units.seen(
+            top.clone(),
+            "lib top",
+            vec![(run.clone(), KIND_RUN.into())],
+            3,
+            now,
+        );
+        let all = units.list();
+        assert_eq!(all.len(), 2);
+        // One copy of the profile dir for both.
+        assert!(Arc::ptr_eq(&all[0].id.profile_dir, &all[1].id.profile_dir));
+        let t = all.iter().find(|r| r.id == top).unwrap();
+        assert_eq!(
+            (t.kind.as_str(), t.last_build, t.inputs.clone()),
+            ("lib top", 3, vec![run.clone()])
+        );
+        let r = all.iter().find(|r| r.id == run).unwrap();
+        assert_eq!(
+            (r.kind.as_str(), r.last_seen, r.last_referenced),
+            (KIND_RUN, UNIX_EPOCH, now)
+        );
+        // Saved at exit and read again whole.
+        units.save_at_exit();
+        let again = Units::open(&path);
+        assert_eq!(again.list().len(), 2);
+        // Forgotten by unit, and by target dir.
+        again.forget(std::slice::from_ref(&run));
+        assert_eq!(again.list().len(), 1);
+        again.forget_dir(Path::new("/t"));
+        assert!(again.list().is_empty());
+        // An unsure kind (named by an `.rmeta`) gives way to a sure one, never the other way.
+        let k = Units::open(&td.path().join("k"));
+        let a = uid("/t/debug", "a", "0000000000000021");
+        k.referenced(&a, "?lib a", now);
+        k.referenced(&a, "lib a", now);
+        k.referenced(&a, "?lib a", now);
+        assert_eq!(k.list()[0].kind, "lib a");
+        // A request only changes memory: nothing is written until a save.
+        k.seen(top.clone(), "lib top", vec![], 3, now);
+        assert!(!td.path().join("k").exists(), "written from a request");
+        k.save_if_due();
+        assert!(td.path().join("k").exists());
+        // A file not saved at exit: the records used shortly before it was written count as
+        // referenced lately; one idle for long keeps its times.
+        let upath = td.path().join("u");
+        let unclean = Units::open(&upath);
+        unclean.seen(top.clone(), "lib top", vec![], 3, now - 30 * DAY);
+        unclean.seen(
+            run.clone(),
+            KIND_RUN,
+            vec![],
+            3,
+            now - Duration::from_secs(60),
+        );
+        unclean.save_if_due();
+        let reread = Units::open(&upath);
+        let t = reread.list().into_iter().find(|r| r.id == top).unwrap();
+        assert!(t.last_referenced < now - 29 * DAY, "{t:?}");
+        let r = reread.list().into_iter().find(|r| r.id == run).unwrap();
+        assert!(r.last_referenced > now - Duration::from_secs(30), "{r:?}");
+    }
+
+    /// A cargo-looking target dir with a classic profile dir and a build-dir layout one.
+    fn target(root: &Path) -> PathBuf {
+        let t = root.join("t");
+        fs::create_dir_all(t.join("debug/deps")).unwrap();
+        fs::create_dir_all(t.join("debug/.fingerprint")).unwrap();
+        fs::write(
+            t.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        fs::write(t.join("debug/.cargo-lock"), "").unwrap();
+        t
+    }
+
+    fn touch(p: &Path) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"x").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit_paths_are_the_units_and_nothing_else() {
+        let td = tempfile::tempdir().unwrap();
+        let t = target(td.path());
+        let d = t.join("debug");
+        let h = "0123abcd0123abcd";
+        for f in [
+            format!("deps/libfoo_bar-{h}.rlib"),
+            format!("deps/libfoo_bar-{h}.rmeta"),
+            format!("deps/foo_bar-{h}.d"),
+            format!(".fingerprint/foo-bar-{h}/lib-foo_bar"),
+            format!(".fingerprint/foo-bar-{h}/lib-foo_bar.json"),
+            // Another unit of the same crate, and an unrelated one.
+            "deps/libfoo_bar-ffffffffffffffff.rlib".to_string(),
+            ".fingerprint/foo-bar-ffffffffffffffff/lib-foo_bar".to_string(),
+            format!("deps/libother-{h}0.rlib"),
+            // A build script's run dir and its compile dir.
+            "build/foo-bar-1111111111111111/output".to_string(),
+            "build/foo-bar-1111111111111111/out/gen.rs".to_string(),
+            "build/foo-bar-2222222222222222/build-script-build".to_string(),
+            "build/foo-bar-5555555555555555/build_script_main-5555555555555555".to_string(),
+            // The build-dir layout.
+            "build/app/3333333333333333/out/app".to_string(),
+            "build/app/3333333333333333/fingerprint/bin-app".to_string(),
+            "build/app/4444444444444444/out/build_script_build".to_string(),
+            "build/app/4444444444444444/fingerprint/build-script-build-script-build".to_string(),
+        ] {
+            touch(&d.join(f));
+        }
+        let profile = d.to_str().unwrap();
+        let dead = [
+            uid(profile, "foo_bar", h),
+            uid(profile, "foo-bar", "1111111111111111"),
+            uid(profile, "foo-bar", "2222222222222222"),
+            uid(profile, "foo-bar", "5555555555555555"),
+            uid(profile, "app", "3333333333333333"),
+            uid(profile, "app", "4444444444444444"),
+            // Outside the target dir: never.
+            uid("/elsewhere/debug", "foo_bar", h),
+        ];
+        let (paths, with_files) = unit_paths_counted(&t, &dead);
+        assert_eq!(with_files, 3, "the build script compiles have none");
+        let got: Vec<String> = paths
+            .into_iter()
+            .map(|(p, rel)| {
+                assert_eq!(p, d);
+                rel.display().to_string()
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                format!(".fingerprint/foo-bar-{h}"),
+                "build/app/3333333333333333".to_string(),
+                "build/foo-bar-1111111111111111".to_string(),
+                format!("deps/foo_bar-{h}.d"),
+                format!("deps/libfoo_bar-{h}.rlib"),
+                format!("deps/libfoo_bar-{h}.rmeta"),
+            ]
+        );
+    }
+
+    /// Hold an exclusive `flock` on `p`, as a building cargo does.
+    fn hold(p: &Path) -> fs::File {
+        let f = fs::File::options().read(true).write(true).open(p).unwrap();
+        // SAFETY: flock on a descriptor we own.
+        assert_eq!(crate::sys::flock_rc(&f, crate::sys::LOCK_EX), 0);
+        f
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_moves_dead_units_to_trash_under_the_locks() {
+        let td = tempfile::tempdir().unwrap();
+        let j = janitor::TrashJournal::open(&td.path().join("trash"));
+        let t = target(td.path());
+        let d = t.join("debug");
+        let (old, new) = ("0123abcd0123abcd", "fedcba98fedcba98");
+        for h in [old, new] {
+            touch(&d.join(format!("deps/liba-{h}.rlib")));
+            touch(&d.join(format!(".fingerprint/a-{h}/lib-a")));
+        }
+        let dead = [uid(d.to_str().unwrap(), "a", old)];
+        // A held cargo lock: nothing moves.
+        let held = hold(&d.join(".cargo-lock"));
+        assert_eq!(prune(&t, &dead, &j.lock().unwrap()).unwrap(), None);
+        assert!(d.join(format!("deps/liba-{old}.rlib")).is_file());
+        assert!(j.list().is_empty());
+        drop(held);
+        // Released: moved into one journaled trash dir, ready; the newer unit untouched.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let bytes = loop {
+            // Another test's fork may share a lock's descriptor for a moment.
+            match prune(&t, &dead, &j.lock().unwrap()).unwrap() {
+                Some(b) => break b,
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                None => panic!("never pruned"),
+            }
+        };
+        // Two 1-byte files: what deleting them frees, their blocks where those can be told.
+        assert!((2..=2 * 65_536).contains(&bytes), "{bytes}");
+        assert!(!d.join(format!("deps/liba-{old}.rlib")).exists());
+        assert!(!d.join(format!(".fingerprint/a-{old}")).exists());
+        assert!(d.join(format!("deps/liba-{new}.rlib")).is_file());
+        assert!(d.join(format!(".fingerprint/a-{new}/lib-a")).is_file());
+        let trash = j.list();
+        assert_eq!(trash.len(), 1, "{trash:?}");
+        assert!(trash[0].join(format!("deps/liba-{old}.rlib")).is_file());
+        assert_eq!(j.empty(), 1);
+        assert!(!trash[0].exists());
+    }
+
+    /// A prune counts what deleting its files frees, not their sizes: a file
+    /// restored from the store as a clone shares its blocks with the blob and frees almost
+    /// nothing (APFS; elsewhere sizes are all that can be told).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prune_counts_bytes_freed_not_apparent() {
+        const LEN: u64 = 1 << 20;
+        let td = tempfile::tempdir().unwrap();
+        let j = janitor::TrashJournal::open(&td.path().join("trash"));
+        let t = target(td.path());
+        let d = t.join("debug");
+        let (old, new) = ("0123abcd0123abcd", "fedcba98fedcba98");
+        let blob = td.path().join("blob");
+        fs::write(&blob, vec![5u8; LEN as usize]).unwrap();
+        let rlib = d.join(format!("deps/liba-{old}.rlib"));
+        if crate::fsutil::clone_file_raw(&blob, &rlib).is_err() {
+            eprintln!("no clones on this volume: skipped");
+            return;
+        }
+        touch(&d.join(format!("deps/liba-{new}.rlib")));
+        for p in [&blob, &rlib] {
+            fs::File::open(p).unwrap().sync_all().unwrap();
+        }
+        let dead = [uid(d.to_str().unwrap(), "a", old)];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let bytes = loop {
+            match prune(&t, &dead, &j.lock().unwrap()).unwrap() {
+                Some(b) => break b,
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                None => panic!("never pruned"),
+            }
+        };
+        assert!(!rlib.exists());
+        assert!(
+            bytes < LEN / 10,
+            "a clone of a blob counted as {bytes} bytes freed"
+        );
+    }
+
+    /// A prune cut short (pending in the journal) is deleted by the next `empty`, never put
+    /// back: nothing is written into the target dir.
+    #[test]
+    fn pending_prune_is_deleted() {
+        let td = tempfile::tempdir().unwrap();
+        let j = janitor::TrashJournal::open(&td.path().join("trash"));
+        let t = target(td.path());
+        let d = t.join("debug");
+        let h = "0123abcd0123abcd";
+        touch(&d.join(format!("deps/liba-{h}.rlib")));
+        touch(&d.join(format!("deps/liba-{h}.rmeta")));
+        let rels = [
+            PathBuf::from(format!("deps/liba-{h}.rlib")),
+            PathBuf::from(format!("deps/liba-{h}.rmeta")),
+        ];
+        let refs: Vec<&Path> = rels.iter().map(PathBuf::as_path).collect();
+        let m = move_into_trash(&d, &refs, &j.lock().unwrap()).unwrap();
+        assert!(!d.join(&rels[0]).exists());
+        assert!(is_prune_trash(&m.trash));
+        // cargo rebuilt one meanwhile: its fresh file stays as cargo wrote it.
+        fs::write(d.join(&rels[1]), b"fresh").unwrap();
+        assert_eq!(j.list(), vec![m.trash.clone()]);
+        assert_eq!(j.empty(), 1);
+        assert!(!d.join(&rels[0]).exists(), "put back");
+        assert_eq!(fs::read(d.join(&rels[1])).unwrap(), b"fresh");
+        assert!(!m.trash.exists());
+        assert!(j.list().is_empty());
+        // A reclaim's pending trash (no manifest) is still put back whole.
+        let r = t.join("debug.mmrc-trash-9");
+        assert!(!is_prune_trash(&r));
+    }
+
+    /// The units file at the scale of many agents: 100k records over 50 profile dirs, 8 inputs
+    /// each. Prints its size and save time and bounds both loosely.
+    #[test]
+    fn units_file_at_scale() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join(UNITS_FILE);
+        let units = Units::open(&path);
+        let now = SystemTime::now();
+        let id = |n: usize| {
+            uid(
+                &format!("/Users/someone/agents/worktree-{:02}/target/debug", n % 50),
+                &format!("crate_{}", n % 2000),
+                &format!("{:016x}", (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            )
+        };
+        const N: usize = 100_000;
+        for n in 0..N {
+            let inputs = (1..=8)
+                .map(|k| (id((n + k * 97) % N), "lib x".to_string()))
+                .collect();
+            units.seen(id(n), "lib crate", inputs, 1, now);
+        }
+        // What a save holds the requests' lock for: one pointer per record.
+        let t = Instant::now();
+        let snapshot = units.list();
+        eprintln!(
+            "snapshot of {} records in {:?}",
+            snapshot.len(),
+            t.elapsed()
+        );
+        assert_eq!(snapshot.len(), N);
+        drop(snapshot);
+        let t = Instant::now();
+        units.save_at_exit();
+        let took = t.elapsed();
+        let size = fs::metadata(&path).unwrap().len();
+        eprintln!(
+            "units file: {N} records, {size} bytes ({} per record), saved in {took:?}",
+            size / N as u64
+        );
+        assert!(size < 16 << 20, "{size} bytes");
+        let t = Instant::now();
+        let again = Units::open(&path);
+        eprintln!("read back in {:?}", t.elapsed());
+        assert_eq!(again.list().len(), N);
+        let one = again.list().into_iter().find(|r| r.id == id(7)).unwrap();
+        assert_eq!(one.inputs.len(), 8);
+    }
+
+    #[test]
+    fn stale_incremental_dirs_only() {
+        let td = tempfile::tempdir().unwrap();
+        let t = target(td.path());
+        let d = t.join("debug");
+        touch(&d.join("incremental/app-16mo1dbviimdo/s-hp6g9ktgez-1i8n1kx/x.bin"));
+        touch(&d.join("incremental/alib-1xuhuxn4mnunq/s-hp6gap8lum-1h9p6ey.lock"));
+        touch(&d.join("incremental/notes.txt"));
+        let cutoff = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(
+            stale_incremental(&t, cutoff),
+            vec![
+                (d.clone(), PathBuf::from("incremental/alib-1xuhuxn4mnunq")),
+                (d.clone(), PathBuf::from("incremental/app-16mo1dbviimdo")),
+            ]
+        );
+        assert!(stale_incremental(&t, SystemTime::now() - DAY).is_empty());
+    }
+}

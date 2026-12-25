@@ -1,0 +1,35 @@
+name: Bug report
+description: Something mmrc does wrong or slower than it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: mmrc doctor
+      description: >
+        The output of `mmrc doctor` (and `mmrc status` if it is about a farm). Replace machine
+        names, user names, paths and addresses you don't want public before pasting.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `mmrc --version`.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS and architecture of each machine involved, for example macOS 26 arm64 and Windows 11 x86_64.
+    validations:
+      required: true

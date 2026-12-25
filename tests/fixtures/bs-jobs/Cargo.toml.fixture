@@ -1,0 +1,13 @@
+# Fixture: a build script with a minimal hand-written jobserver client. It runs 6
+# `sleep 1` children, at most one per token (its implicit one plus those it reads from the
+# jobserver), and writes the peak it saw to `$OUT_DIR/peak`.
+[package]
+name = "bs-jobs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[profile.dev]
+incremental = false
