@@ -1836,7 +1836,9 @@ mod tests {
         )
         .unwrap()
         .expect("stored");
-        let deps = td.path().join("w/target/debug/deps");
+        // As [`compile_lib`] names them.
+        let real = crate::sys::fs::simplified(&td.path().canonicalize().unwrap());
+        let deps = real.join("w/target/debug/deps");
         let opens = c.state.hc.opens.load(SeqCst);
         for out in ["libx-0123.rlib", "libx-0123.rmeta"] {
             let p = deps.join(out);
