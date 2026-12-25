@@ -4996,7 +4996,14 @@ const O: &str = include_str!({:?});"#,
             let p = prepare(&unit, None, &tc(), &HashCache::new(), None, &[], 1 << 30).unwrap();
             let took = started.elapsed();
             let mut names: Vec<String> = (p.spec.inputs.iter())
-                .filter_map(|i| Some(i.path.strip_prefix(&out)?.trim_start_matches('/').into()))
+                .filter_map(|i| {
+                    Some(
+                        i.path
+                            .strip_prefix(&out)?
+                            .trim_start_matches(['/', '\\'])
+                            .into(),
+                    )
+                })
                 .collect();
             names.sort();
             println!("{} libraries listed in {took:?}", names.len());

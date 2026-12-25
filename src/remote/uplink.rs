@@ -209,7 +209,7 @@ impl Speed {
             .filter(|(_, at)| now.saturating_duration_since(*at) < RATE_FOR)
             .map(|(r, _)| *r)
             .fold(0.0, f64::max);
-        (best > 0.0 && self.plain > 0).then(|| self.wire as f64 / self.plain as f64 / best)
+        (best > 0.0 && self.plain > 0).then_some(self.wire as f64 / self.plain as f64 / best)
     }
 }
 

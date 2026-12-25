@@ -453,7 +453,7 @@ enum LinkDriver {
     Other,
 }
 
-/// How rustc will run the linker for `parsed`, as rustc 1.88..=1.100 infers it: the last
+/// How rustc will run the linker for `parsed`, as rustc 1.88..=1.101 infers it: the last
 /// `-C linker-flavor` wins over everything (the legacy names, and the unstable `<os>[-lld][-cc]`
 /// ones); else a `-C linker`'s file stem gives the hint rustc takes from it (a trailing
 /// `-<digits>` dropped: `clang-18` is `clang`), and a name it draws no hint from keeps the

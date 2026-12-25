@@ -2546,7 +2546,8 @@ fn shim_reported_only_when_login_shell_finds_it() {
     // mmrc's).
     let other = w.t().join("othercargo");
     std::fs::create_dir_all(&other).unwrap();
-    copy(Path::new("/usr/bin/true"), &other.join("cargo"));
+    // Not `copy`: some systems have `true` as a link relative to its dir.
+    std::fs::copy("/usr/bin/true", other.join("cargo")).unwrap();
     let profile = w.home().join(".profile");
     let mut text_now = std::fs::read_to_string(&profile).unwrap();
     text_now.push_str(&format!("export PATH=\"{}:$PATH\"\n", other.display()));

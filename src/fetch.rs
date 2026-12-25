@@ -612,9 +612,16 @@ pub fn locked_packages(lock: &Path) -> io::Result<Locked> {
     Ok(out)
 }
 
-/// (minor min, minor max) of the cargo 1.x versions tested (cargo 1.100.1): only these
-/// get an overlay.
-pub const OVERLAY_CARGO: &[(u32, u32)] = &[(100, 100)];
+/// (minor min, minor max) of the cargo 1.x versions tested (cargo 1.100.1 and 1.101.0): only
+/// these get an overlay.
+pub const OVERLAY_CARGO: &[(u32, u32)] = &[(100, 101)];
+
+/// Whether cargo 1.`minor` gets one ([`OVERLAY_CARGO`]).
+fn overlay_cargo(minor: u32) -> bool {
+    OVERLAY_CARGO
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&minor))
+}
 
 /// `PRAGMA user_version` of the `.global-cache` the cargo of [`OVERLAY_CARGO`] writes: usage is
 /// merged only between two files of this version.
@@ -1001,10 +1008,7 @@ pub fn overlay(
             real.display()
         );
     }
-    if !OVERLAY_CARGO
-        .iter()
-        .any(|&(lo, hi)| (lo..=hi).contains(&cargo_minor))
-    {
+    if !overlay_cargo(cargo_minor) {
         return Ok(None);
     }
     let root = state_dir.join(OVERLAY_DIR);
@@ -2121,15 +2125,15 @@ mod tests {
     }
 
     /// [`git_ident`] names the dirs the cargo on `PATH` makes, for a local git
-    /// repository fetched into a temp `CARGO_HOME` (cargo 1.100 only: another may hash
-    /// otherwise, and gets no overlay anyway).
+    /// repository fetched into a temp `CARGO_HOME` (a cargo that gets overlays: another may
+    /// hash otherwise).
     #[cfg(unix)]
     #[test]
     fn git_ident_matches_real_cargo() {
         let t = tempfile::tempdir().unwrap();
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        if cargo_minor(&cargo, &[], t.path()) != Some(100) {
-            eprintln!("skipped: not cargo 1.100");
+        if !cargo_minor(&cargo, &[], t.path()).is_some_and(overlay_cargo) {
+            eprintln!("skipped: a cargo that gets no overlay");
             return;
         }
         let repo = t.path().join("Some_Repo.git");
@@ -2214,13 +2218,18 @@ mod tests {
         let real = fake_home(t.path());
         let state = t.path().join("state");
         let l = locked(&[("serde", "1.0.0")]);
-        for minor in [99, 101, 0] {
+        for minor in [99, 102, 0] {
             assert!(
                 overlay(&real, &state, &l, minor).unwrap().is_none(),
                 "{minor}"
             );
         }
-        assert!(overlay(&real, &state, &l, 100).unwrap().is_some());
+        for minor in [100, 101] {
+            assert!(
+                overlay(&real, &state, &l, minor).unwrap().is_some(),
+                "{minor}"
+            );
+        }
     }
 
     /// A cargo that decided to extract again (it removes the package dir, then unpacks)
@@ -2351,8 +2360,8 @@ mod tests {
         assert!(o.status.success(), "{o:?}");
         let db = home.join(".global-cache");
         let v: i64 = sqlite(&db, "PRAGMA user_version;").trim().parse().unwrap();
-        if cargo_minor("cargo".as_ref(), &[], &ws).is_some_and(|m| m == 100) {
-            assert_eq!(v, GLOBAL_CACHE_VERSION, "cargo 1.100's schema version");
+        if cargo_minor("cargo".as_ref(), &[], &ws).is_some_and(overlay_cargo) {
+            assert_eq!(v, GLOBAL_CACHE_VERSION, "cargo's schema version");
         }
         sqlite(&db, ".schema")
     }

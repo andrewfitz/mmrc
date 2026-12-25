@@ -1690,7 +1690,8 @@ mod tests {
         assert_eq!(slot_of_grant(7, 3), None, "an untagged id");
         let node = [1u8; 16];
         let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        let t1 = t0 + std::time::Duration::from_nanos(1);
+        // Windows' clock counts 100 ns at a time.
+        let t1 = t0 + std::time::Duration::from_nanos(100);
         use crate::daemon::state::grant_tag;
         assert_ne!(grant_tag(&node, t0), grant_tag(&node, t1));
         assert_ne!(grant_tag(&node, t0), grant_tag(&[2u8; 16], t0));

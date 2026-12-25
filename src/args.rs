@@ -114,11 +114,11 @@ pub enum Arity {
     /// One value: in the same argument (`-Cx=y`, `-Lpath`, `--flag=v`) or the next one.
     One,
     /// An optional value, only in the same argument (`-Cx=y`, `--flag=v`), never the next one.
-    /// None of rustc 1.88..=1.100's flags is like this; the parser honours it all the same.
+    /// None of rustc 1.88..=1.101's flags is like this; the parser honours it all the same.
     Joined,
 }
 
-/// Every flag rustc 1.88..=1.100 accepts that cargo or users pass, stable and unstable, with its
+/// Every flag rustc 1.88..=1.101 accepts that cargo or users pass, stable and unstable, with its
 /// arity. Short flags (`-X`) take a value in the same argument (`-Lpath`) or the next one; a
 /// cluster of valueless ones (`-vV`) is several flags. Long flags match exactly.
 pub const KNOWN_FLAGS: &[(&str, Arity)] = &[

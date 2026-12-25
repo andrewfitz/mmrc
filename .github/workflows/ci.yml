@@ -89,6 +89,9 @@ jobs:
         env:
           # A test that finds a tool it needs missing fails. The Windows image lacks some.
           MMRC_TEST_NO_SKIP: ${{ runner.os != 'Windows' && '1' || '' }}
+          # The Windows image names its temp dir by its short (8.3) name; the tests compare paths.
+          TEMP: ${{ runner.os == 'Windows' && 'C:\Users\runneradmin\AppData\Local\Temp' || '' }}
+          TMP: ${{ runner.os == 'Windows' && 'C:\Users\runneradmin\AppData\Local\Temp' || '' }}
       - if: runner.os == 'macOS'
         run: python3 scripts/soak-agents.py --self-test
 

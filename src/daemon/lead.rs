@@ -2722,7 +2722,7 @@ impl Handler<'_> {
                     // samples is also what followers' notices say.
                     if !rustc_watched {
                         drop(watch.take());
-                        watch = slot.rustc().map(&watching);
+                        watch = slot.rustc().map(watching);
                         rustc_watched = watch.is_some();
                     }
                 }

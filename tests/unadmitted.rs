@@ -1177,6 +1177,8 @@ impl Shim {
             .env_remove("RUSTC_WRAPPER")
             .env_remove("MMRC_REAL_CARGO")
             .env("HOME", &self.home)
+            // The home cargo and rustup go by on Windows.
+            .env("USERPROFILE", &self.home)
             .env("MMRC_DIR", &self.state)
             .env("MMRC_AUTOSTART", "0")
             .env("FAKE_LOG", &self.log)

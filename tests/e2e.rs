@@ -168,8 +168,9 @@ fn compiles_run_at_a_lower_priority() {
         w.rf_dir("tool").join("nice"),
     );
     std::fs::create_dir_all(linker.parent().unwrap()).unwrap();
+    // The daemon asks it for its version too: that is no compile.
     let script = format!(
-        "#!/bin/sh\nps -o ni= -p $$ >> '{}'\nexec cc \"$@\"\n",
+        "#!/bin/sh\n[ \"$*\" = --version ] || ps -o ni= -p $$ >> '{}'\nexec cc \"$@\"\n",
         seen.display()
     );
     std::fs::write(&linker, script).unwrap();
@@ -2046,7 +2047,9 @@ fn the_folder_put_first_is_built_before_the_others() {
         ws
     };
     let build = |ws: &Path| {
-        let mut c = cargo(ws, &ws.join("target"), &d.dir, &["build", "--workspace"]);
+        // More jobs than a small machine has cores, so that enough of them queue.
+        let args = ["build", "--workspace", "-j8"];
+        let mut c = cargo(ws, &ws.join("target"), &d.dir, &args);
         c.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         c.spawn().unwrap()

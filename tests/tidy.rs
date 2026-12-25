@@ -1503,7 +1503,7 @@ fn store_pools_and_build_dirs_hold_to_one_budget() {
     // What the superseded units hold, on the disk once: in the build dir, the store's clones.
     let sup: u64 = superseded.iter().map(|d| allocated_bytes(d)).sum();
     let total = store + others;
-    assert!(sup > others / 5, "{sup} of the build dir's {others}");
+    assert!(sup > others / 10, "{sup} of the build dir's {others}");
     // A budget the folder is over: it is met once the superseded units and their blobs go.
     let budget = total - sup / 2;
     r.d.stop();

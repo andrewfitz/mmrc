@@ -166,7 +166,7 @@ impl Rig {
         std::fs::write(ws.join("src/main.rs"), MAIN_RS).unwrap();
         let store = Store::open(&root.join("store"), u64::MAX).unwrap();
         let rustc = real_rustc();
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let home = std::env::home_dir().unwrap();
         let tc = ToolchainCache::new()
             .get(
                 std::slice::from_ref(&rustc),
@@ -2079,7 +2079,7 @@ fn peer_sysroot_elsewhere_equivalent_to_local() {
     let sysroot = r.tc.sysroot.canonicalize().unwrap();
     let (_copy, rustup) = copy_toolchain(&sysroot, &r.tc.host, &hex(&r.tc.fingerprint));
     let copy_rustc = rustup.join(format!("toolchains/x-{}/bin/rustc", r.tc.host));
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let home = std::env::home_dir().unwrap();
     let copy_tc = ToolchainCache::new()
         .get(&[copy_rustc], &[("HOME".into(), s(&home))], &home)
         .unwrap();
@@ -2291,7 +2291,7 @@ fn clippy_unit_runs_on_peer() {
         return;
     }
     let tools = vec![clippy, r.rustc.clone()];
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let home = std::env::home_dir().unwrap();
     let tc = ToolchainCache::new()
         .get(&tools, &[("HOME".into(), s(&home))], &home)
         .unwrap();
@@ -2325,7 +2325,7 @@ fn clippy_reads_the_workspace_config_on_peer() {
     let conf = r.ws.join("clippy.toml");
     std::fs::write(&conf, "disallowed-methods = [\"std::env::var\"]\n").unwrap();
     let tools = vec![clippy, r.rustc.clone()];
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let home = std::env::home_dir().unwrap();
     let tc = ToolchainCache::new()
         .get(&tools, &[("HOME".into(), s(&home))], &home)
         .unwrap();

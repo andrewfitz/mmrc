@@ -4373,7 +4373,9 @@ mod tests {
     #[test]
     fn overlay_alias_normalizes_to_real() {
         let f = fx();
-        let real = f.root.join("home/.cargo");
+        // Joined part by part: the paths compare as text, with the platform's separator.
+        let dir = |p: &str| p.split('/').fold(f.root.clone(), |d, x| d.join(x));
+        let real = dir("home/.cargo");
         let key_in = |home: &Path, overlay: bool| {
             let pkg = home.join("registry/src/idx/reg-1.0.0");
             write(&pkg.join("src/lib.rs"), "pub fn r() {}\n");
@@ -4416,10 +4418,10 @@ mod tests {
             f.key(&a, &e)
         };
         let plain = key_in(&real, false);
-        assert_eq!(key_in(&f.root.join("state/cargo-home/1-2-0"), true), plain);
-        assert_eq!(key_in(&f.root.join("state/cargo-home/3-4-1"), true), plain);
+        assert_eq!(key_in(&dir("state/cargo-home/1-2-0"), true), plain);
+        assert_eq!(key_in(&dir("state/cargo-home/3-4-1"), true), plain);
         // Another real CARGO_HOME is another key.
-        assert_ne!(key_in(&f.root.join("other/.cargo"), false), plain);
+        assert_ne!(key_in(&dir("other/.cargo"), false), plain);
     }
 
     /// A registry crate built with `CARGO_HOME` a link to the real one (a pool slot's) runs

@@ -1253,10 +1253,14 @@ mod tests {
         assert_eq!(args, ["nextest", "run", &t, "-p", "a"]);
         let (args, _) = there(&["nextest", "r", "-p", "a"], Work::Runs);
         assert_eq!(args, ["nextest", "r", &t, "-p", "a"]);
-        let (args, _) = there(&["run", "--manifest-path=/p/b/Cargo.toml"], Work::Runs);
-        assert_eq!(args, ["run", &t, "--manifest-path=../b/Cargo.toml"]);
-        let (args, _) = there(&["run", "-m", "/p/b/Cargo.toml"], Work::Runs);
-        assert_eq!(args, ["run", &t, "-m", "../b/Cargo.toml"]);
+        // A path from `/` is no absolute one on Windows.
+        #[cfg(unix)]
+        {
+            let (args, _) = there(&["run", "--manifest-path=/p/b/Cargo.toml"], Work::Runs);
+            assert_eq!(args, ["run", &t, "--manifest-path=../b/Cargo.toml"]);
+            let (args, _) = there(&["run", "-m", "/p/b/Cargo.toml"], Work::Runs);
+            assert_eq!(args, ["run", &t, "-m", "../b/Cargo.toml"]);
+        }
     }
 
     #[test]

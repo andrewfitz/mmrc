@@ -213,7 +213,12 @@ fn token_join_makes_a_worker_that_cannot_manage() {
         },
     ));
     assert!(e.contains("only an admin"), "{e}");
-    // The token again (a rerun of setup on that machine): still in, nothing new.
+    // The token again (a rerun of setup on that machine): still in, nothing new. Its name comes
+    // by itself after the join.
+    let key = b.membership.key();
+    wait_for("beta's name", || {
+        a.membership.view().members[&key].name.clone()
+    });
     let records = a.membership.records().records.len();
     done(control(
         &b,
