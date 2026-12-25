@@ -422,7 +422,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), "old, signed");
     }
 
-    /// The real tools, on a copy of a system binary: an identity made in a directory of its
+    /// The real tools, on a copy of this test program (built as mmrc is; one of the system's own
+    /// may not run once another signs it): an identity made in a directory of its
     /// own (no keychain list touched), the copy signed with it once, then left alone; the
     /// signed copy runs. A second identity's hash differs, so it would sign again.
     #[cfg(target_os = "macos")]
@@ -436,17 +437,20 @@ mod tests {
         let h = s.ensure().unwrap();
         assert_eq!(s.identity().as_deref(), Some(h.as_str()));
         assert_eq!(s.ensure().unwrap(), h, "made once");
-        let bin = d.path().join("true");
-        std::fs::copy("/usr/bin/true", &bin).unwrap();
+        let bin = d.path().join("program");
+        let me = std::env::current_exe().unwrap();
+        std::fs::copy(&me, &bin).unwrap();
         assert!(!Signer::signed_with(&bin, &h));
         assert!(s.sign(&bin, &h).unwrap());
         assert!(Signer::signed_with(&bin, &h));
         assert!(!s.sign(&bin, &h).unwrap(), "already signed");
         assert_eq!(list(), listed, "the user's list stays as it is");
-        assert!(Command::new(&bin).status().unwrap().success());
+        let ran = Command::new(&bin).args(["--list", "no such test"]).output();
+        let ran = ran.unwrap();
+        assert!(ran.status.success(), "{ran:?}");
         // A link is followed: the file it names is signed, the link stays a link.
-        let other = d.path().join("true2");
-        std::fs::copy("/usr/bin/true", &other).unwrap();
+        let other = d.path().join("program2");
+        std::fs::copy(&me, &other).unwrap();
         let link = d.path().join("link");
         crate::sys::fs::symlink(&other, &link).unwrap();
         assert!(s.sign(&link, &h).unwrap());
