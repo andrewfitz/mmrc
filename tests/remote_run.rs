@@ -619,7 +619,7 @@ fn ignored_files_that_tests_read_go_along() {
     let (code, out, err) = said(&mut two.cargo(&ws, &args));
     assert_eq!(code, Some(0), "{out}\n{err}");
     assert!(err.contains(&sent()), "{err}\n{}", two.why());
-    assert!(out.contains("big=true other=false"), "{out}");
+    assert!(out.contains("big=true other=false"), "{out}\n{err}");
 
     std::fs::write(ws.join(".env"), "KEY=1\n").unwrap();
     std::fs::write(

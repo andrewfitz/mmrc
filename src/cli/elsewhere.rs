@@ -988,7 +988,11 @@ impl Project {
         let mut roots = vec![root_of(&workspace)?];
         let dirs = manifests.iter().filter_map(|m| m.parent());
         for d in dirs.chain([dir]) {
-            if roots.iter().any(|r| d.starts_with(r)) {
+            let real = d.canonicalize().unwrap_or_else(|_| d.to_path_buf());
+            if roots
+                .iter()
+                .any(|r| d.starts_with(r) || real.starts_with(r))
+            {
                 continue;
             }
             // By another path to one that is there (a link; Windows' `\\\\?\\`), it is no new one.
