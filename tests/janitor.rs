@@ -121,9 +121,11 @@ impl Rig {
 
     /// The janitor's events, one JSON object per line.
     fn events(&self) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.d.dir.join("janitor.jsonl"))
-            .unwrap_or_default()
-            .lines()
+        let text = match std::fs::read_to_string(self.d.dir.join("janitor.jsonl")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            r => r.unwrap(),
+        };
+        text.lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
@@ -709,9 +711,9 @@ fn janitor_reclaims_build_dir_of_removed_worktree_on_the_storage_drive() {
         r.log()
     );
     let left = dirs_of();
-    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left.len(), 1, "{left:?}\n{}", r.log());
     let events = r.events();
-    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events.len(), 1, "{events:?}\n{}", r.log());
     assert_eq!(events[0]["why"], "worktree gone");
     assert_eq!(events[0]["dir"], wt_build[0].to_str().unwrap());
 }

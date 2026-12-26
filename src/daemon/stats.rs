@@ -620,7 +620,13 @@ mod tests {
         assert_eq!(s.served_jobs_running, 0);
         // Names it does not know are left out.
         b.add_tally(&[("no_such_counter".to_string(), 7)].into_iter().collect());
-        assert_eq!(b.snapshot(), s);
+        // The process's own tally of warnings, which other tests add to.
+        let log_suppressed = s.log_suppressed.clone();
+        let now = StatsSnapshot {
+            log_suppressed,
+            ..b.snapshot()
+        };
+        assert_eq!(now, s);
     }
 
     /// The snapshot is generated from the same list as the counters: one JSON key per

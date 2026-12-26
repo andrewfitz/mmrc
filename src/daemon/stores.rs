@@ -1532,7 +1532,12 @@ mod tests {
         st.stores
             .hooks
             .set_free_bytes(Arc::new(move |_| Some(volume / 100)));
-        assert!(st.stores.make_room());
+        // Not while the pass a store starts with still runs.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !st.stores.make_room() {
+            assert!(Instant::now() < deadline, "never made room");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(st.stores.cap(&root), 1000, "a quarter of its own");
         st.stores.evict_now(&s);
         assert!(s.bytes() < held, "{} of {held}", s.bytes());

@@ -1,11 +1,13 @@
 //! A process whose mmrc can't talk to the daemon's (another protocol or wire, as after an
 //! upgrade replaced the binary under it) runs again as the installed binary, once per daemon
-//! build, when that binary is the daemon's build: same arguments, environment and stdio.
+//! build, when that binary is the daemon's build: same arguments and stdio, and the environment
+//! it was started with ([`changing`]).
 
 use crate::protocol::{Channel, Hello};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 /// Set in the environment of a process [`run_installed`] started: the daemon build it was run
 /// for. A process is never run again for that build; it is for a later one (a menu bar item or
@@ -86,6 +88,31 @@ pub fn should_run(daemon: &Hello, channel: Channel, again: bool, installed: &Rep
     !again && protocol == daemon.protocol && installed.wire == daemon.wire
 }
 
+/// Variables this process changed in its own environment, as it was started with them (`None`:
+/// unset).
+static STARTED_WITH: Mutex<Vec<(OsString, Option<OsString>)>> = Mutex::new(Vec::new());
+
+/// Called before this process changes variable `name` of its own environment: it is run again
+/// ([`rerun`]) with the value it was started with, which goes with its arguments. (A compile in a
+/// build slot whose paths were made the real ones would else keep the slot's in its arguments
+/// alone.)
+pub fn changing(name: &OsStr) {
+    let mut all = STARTED_WITH.lock().unwrap_or_else(|p| p.into_inner());
+    if !all.iter().any(|(k, _)| k == name) {
+        all.push((name.to_os_string(), std::env::var_os(name)));
+    }
+}
+
+/// Give `cmd` the variables `started_with` holds as this process got them.
+fn as_started(cmd: &mut Command, started_with: &[(OsString, Option<OsString>)]) {
+    for (k, v) in started_with {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+}
+
 /// This process, run again as the installed mmrc ([`rerun`]).
 pub struct Rerun(Command);
 
@@ -121,7 +148,7 @@ fn own_path() -> std::io::Result<PathBuf> {
 }
 
 /// This process run again as the installed mmrc (the file now at this process's path, under
-/// the name it was run by) with the same arguments, environment and stdio, when the daemon
+/// the name it was run by) with the arguments, environment and stdio it got, when the daemon
 /// that refused it (`daemon`, its hello on `channel`) is that binary's protocol and wire:
 /// never twice for one build ([`REEXEC_VAR`]). `None`: it would not help.
 pub fn rerun(daemon: &Hello, channel: Channel) -> Option<Rerun> {
@@ -138,7 +165,12 @@ pub fn rerun(daemon: &Hello, channel: Channel) -> Option<Rerun> {
     let mut args = std::env::args_os();
     let argv0: OsString = args.next().unwrap_or_else(|| exe.clone().into_os_string());
     let mut cmd = Command::new(&exe);
-    cmd.args(args).env(REEXEC_VAR, &daemon.build);
+    cmd.args(args);
+    as_started(
+        &mut cmd,
+        &STARTED_WITH.lock().unwrap_or_else(|p| p.into_inner()),
+    );
+    cmd.env(REEXEC_VAR, &daemon.build);
     crate::sys::set_arg0(&mut cmd, &argv0);
     tracing::debug!(
         "mmrc {} can't talk to the daemon's {}: running the installed {} again",
@@ -196,6 +228,29 @@ mod tests {
         );
         assert_eq!(parse_reported("mmrc 1.1.0 (x)\n"), None);
         assert_eq!(parse_reported(""), None);
+    }
+
+    /// Run again with the variables it was started with: a changed one as it was, one it set
+    /// itself unset.
+    #[test]
+    fn runs_again_with_the_environment_it_got() {
+        let mut cmd = Command::new("x");
+        let was = |k: &str, v: Option<&str>| (k.into(), v.map(Into::into));
+        as_started(
+            &mut cmd,
+            &[
+                was("CARGO_HOME", Some("/slot")),
+                was("RUSTC_BOOTSTRAP", None),
+            ],
+        );
+        let got: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(
+            got,
+            [
+                (OsStr::new("CARGO_HOME"), Some(OsStr::new("/slot"))),
+                (OsStr::new("RUSTC_BOOTSTRAP"), None),
+            ]
+        );
     }
 
     /// Run again only for an installed binary that fits the daemon, and never twice.

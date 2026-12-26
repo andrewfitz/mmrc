@@ -359,7 +359,7 @@ impl Targets {
         let res = postcard::to_extend(&saved, vec![TARGETS_FORMAT])
             .map_err(io::Error::other)
             .and_then(|b| fs::write(&tmp, b))
-            .and_then(|()| fs::rename(&tmp, &self.path));
+            .and_then(|()| crate::sys::fs::rename(&tmp, &self.path));
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             lock(&self.inner).dirty = true;
@@ -1417,7 +1417,7 @@ impl JournalLock<'_> {
         }
         let path = &self.journal.path;
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        let res = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, path));
+        let res = fs::write(&tmp, body).and_then(|()| crate::sys::fs::rename(&tmp, path));
         if res.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -1684,7 +1684,7 @@ pub fn reclaim(r: &TargetRecord, trash: &JournalLock<'_>) -> io::Result<Option<u
         if journaled {
             trash.remove(&t);
         }
-        if let Err(e) = fs::rename(&t, &r.dir) {
+        if let Err(e) = move_back(&t, &r.dir, held) {
             tracing::error!(
                 "putting back {} (in use): {e}; it stays at {}",
                 r.dir.display(),
@@ -1710,11 +1710,26 @@ pub fn reclaim(r: &TargetRecord, trash: &JournalLock<'_>) -> io::Result<Option<u
     if let Err(e) = trash.ready(&t) {
         // Unjournaled, it would never be deleted: put it back.
         trash.remove(&t);
-        let _ = fs::rename(&t, &r.dir);
+        if let Err(back) = move_back(&t, &r.dir, held) {
+            tracing::error!(
+                "putting back {}: {back}; it stays at {}",
+                r.dir.display(),
+                t.display()
+            );
+        }
         return Err(e);
     }
     drop(held);
     Ok(Some(found.bytes))
+}
+
+/// Rename `t` back to `dir`, the dir it was. The locks `held` in it go first on Windows, which
+/// refuses to rename a dir with a file open in it.
+fn move_back(t: &Path, dir: &Path, held: Held) -> io::Result<()> {
+    let held = (!cfg!(windows)).then_some(held);
+    let res = crate::sys::fs::rename(t, dir);
+    drop(held);
+    res
 }
 
 /// Delete `t`, a trash dir of target dir `r.dir` that no journal names (a daemon's crash, or a
@@ -3789,7 +3804,7 @@ fn forget_installed(file: &Path, name: &str) -> io::Result<()> {
         .map(|l| format!("{l}\n"))
         .collect();
     let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&tmp, kept).and_then(|()| fs::rename(&tmp, file))
+    fs::write(&tmp, kept).and_then(|()| crate::sys::fs::rename(&tmp, file))
 }
 
 /// A rustup toolchain name without this host's `-<triple>` suffix (`1.92.0-aarch64-apple-darwin`
@@ -4001,7 +4016,9 @@ impl ToolchainUses {
         let tmp = self
             .path
             .with_extension(format!("tmp-{}", std::process::id()));
-        if let Err(e) = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &self.path)) {
+        if let Err(e) =
+            fs::write(&tmp, text).and_then(|()| crate::sys::fs::rename(&tmp, &self.path))
+        {
             let _ = fs::remove_file(&tmp);
             lock(&self.inner).dirty = true;
             crate::log::limited("toolchain_uses_save", |n| {
@@ -5484,6 +5501,25 @@ mod tests {
             "the target dir touched"
         );
         drop(held);
+    }
+
+    /// A dir found in use once it was moved goes back, though its locks are held by then.
+    #[test]
+    fn a_moved_dir_goes_back_with_its_locks_held() {
+        let td = tempfile::tempdir().unwrap();
+        let t = target(td.path(), "t.mmrc-trash-7");
+        let found = scan(&t).unwrap().unwrap();
+        assert!(!found.locks.is_empty());
+        let mut held = Held::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !held.take(&found.locks).unwrap() {
+            assert!(Instant::now() < deadline, "never locked");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let dir = td.path().join("t");
+        move_back(&t, &dir, held).unwrap();
+        assert!(dir.join("debug/deps/libx.rlib").is_file());
+        assert!(!t.exists());
     }
 
     /// Two daemons share a state dir while one drains; their journal edits lose

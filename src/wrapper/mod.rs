@@ -261,6 +261,7 @@ pub fn main(argv: Vec<OsString>) -> i32 {
         Ok(cwd) => match with_remaps_info(argv, ntools, &cwd, &utf8_env(), &paths.dir) {
             Ok(r) => {
                 if r.unlock {
+                    crate::reexec::changing("RUSTC_BOOTSTRAP".as_ref());
                     // SAFETY: as above, no other thread runs yet.
                     unsafe { std::env::set_var("RUSTC_BOOTSTRAP", "1") };
                 }

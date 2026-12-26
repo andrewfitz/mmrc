@@ -409,7 +409,7 @@ fn encode(records: &[Arc<UnitRecord>], clean: bool) -> postcard::Result<Vec<u8>>
 /// Write `bytes` to `path` aside (`<path>.tmp-<pid>`), then rename it into place.
 fn write_aside(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let res = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    let res = fs::write(&tmp, bytes).and_then(|()| crate::sys::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }

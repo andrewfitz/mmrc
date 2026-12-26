@@ -1,6 +1,6 @@
 [package]
 name = "mmrc"
-version = "1.3.5"
+version = "1.3.6"
 edition = "2024"
 # `mmrc-trampoline` (src/bin) is the small native build-script trampoline.
 default-run = "mmrc"

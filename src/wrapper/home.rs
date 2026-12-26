@@ -147,6 +147,7 @@ fn script_values(homes: &Homes, env: &[(String, String)]) -> Vars {
 /// No other thread may run yet.
 pub(crate) unsafe fn apply(vars: Vars) {
     for (k, v) in vars {
+        crate::reexec::changing(OsStr::new(&k));
         // SAFETY: the caller's promise.
         unsafe {
             match v {
