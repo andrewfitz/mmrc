@@ -1521,6 +1521,34 @@ fn send_files(
     }
 }
 
+/// How much may come back to a drive of `volume` bytes with `free` bytes free: what leaves it
+/// as much as mmrc keeps free, or a quarter of what is.
+fn room_for(free: u64, volume: u64) -> u64 {
+    let kept = volume / 100 * crate::daemon::budget::LOW_PERCENT;
+    free.saturating_sub(kept).max(free / 4)
+}
+
+/// Whether `path`, in the target dir, is a test program.
+fn is_test(path: &str) -> bool {
+    path.split('/').nth(1) == Some("deps")
+}
+
+/// Take the test programs out of `put` where all of it is more than `room`: how many, and
+/// their bytes. `cargo build --all-targets` of a large workspace makes hundreds.
+fn leave_tests(put: &mut Vec<(PathBuf, RemoteOutput)>, room: u64) -> (usize, u64) {
+    if put.iter().map(|(_, o)| o.size).sum::<u64>() <= room {
+        return (0, 0);
+    }
+    let (n, all) = (put.len(), std::mem::take(put));
+    let mut bytes = 0;
+    put.extend(all.into_iter().filter(|(_, o)| {
+        let test = is_test(&o.path);
+        bytes += if test { o.size } else { 0 };
+        !test
+    }));
+    (n - put.len(), bytes)
+}
+
 /// Put the files of `list` that differ from those here in the target dir. Returns a line for
 /// each test binary, as cargo prints it.
 fn take_back(
@@ -1541,13 +1569,24 @@ fn take_back(
             return Err(io::Error::other(why));
         }
         let at = base.join(&o.path);
-        let is_test = o.path.split('/').nth(1) == Some("deps");
-        if is_test && r.spec.back == (Back::Built { json: false }) {
+        if is_test(&o.path) && r.spec.back == (Back::Built { json: false }) {
             lines.push(format!("  Executable {}\n", at.display()));
         }
         if !state.hc.hash_file(&at).is_ok_and(|d| d == o.digest) {
             put.push((at, o));
         }
+    }
+    let room = (crate::store::free_bytes(store.root()))
+        .zip(crate::store::volume_bytes(store.root()))
+        .map_or(u64::MAX, |(free, volume)| room_for(free, volume));
+    let (n, bytes) = leave_tests(&mut put, room);
+    if n > 0 {
+        lines.clear();
+        lines.push(format!(
+            "mmrc: {n} test programs ({:.1} GB) stay on {}: this drive is nearly full\n",
+            bytes as f64 / 1e9,
+            r.to
+        ));
     }
     let digests: Vec<Digest> = put.iter().map(|(_, o)| o.digest).collect();
     let _pending = store.pending(&digests);
@@ -1753,6 +1792,35 @@ mod tests {
         // A build script or proc macro is the host's.
         assert!(places(line(&["/p/slot-0/debug/libm.so"], None, false)).is_empty());
         assert!(built(b"not json", t).is_empty());
+    }
+
+    #[test]
+    fn test_programs_stay_there_when_the_drive_is_full() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(room_for(300 * GB, 1000 * GB), 200 * GB);
+        assert_eq!(room_for(40 * GB, 1000 * GB), 10 * GB);
+        let of = |path: &str, size: u64| {
+            let o = RemoteOutput {
+                path: path.into(),
+                digest: [0; 32],
+                size,
+                executable: true,
+                within: None,
+            };
+            (PathBuf::from(path), o)
+        };
+        let all = || {
+            vec![
+                of("debug/app", 5),
+                of("debug/deps/a-1", 60),
+                of("debug/deps/b-2", 50),
+            ]
+        };
+        let mut put = all();
+        assert_eq!(leave_tests(&mut put, 115), (0, 0));
+        assert_eq!(put.len(), 3);
+        assert_eq!(leave_tests(&mut put, 114), (2, 110));
+        assert_eq!(put.len(), 1);
     }
 
     #[test]

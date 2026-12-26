@@ -184,6 +184,12 @@ impl Two {
         ws
     }
 
+    /// What `mmrc offload` says: why a command stayed.
+    fn why(&self) -> String {
+        let o = run(&mut rf(&self.dir, &["offload"]), "mmrc offload");
+        text(&o.stdout).to_string()
+    }
+
     /// The copies of checkouts on the peer.
     fn copies(&self) -> Vec<PathBuf> {
         let (p, _) = self.peer.as_ref().unwrap();
@@ -496,8 +502,7 @@ fn a_full_machine_leaves_its_commands_to_an_idle_one() {
     let args = ["test", "--test", "it", "--", "--nocapture"];
     let (code, out, err) = said(&mut two.cargo(&ws, &args));
     assert_eq!(code, Some(0), "{out}\n{err}");
-    let why = run(&mut rf(&two.dir, &["offload"]), "mmrc offload");
-    assert!(err.contains(&sent()), "{err}\n{}", text(&why.stdout));
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
     assert!(out.contains("away=Ok(\"1\")"), "{out}\n{err}");
     assert!(out.contains(&format!("in={}\n", ws.display())), "{out}");
     assert!(!ws.join("target").exists(), "nothing was built here");
@@ -510,7 +515,7 @@ fn a_full_machine_leaves_its_commands_to_an_idle_one() {
     assert!(out.contains("away=Err"), "{out}\n{err}");
     let (code, _, err) = said(&mut two.cargo(&ws, &["check"]));
     assert_eq!(code, Some(0), "{err}");
-    assert!(err.contains(&sent()), "{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
     let mut off = two.cargo(&ws, &["check"]);
     let (_, _, err) = said(off.env("MMRC_OFFLOAD", "off"));
     assert!(!err.contains(&sent()), "{err}");
@@ -594,7 +599,7 @@ fn a_test_that_reads_a_variable_of_here_stays() {
     assert!(!err.contains(&sent()), "{err}");
     let (_, out, err) = said(&mut two.cargo(&ws, &args));
     assert!(out.contains("db=Err"), "{out}\n{err}");
-    assert!(err.contains(&sent()), "{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
 }
 
 /// Files git ignores go along where the sources name them; with an `.env` file it stays.
@@ -613,7 +618,7 @@ fn ignored_files_that_tests_read_go_along() {
     let args = ["test", "--test", "it", "--", "--nocapture"];
     let (code, out, err) = said(&mut two.cargo(&ws, &args));
     assert_eq!(code, Some(0), "{out}\n{err}");
-    assert!(err.contains(&sent()), "{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
     assert!(out.contains("big=true other=false"), "{out}");
 
     std::fs::write(ws.join(".env"), "KEY=1\n").unwrap();
@@ -673,7 +678,7 @@ fn snapshots_share_a_copy_there() {
         }
         let (code, out, err) = said(&mut two.cargo(&ws.join("a"), &args));
         assert_eq!(code, Some(0), "{out}\n{err}");
-        assert!(err.contains(&sent()), "{err}");
+        assert!(err.contains(&sent()), "{err}\n{}", two.why());
         assert!(
             out.contains(&format!("in={}\n", ws.join("a").display())),
             "{out}"
@@ -700,7 +705,7 @@ fn worktrees_share_a_copy_there() {
         );
         let (code, out, err) = said(&mut two.cargo(&ws, &args));
         assert_eq!(code, Some(0), "{out}\n{err}");
-        assert!(err.contains(&sent()), "{err}");
+        assert!(err.contains(&sent()), "{err}\n{}", two.why());
         assert!(out.contains(&format!("in={}\n", ws.display())), "{out}");
         assert_eq!(two.copies().len(), 1);
         assert_eq!(err.contains("Compiling app"), i == 0, "built once: {err}");
