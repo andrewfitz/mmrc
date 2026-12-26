@@ -87,17 +87,40 @@ impl Hello {
         self.protocol == o.protocol && self.wire == o.wire
     }
 
-    /// Whether this side's mmrc is newer than `o`'s: a higher protocol, else a later build
-    /// time.
+    /// Whether this side's mmrc is newer than `o`'s ([`newer`]).
     pub fn newer_than(&self, o: &Hello) -> bool {
-        newer(self.protocol, self.time, o.protocol, o.time)
+        newer(
+            (self.protocol, &self.build, self.time),
+            (o.protocol, &o.build, o.time),
+        )
     }
 }
 
-/// Whether a build of `protocol` built at `time` is newer than one of `o_protocol` built at
-/// `o_time`: a higher protocol, else a later build time.
-pub fn newer(protocol: u32, time: u64, o_protocol: u32, o_time: u64) -> bool {
-    (protocol, time) > (o_protocol, o_time)
+/// Whether the first of two builds (protocol, identity, build time) is newer: a higher protocol;
+/// else, of two releases, the higher version; else a later build time. Two of one identity are
+/// the same build, whenever each machine compiled it (a machine that took the other's for older
+/// would replace it, over and over), unless it says no more than that its sources were edited.
+pub fn newer(a: (u32, &str, u64), b: (u32, &str, u64)) -> bool {
+    use crate::farm::upgrade::compare;
+    if a.0 != b.0 {
+        return a.0 > b.0;
+    }
+    if a.1 == b.1 && !a.1.ends_with("-dirty") {
+        return false;
+    }
+    match (release(a.1), release(b.1)) {
+        (Some(x), Some(y)) => compare(x, y).is_gt(),
+        _ => a.2 > b.2,
+    }
+}
+
+/// The version build identity `build` is, for a release built without its git checkout: not
+/// what `git describe` says (`1.2.0-0-gabc`, a bare hash).
+fn release(build: &str) -> Option<&str> {
+    let (core, pre) = build.split_once('-').unwrap_or((build, ""));
+    let numbers = core.split('.').filter(|n| n.parse::<u64>().is_ok()).count();
+    let whole = numbers == 3 && core.split('.').count() == 3;
+    (whole && !pre.contains('-') && pre != "dirty").then_some(build)
 }
 
 impl std::fmt::Display for Hello {
@@ -257,6 +280,8 @@ pub fn accept_hello_claiming(
     }
     if let Some(t) = time {
         ours.time = t;
+        // Another build than this one, whose identity it can't have.
+        ours.build = format!("built-{t}");
     }
     let accept = theirs.fits(&ours);
     write_hello_reply(s, accept, &ours)?;
@@ -1623,17 +1648,43 @@ mod tests {
         }
     }
 
+    /// One release compiled on two machines at two times is one build, on either side: each
+    /// would else replace the other's for ever. Of two releases the version decides, whenever
+    /// each was compiled; a build from a checkout goes by its commit's time.
+    #[test]
+    fn a_release_is_as_new_as_its_version() {
+        let either = |a, b| newer(a, b) || newer(b, a);
+        assert!(!either((2, "1.3.7", 100), (2, "1.3.7", 900)));
+        assert!(!either((2, "4fbf0ca9b1d2", 100), (2, "4fbf0ca9b1d2", 900)));
+        assert!(newer((2, "1.3.7", 100), (2, "1.3.6", 900)));
+        assert!(!newer((2, "1.3.6", 900), (2, "1.3.7", 100)));
+        assert!(newer((2, "1.10.0", 1), (2, "1.9.9", 2)));
+        assert!(newer((2, "1.4.0", 1), (2, "1.4.0-rc.1", 2)));
+        assert!(newer((3, "1.3.6", 1), (2, "1.3.7", 2)));
+        for git in [
+            "4fbf0ca9b1d2",
+            "1.3.7-0-g4fbf0ca9b1d2",
+            "v1.3.7-2-g4fbf0ca9b1d2",
+        ] {
+            assert!(newer((2, git, 900), (2, "1.3.7", 100)), "{git}");
+            assert!(!newer((2, git, 100), (2, "1.3.6", 900)), "{git}");
+        }
+        let edited = "4fbf0ca9b1d2-dirty";
+        assert!(newer((2, edited, 900), (2, edited, 100)));
+    }
+
     /// A higher protocol is newer whatever the build times; the same protocol, the later
     /// build.
     #[test]
     fn newer_is_the_protocol_then_the_build_time() {
-        assert!(newer(2, 0, 1, 9));
-        assert!(!newer(1, 9, 2, 0));
-        assert!(newer(1, 9, 1, 8));
-        assert!(!newer(1, 8, 1, 9));
-        assert!(!newer(1, 8, 1, 8));
+        assert!(newer((2, "a", 0), (1, "b", 9)));
+        assert!(!newer((1, "a", 9), (2, "b", 0)));
+        assert!(newer((1, "a", 9), (1, "b", 8)));
+        assert!(!newer((1, "a", 8), (1, "b", 9)));
+        assert!(!newer((1, "a", 8), (1, "b", 8)));
         let ours = Hello::ours(Channel::Peer);
         let later = Hello {
+            build: "later".into(),
             time: ours.time + 1,
             wire: ours.wire ^ 1,
             ..ours.clone()

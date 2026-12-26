@@ -1182,18 +1182,26 @@ pub fn prepare_with_hint(
     // What the sources name themselves (`include_str!("../../data.json")`): nothing else tells
     // before the first compile, or since the source changed.
     let is_source = |p: &Path| p.extension().is_some_and(|x| x == "rs");
+    let var = |k: &str| lookup(&unit.env, k);
+    let homes = unit.roots.cargo_home.iter().flat_map(|(a, b)| [a, b]);
+    let around: Vec<PathBuf> = [&unit.roots.src, &unit.roots.target, &manifest_dir]
+        .into_iter()
+        .flatten()
+        .chain(homes)
+        .filter_map(|d| collapse(d))
+        .collect();
     let mut to_read: Vec<PathBuf> = files.iter().filter(|p| is_source(p)).cloned().collect();
     while let Some(source) = to_read.pop() {
         let mut read: Vec<PathBuf> = Vec::new();
-        for (p, dir) in named::named_by(&source, manifest_dir.as_deref(), hc) {
+        for (p, dir) in named::named_by(&source, &var, hc) {
             if !dir {
                 read.push(p);
                 continue;
             }
-            // Any file of it may be read. One above the package, or a large one, is no guess.
+            // Any file of it may be read. A large one is no guess, nor one that the checkout,
+            // its target dir, the package or a cargo home lies in.
             let mut all = BTreeSet::new();
-            let above = (manifest_dir.as_deref().and_then(collapse))
-                .is_some_and(|d| collapse(&p).is_none_or(|p| d.starts_with(p)));
+            let above = collapse(&p).is_none_or(|p| around.iter().any(|d| d.starts_with(&p)));
             if above || !walk_package(&p, target, None, &mut all, MAX_NAMED_FILES, MAX_NAMED_BYTES)
             {
                 hint_left_out = true;
@@ -3841,7 +3849,7 @@ mod tests {
     fn files_the_sources_name_ship() {
         let (_td, w, t) = layout();
         let p = w.join("p");
-        for d in ["p/src", "shared", "vectors/in"] {
+        for d in ["p/src", "shared/far", "vectors/in", "data/dict"] {
             std::fs::create_dir_all(w.join(d)).unwrap();
         }
         let away = w.parent().unwrap().join("away.txt");
@@ -3852,7 +3860,13 @@ mod tests {
 const G: &str = include_str!("../../shared/gone.txt");
 macro_rules! v {{ ($f:expr) => {{ include_str!(concat!("../../vectors/in/", $f)) }} }}
 macro_rules! w {{ ($f:expr) => {{ include_str!(concat!("../../", $f)) }} }}
-const O: &str = include_str!({:?});"#,
+const O: &str = include_str!({:?});
+macro_rules! x {{ ($f:expr) => {{ include_str!(concat!(env!("DATA_DIR"), $f)) }} }}
+macro_rules! y {{ ($f:expr) => {{ include_str!(concat!(env!("ABOVE"), $f)) }} }}
+const E: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../shared/far/e.txt"
+));"#,
             s(&away)
         );
         for (f, text) in [
@@ -3863,13 +3877,21 @@ const O: &str = include_str!({:?});"#,
             ("shared/c.txt", "nobody names it"),
             ("vectors/in/d.json", "a macro may"),
             ("vectors/e.json", "nobody names it"),
+            ("data/dict/d.bin", "in the variable's dir"),
+            ("shared/far/e.txt", "from the package's dir"),
         ] {
             std::fs::write(w.join(f), text).unwrap();
         }
         let argv = ["--crate-name", "p", "p/src/lib.rs", "--crate-type", "lib"];
         let argv = argv.map(String::from).to_vec();
+        let data = w.join("data");
         let of = |argv: &[String]| {
-            let mut unit = unit_raw(&w, argv, &[("CARGO_MANIFEST_DIR", p.to_str().unwrap())]);
+            let env = [
+                ("CARGO_MANIFEST_DIR", p.to_str().unwrap()),
+                ("DATA_DIR", data.to_str().unwrap()),
+                ("ABOVE", w.to_str().unwrap()),
+            ];
+            let mut unit = unit_raw(&w, argv, &env);
             unit.roots.src = Some(w.clone());
             unit.roots.target = Some(t.clone());
             unit
@@ -3883,8 +3905,10 @@ const O: &str = include_str!({:?});"#,
             .collect();
         sent.sort();
         let want = [
+            "data/dict/d.bin",
             "shared/a.txt",
             "shared/b.txt",
+            "shared/far/e.txt",
             "shared/m.rs",
             "vectors/in/d.json",
         ];

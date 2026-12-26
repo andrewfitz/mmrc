@@ -824,8 +824,8 @@ pub fn ok(cmd: &mut Command, what: &str) -> Output {
     check(run(cmd, what), what)
 }
 
-/// `git` in `dir`, with no user or system config. On Windows an `add` refused a file it had just
-/// written (a virus scanner has it open) runs again.
+/// `git` in `dir`, with no user or system config. On Windows an `add` or a `commit` refused a
+/// file it had just written (a virus scanner has it open) runs again.
 pub fn git(dir: &Path, args: &[&str]) {
     let mut c = Command::new("git");
     scrub(&mut c);
@@ -845,7 +845,7 @@ pub fn git(dir: &Path, args: &[&str]) {
     let mut o = run(&mut c, &what);
     for _ in 0..5 {
         let refused = cfg!(windows) && text(&o.stderr).contains("Permission denied");
-        if o.status.success() || args[0] != "add" || !refused {
+        if o.status.success() || !["add", "commit"].contains(&args[0]) || !refused {
             break;
         }
         o = run(&mut c, &what);

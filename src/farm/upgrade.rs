@@ -481,11 +481,12 @@ pub fn parse_probe(ver: &str, config: &str) -> Result<Theirs, String> {
     })
 }
 
-/// Why `theirs` must not be upgraded to this mmrc (`version`, peer protocol `protocol`, built
-/// at `time`); `None` if it may.
+/// Why `theirs` must not be upgraded to this mmrc (`build`, `version`, peer protocol `protocol`,
+/// built at `time`); `None` if it may.
 pub fn refusal(
     host: &str,
     theirs: &Theirs,
+    build: &str,
     version: &str,
     protocol: u32,
     time: u64,
@@ -509,7 +510,13 @@ pub fn refusal(
             theirs.build, theirs.peer_protocol
         ));
     }
-    if crate::protocol::newer(theirs.peer_protocol, theirs.built, protocol, time) {
+    // Of two versions the higher is newer, whenever each was compiled.
+    if compare(&theirs.version, version) == Ordering::Equal
+        && crate::protocol::newer(
+            (theirs.peer_protocol, &theirs.build, theirs.built),
+            (protocol, build, time),
+        )
+    {
         return Some(format!(
             "{host}'s mmrc ({}) is a later build than this one: never a downgrade (upgrade \
              this machine instead)",
@@ -564,7 +571,7 @@ pub fn upgrade(
             t.host
         )
     })?;
-    if let Some(why) = refusal(&t.host, &theirs, version, protocol, time) {
+    if let Some(why) = refusal(&t.host, &theirs, build, version, protocol, time) {
         return Err(why);
     }
     progress("checking its OS and CPU");
@@ -1406,11 +1413,17 @@ mod tests {
             built,
             remote_admin: true,
         };
-        let why = refusal("box", &theirs(200), "1.1.0", P, 100).unwrap();
+        let refused =
+            |built, build, version| refusal("box", &theirs(built), build, version, P, 100);
+        let why = refused(200, "abc", "1.1.0").unwrap();
         assert!(why.contains("later build"), "{why}");
-        assert!(refusal("box", &theirs(100), "1.1.0", P, 100).is_none());
-        assert!(refusal("box", &theirs(50), "1.1.0", P, 100).is_none());
-        assert!(refusal("box", &theirs(0), "1.1.0", P, 100).is_none());
+        assert!(refused(100, "abc", "1.1.0").is_none());
+        assert!(refused(50, "abc", "1.1.0").is_none());
+        assert!(refused(0, "abc", "1.1.0").is_none());
+        // A later version, though this one was compiled first.
+        assert!(refused(200, "1.2.0", "1.2.0").is_none());
+        let why = refused(50, "1.0.9", "1.0.9").unwrap();
+        assert!(why.contains("newer than this machine's 1.0.9"), "{why}");
         let (ver, config) = probe_text("1.1.0", "b", P, "");
         assert_eq!(
             parse_probe(&format!("{ver}built 200\n"), &config)

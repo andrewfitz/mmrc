@@ -4,7 +4,9 @@
 //! Sets `BUILD_WIRE`, a hash of every source file that defines what goes over a socket or to
 //! disk (serde derives and big-endian codecs), comments and test modules left out. Sets
 //! `BUILD_TIME`, seconds since the epoch: `$MMRC_BUILD_TIME` if set, else the commit's time
-//! in a clean git checkout, else the time of this build. None is named `MMRC_*`: mmrc never
+//! in a clean git checkout, else (a published package) when its version was released
+//! (`Cargo.toml`'s `package.metadata.released`: every machine that compiles it says the same),
+//! else the time of this build. None is named `MMRC_*`: mmrc never
 //! ships its own variables to a peer, so a compile of mmrc itself could not run there.
 
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ fn main() {
         .ok()
         .and_then(|t| t.trim().parse::<u64>().ok())
         .or_else(|| commit_time(&dir))
+        .or_else(|| released(&dir))
         .unwrap_or_else(now);
     println!("cargo:rustc-env=BUILD_TIME={time}");
     // An explicit identity wins: `mmrc setup --source` builds a `git archive` tree (no
@@ -135,6 +138,22 @@ fn commit_time(dir: &Path) -> Option<u64> {
         return None;
     }
     git(dir, &["log", "-1", "--format=%ct"])?.parse().ok()
+}
+
+/// When the version of the package at `dir` was released, for one with no git checkout.
+fn released(dir: &Path) -> Option<u64> {
+    if dir.join(".git").exists() {
+        return None;
+    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("Cargo.toml").display()
+    );
+    let version = std::env::var("CARGO_PKG_VERSION").ok()?;
+    let toml = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let at = toml.split_once("[package.metadata.released]")?.1;
+    let (name, time) = at.trim_start().lines().next()?.split_once('=')?;
+    (name.trim().trim_matches('"') == version).then(|| time.trim().parse().ok())?
 }
 
 fn now() -> u64 {

@@ -26,6 +26,23 @@ fn binary_names_its_build() {
     assert!(env!("BUILD_TIME").parse::<u64>().unwrap() > 1_600_000_000);
 }
 
+/// A build of the published package says when its version was released, not when it was
+/// compiled: `Cargo.toml` names that time, and for this version.
+#[test]
+fn this_version_says_when_it_was_released() {
+    let toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let toml: toml_edit::DocumentMut = toml.parse().unwrap();
+    let released = toml["package"]["metadata"]["released"].as_table().unwrap();
+    let (version, time) = released.iter().next().unwrap();
+    assert_eq!(
+        version,
+        env!("CARGO_PKG_VERSION"),
+        "set it with each version"
+    );
+    assert_eq!(released.len(), 1);
+    assert!(time.as_integer().unwrap() > 1_700_000_000);
+}
+
 /// The library alone knows no build until one is handed to it.
 #[test]
 fn library_build_unset_until_set() {

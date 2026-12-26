@@ -1590,10 +1590,11 @@ impl Peer {
     /// returned, for the control thread to reconnect at once. A newer peer is never touched.
     fn on_protocol_refusal(&self, peer: u32, build: &str, time: u64) -> Option<UpgradeDone> {
         let ours = crate::remote::proto::PEER_PROTOCOL;
-        let now = crate::build_time();
-        let age = if crate::protocol::newer(peer, time, ours, now) {
+        let here = (ours, crate::build(), crate::build_time());
+        let there = (peer, build, time);
+        let age = if crate::protocol::newer(there, here) {
             Age::Newer
-        } else if crate::protocol::newer(ours, now, peer, time) {
+        } else if crate::protocol::newer(here, there) {
             Age::Older
         } else {
             Age::Same
@@ -1630,7 +1631,8 @@ impl Peer {
     /// build, or one of the same age, is never touched.
     fn on_accepted(&self, peer: u32, build: &str, time: u64) -> Option<UpgradeDone> {
         let ours = crate::remote::proto::PEER_PROTOCOL;
-        if !crate::protocol::newer(ours, crate::build_time(), peer, time) {
+        let here = (ours, crate::build(), crate::build_time());
+        if !crate::protocol::newer(here, (peer, build, time)) {
             return None;
         }
         if let Some(st) = self.shared.state()
@@ -5117,6 +5119,11 @@ pub(crate) mod tests {
         let p = upgradable("acc-b", timeouts(), &sh);
         assert!(p.on_accepted(PEER_PROTOCOL, "later", now + 1).is_none());
         assert!(p.on_accepted(PEER_PROTOCOL, "twin", now).is_none());
+        // This very build, compiled there earlier.
+        let same = crate::build().trim_end_matches("-dirty");
+        if same == crate::build() {
+            assert!(p.on_accepted(PEER_PROTOCOL, same, now - 1).is_none());
+        }
         assert_eq!(upgrades_of("acc-b"), 0);
     }
 

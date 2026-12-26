@@ -818,15 +818,24 @@ fn losses(n: &Node) -> u64 {
 /// side's loss would end the other's sessions.)
 #[test]
 fn eof_from_peer_keeps_its_sessions_to_us() {
+    // Only an EOF is to end a session here: a busy machine is silent for a second at times.
+    const PATIENT: [(&str, &str); 1] = [("MMRC_TEST_PEER_STALE_MS", "10000")];
     // A reaches B through a proxy first (B's sessions to A go direct).
     let mut p = Pair::start_with(Setup {
         proxy: true,
+        env_a: PATIENT.to_vec(),
+        env_b: PATIENT.to_vec(),
         ..Setup::default()
     });
     let steady = |what: &str, p: &Pair| {
         let until = Instant::now() + Duration::from_secs(3);
         while Instant::now() < until {
-            assert!(p.b.connected(), "{what}: B's session to A went down");
+            assert!(
+                p.b.connected(),
+                "{what}: B's session to A went down: {:#?}\n--- b log\n{}",
+                p.b.peer(),
+                p.b.log()
+            );
             assert_eq!(losses(&p.b), 0, "{what}: B lost its session to A");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -839,7 +848,7 @@ fn eof_from_peer_keeps_its_sessions_to_us() {
     steady("A's connection was cut", &p);
     // B restarts: A's session to it ends with EOF; the new B's session to A stays up.
     p.b.stop();
-    p.b = Node::start("b", &p.b.dir.clone(), &COMMON);
+    p.b = Node::start("b", &p.b.dir.clone(), &PATIENT);
     p.wait_connected();
     steady("B restarted", &p);
 }

@@ -1,6 +1,7 @@
 //! The files a source names itself: what an `include_str!`, `include_bytes!`, `include!` or
 //! `#[path = "…"]` with a literal reads, or the dir it reads from, where a macro gives the rest
-//! (`include_str!(concat!("../data/", $file))`). A unit with no manifest yet (or one whose
+//! (`include_str!(concat!("../data/", $file))`), also after a variable a build script or cargo's
+//! `[env]` sets (`concat!(env!("DATA_DIR"), $file)`). A unit with no manifest yet (or one whose
 //! source changed since) says so nowhere else, and one outside its package dir would be missing
 //! on a peer.
 
@@ -13,9 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// What a source names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Named {
-    /// Appended to `CARGO_MANIFEST_DIR` (`concat!(env!("CARGO_MANIFEST_DIR"), "/…")`); else
+    /// Appended to this variable's value (`concat!(env!("CARGO_MANIFEST_DIR"), "/…")`); else
     /// from the source's own dir.
-    in_package: bool,
+    var: Option<String>,
     /// Only the dir is known: any file in it may be read.
     dir: bool,
     path: String,
@@ -25,9 +26,13 @@ struct Named {
 const KEPT: usize = 100_000;
 
 /// The files `source` names, and the dirs (true) it reads files of, each as rustc spells it
-/// (joined to the source's dir, or to `package`, its `CARGO_MANIFEST_DIR`), whether or not they
+/// (joined to the source's dir, or to the value `var` gives of a variable), whether or not they
 /// exist. The source is read once per content.
-pub fn named_by(source: &Path, package: Option<&Path>, hc: &HashCache) -> Vec<(PathBuf, bool)> {
+pub fn named_by<'a>(
+    source: &Path,
+    var: &dyn Fn(&str) -> Option<&'a str>,
+    hc: &HashCache,
+) -> Vec<(PathBuf, bool)> {
     type Seen = HashMap<Digest, Arc<[Named]>>;
     static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
     let Ok(digest) = hc.hash_file(source) else {
@@ -58,12 +63,12 @@ pub fn named_by(source: &Path, package: Option<&Path>, hc: &HashCache) -> Vec<(P
     };
     (named.iter())
         .filter_map(|n| {
-            if !n.in_package {
-                return Some((source.parent()?.join(&n.path), n.dir));
-            }
-            let mut p = package?.as_os_str().to_owned();
-            p.push(&n.path);
-            Some((PathBuf::from(p), n.dir))
+            let beside = source.parent()?;
+            let Some(name) = &n.var else {
+                return Some((beside.join(&n.path), n.dir));
+            };
+            let value = var(name).filter(|v| !v.is_empty())?;
+            Some((beside.join(format!("{value}{}", n.path)), n.dir))
         })
         .collect()
 }
@@ -89,7 +94,7 @@ fn names_in(text: &str) -> Vec<Named> {
         };
         if let Some((path, _)) = literal(arg) {
             add(Named {
-                in_package: false,
+                var: None,
                 dir: false,
                 path,
             });
@@ -105,7 +110,7 @@ fn names_in(text: &str) -> Vec<Named> {
             && path.ends_with(".rs")
         {
             add(Named {
-                in_package: false,
+                var: None,
                 dir: false,
                 path,
             });
@@ -139,8 +144,9 @@ fn literal(text: &str) -> Option<(String, &str)> {
 }
 
 /// What the `concat!(…)` that `text` starts with names: its literals as one, after an
-/// `env!("CARGO_MANIFEST_DIR")` if it starts with that. Where something else follows them (a
-/// macro's `$file`), the dir they name so far; `None` where they name none.
+/// `env!("VAR")` if it starts with that. Where something else follows them (a macro's `$file`),
+/// the dir they name so far, or the variable's own; `None` where they name none, or only the
+/// package dir or something in `OUT_DIR`, which are sent anyway.
 fn joined(text: &str) -> Option<Named> {
     fn inside<'a>(text: &'a str, name: &str) -> Option<&'a str> {
         let rest = text.trim_start().strip_prefix(name)?.trim_start();
@@ -148,13 +154,14 @@ fn joined(text: &str) -> Option<Named> {
         rest.strip_prefix(['(', '[', '{'])
     }
     let mut rest = inside(text, "concat")?;
-    let env = inside(rest, "env");
-    if let Some(env) = env {
-        let (var, after) = literal(env)?;
-        if var != "CARGO_MANIFEST_DIR" {
+    let mut var = None;
+    if let Some(env) = inside(rest, "env") {
+        let (name, after) = literal(env)?;
+        if name == "OUT_DIR" {
             return None;
         }
         rest = after.trim_start().strip_prefix([')', ']', '}'])?;
+        var = Some(name);
     }
     let mut path = String::new();
     let dir = loop {
@@ -169,23 +176,20 @@ fn joined(text: &str) -> Option<Named> {
         path.push_str(&part);
         rest = after;
     };
-    if dir {
+    let own = path.is_empty() && var.as_ref().is_some_and(|v| v != "CARGO_MANIFEST_DIR");
+    if dir && !own {
         path.truncate(path.rfind('/')?);
     }
-    (!path.is_empty()).then_some(Named {
-        in_package: env.is_some(),
-        dir,
-        path,
-    })
+    (own || !path.is_empty()).then_some(Named { var, dir, path })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn named(in_package: bool, dir: bool, path: &str) -> Named {
+    fn named(var: &str, dir: bool, path: &str) -> Named {
         Named {
-            in_package,
+            var: (!var.is_empty()).then(|| var.into()),
             dir,
             path: path.into(),
         }
@@ -193,7 +197,7 @@ mod tests {
 
     #[test]
     fn literal_includes_and_paths_are_found() {
-        let beside = |f: &str| named(false, false, f);
+        let beside = |f: &str| named("", false, f);
         let of = |t: &str| names_in(t);
         assert_eq!(
             of(r#"const A: &str = include_str!("../../v/a.json");"#),
@@ -214,7 +218,7 @@ mod tests {
         );
         assert_eq!(
             of(r#"include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../", "i.txt",))"#),
-            [named(true, false, "/../i.txt")]
+            [named("CARGO_MANIFEST_DIR", false, "/../i.txt")]
         );
         for none in [
             r#"include_str!(concat!(env!("OUT_DIR"), "/x"))"#,
@@ -238,29 +242,56 @@ mod tests {
     /// Where a macro gives the file's name, its dir is known.
     #[test]
     fn a_macros_file_names_its_dir() {
+        for (text, var, dir) in [
+            (
+                r#"($f:expr) => { include_str!(concat!("../../v/in/", $f)) }"#,
+                "",
+                "../../v/in",
+            ),
+            (
+                r#"include_bytes!(concat!("../v/pre-", $n, ".json"))"#,
+                "",
+                "../v",
+            ),
+            (
+                r#"include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../v/", $f))"#,
+                "CARGO_MANIFEST_DIR",
+                "/../v",
+            ),
+            (
+                r#"include_bytes!(concat!(env!("DATA_DIR"), $path)),"#,
+                "DATA_DIR",
+                "",
+            ),
+            (
+                r#"include_bytes!(concat!(env!("DATA_DIR"), "/a/", $f, ".bin"))"#,
+                "DATA_DIR",
+                "/a",
+            ),
+        ] {
+            assert_eq!(names_in(text), [named(var, true, dir)], "{text}");
+        }
         assert_eq!(
-            names_in(r#"($f:expr) => { include_str!(concat!("../../v/in/", $f)) }"#),
-            [named(false, true, "../../v/in")]
-        );
-        assert_eq!(
-            names_in(r#"include_bytes!(concat!("../v/pre-", $n, ".json"))"#),
-            [named(false, true, "../v")]
-        );
-        assert_eq!(
-            names_in(r#"include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../v/", $f))"#),
-            [named(true, true, "/../v")]
+            names_in(r#"include_bytes!(concat!(env!("DATA_DIR"), "/b.bin"))"#),
+            [named("DATA_DIR", false, "/b.bin")]
         );
     }
 
     /// Joined as rustc joins them, and read anew when the source changes.
     #[test]
-    fn names_are_joined_to_the_source_and_the_package() {
+    fn names_are_joined_to_the_source_and_the_variable() {
         let td = tempfile::tempdir().unwrap();
         let source = td.path().join("lib.rs");
         let hc = HashCache::new();
+        let var = |k: &str| match k {
+            "CARGO_MANIFEST_DIR" => Some("/w/p"),
+            "NEAR" => Some("near"),
+            "EMPTY" => Some(""),
+            _ => None,
+        };
         let named = |text: &str| {
             std::fs::write(&source, text).unwrap();
-            named_by(&source, Some(Path::new("/w/p")), &hc)
+            named_by(&source, &var, &hc)
         };
         let both =
             r#"include_str!("../a"); include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../b"))"#;
@@ -271,7 +302,13 @@ mod tests {
                 (PathBuf::from("/w/p/../b"), false)
             ]
         );
+        assert_eq!(
+            named(r#"include_str!(concat!(env!("NEAR"), $f))"#),
+            [(td.path().join("near"), true)]
+        );
+        assert!(named(r#"include_str!(concat!(env!("EMPTY"), "/x"))"#).is_empty());
+        assert!(named(r#"include_str!(concat!(env!("UNSET"), $f))"#).is_empty());
         assert!(named("fn f() {}").is_empty());
-        assert!(named_by(&td.path().join("none.rs"), None, &hc).is_empty());
+        assert!(named_by(&td.path().join("none.rs"), &var, &hc).is_empty());
     }
 }
