@@ -67,7 +67,7 @@ pub struct Problem {
     /// Stable code (`disk_low`, `swap`, `version`, `toolchain`, `local_toolchain`,
     /// `unreachable`, `fallbacks`, `cross_drive`, `config`, `wrapper_drift`, `storage_missing`,
     /// `storage_hung`, `farm_port`, `farm_unreadable`, `old_protocol`, `new_protocol`,
-    /// `other_build`, `outside_mmrc`).
+    /// `other_build`, `outside_mmrc`, `missing_tools`).
     pub code: String,
     pub text: String,
     pub fix: String,
@@ -77,7 +77,7 @@ impl Problem {
     /// Worth knowing, but nothing is wrong: builds work, only not through mmrc. It is shown as
     /// a note, and is no part of any count, warning or badge.
     pub fn is_notice(&self) -> bool {
-        self.code == "outside_mmrc"
+        self.code == "outside_mmrc" || self.code == crate::buildtools::MISSING
     }
 }
 
@@ -116,11 +116,12 @@ pub struct Summary {
     pub swap_total: Option<u64>,
     /// Free bytes on the storage volume (the store's).
     pub disk_free: Option<u64>,
+    /// What its config gives it, whatever runs.
     pub slots_total: u32,
     pub slots_in_use: u32,
     pub slots_stopped: u32,
     /// Compiles running outside mmrc (rustc that no mmrc ran), and the slots their CPU takes
-    /// (already out of `slots_total`).
+    /// (in `slots_in_use`).
     pub outside_jobs: u32,
     pub slots_outside: u32,
     pub queued: u32,
@@ -167,32 +168,33 @@ pub struct Summary {
     /// from a machine that doesn't say.
     #[serde(default)]
     pub dev: String,
+    /// What it has of the tools and libraries builds need (`None`: not looked yet).
+    #[serde(default)]
+    pub tools: Option<Box<crate::buildtools::Tools>>,
 }
 
 impl Summary {
     /// Other machines' jobs here that hold no compile slot and wait for none: their files are
     /// still coming, or their results going back.
     pub fn moving_files(&self) -> u32 {
+        let held = self.slots_in_use.saturating_sub(self.slots_outside);
         (self.local_jobs.saturating_add(self.served_jobs))
-            .saturating_sub(self.slots_in_use.saturating_add(self.queued))
+            .saturating_sub(held.saturating_add(self.queued))
             .min(self.served_jobs)
     }
 
-    /// Its compile slots in a few characters: busy of all, and after a `+` the jobs that move
-    /// files ([`Summary::moving_files`]): `3/12+7`.
+    /// Its compile slots in a few characters, busy of all: `3/12`.
     pub fn slots_text(&self) -> String {
-        let moving = match self.moving_files() {
-            0 => String::new(),
-            n => format!("+{n}"),
-        };
-        format!("{}/{}{moving}", self.slots_in_use, self.slots_total)
+        format!("{}/{}", self.slots_in_use, self.slots_total)
     }
 
     /// The summary as relayed one hop further: no per-core figures (they are for the machine's
-    /// own detail), so 50 relayed rows stay small.
+    /// own detail) and no tools (they are for those that send it commands), so 50 relayed rows
+    /// stay small.
     pub fn relayed(&self) -> Summary {
         Summary {
             cpu_cores: None,
+            tools: None,
             ..self.clone()
         }
     }
@@ -227,6 +229,9 @@ pub struct JobRow {
 /// The state of a unit that waits for memory here, itself or behind one that does.
 pub const WAITS_FOR_MEMORY: &str = "waiting for memory";
 
+/// The state of a unit that waits here for room on the drive it writes to.
+pub const WAITS_FOR_SPACE: &str = "waiting for disk space";
+
 /// Stands in a [`JobRow::state`] between what holds a unit here and why it is not on a peer.
 pub const NOT_SENT: &str = "; not sent: ";
 
@@ -254,10 +259,11 @@ impl JobRow {
         self.state_parts().1
     }
 
-    /// It waits here for a slot or for memory.
+    /// It waits here for a slot, for memory or for room on its drive.
     pub fn waits_here(&self) -> bool {
         let here = self.state_here();
-        self.ended.is_none() && (here == WAITS_FOR_MEMORY || here.starts_with("queued"))
+        self.ended.is_none()
+            && (here == WAITS_FOR_MEMORY || here == WAITS_FOR_SPACE || here.starts_with("queued"))
     }
 
     /// How long ago it came: the jobs' order (oldest first).
@@ -423,6 +429,12 @@ pub enum Action {
     Tidy,
     /// Install the tools it is missing ([`crate::extras`]), but for those that need root.
     Install,
+    /// Install `names` of [`crate::buildtools::ITEMS`], as that machine does it, or go
+    /// `without` them from now on. Names, never an address, a path or a command.
+    Tools {
+        names: Vec<String>,
+        without: bool,
+    },
     ClearCache,
     Restart,
 }
@@ -458,6 +470,10 @@ impl Action {
             Action::Reload => "reload config".into(),
             Action::Tidy => "tidy now".into(),
             Action::Install => "install missing tools".into(),
+            Action::Tools { names, without } => {
+                let what = if *without { "go without" } else { "install" };
+                format!("{what} {}", names.join(", "))
+            }
             Action::ClearCache => "clear cache".into(),
             Action::Restart => "restart daemon".into(),
         }
@@ -815,8 +831,8 @@ mod tests {
     /// Jobs of other machines that hold no slot and wait for none move files; never more than
     /// it serves, whatever its own compiles do.
     #[test]
-    fn slots_show_the_jobs_that_move_files() {
-        let text = |in_use, queued, local_jobs, served_jobs| {
+    fn jobs_that_move_files_are_told_apart() {
+        let moving = |in_use, queued, local_jobs, served_jobs| {
             let s = Summary {
                 slots_total: 12,
                 slots_in_use: in_use,
@@ -825,13 +841,22 @@ mod tests {
                 served_jobs,
                 ..Summary::default()
             };
-            s.slots_text()
+            assert_eq!(s.slots_text(), format!("{in_use}/12"));
+            s.moving_files()
         };
-        assert_eq!(text(0, 0, 0, 7), "0/12+7");
-        assert_eq!(text(10, 3, 0, 19), "10/12+6");
-        assert_eq!(text(12, 8, 20, 0), "12/12", "its own only");
-        assert_eq!(text(2, 0, 9, 3), "2/12+3", "at most those it serves");
-        assert_eq!(text(12, 0, 0, 3), "12/12", "compiles that take several");
+        assert_eq!(moving(0, 0, 0, 7), 7);
+        assert_eq!(moving(10, 3, 0, 19), 6);
+        assert_eq!(moving(12, 8, 20, 0), 0, "its own only");
+        assert_eq!(moving(2, 0, 9, 3), 3, "at most those it serves");
+        assert_eq!(moving(12, 0, 0, 3), 0, "compiles that take several");
+        let s = Summary {
+            slots_total: 12,
+            slots_in_use: 10,
+            slots_outside: 8,
+            served_jobs: 5,
+            ..Summary::default()
+        };
+        assert_eq!(s.moving_files(), 3, "8 are outside mmrc");
     }
 
     #[test]

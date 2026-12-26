@@ -375,9 +375,11 @@ pub fn serve_pulls(
     sent: &mut u64,
     pulls: &Pulls,
 ) -> anyhow::Result<bool> {
+    let most = crate::remote::server::client_busy_max(state);
     loop {
-        match inbox.recv_timeout(state.opts.remote_silence) {
+        match inbox.recv_timeout(most) {
             Ok(PeerMsg::Pull { list, wire }) => {
+                conn.progress();
                 *sent += crate::remote::server::send_blobs_against(
                     state, conn, store, &list, wire, pulls,
                 )?;
@@ -386,7 +388,7 @@ pub fn serve_pulls(
             Ok(other) => anyhow::bail!("unexpected {other:?} after Outputs"),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                anyhow::bail!("no frame for {} s", state.opts.remote_silence.as_secs())
+                anyhow::bail!("no frame for {} s", most.as_secs())
             }
         }
     }
@@ -443,6 +445,7 @@ fn serve_attached(
     pushed: bool,
 ) -> anyhow::Result<()> {
     let inbox = inbox(conn, kept, n)?;
+    conn.patient()?;
     conn.waiting(false);
     conn.progress();
     conn.send(&PeerReply::Ready { queued_us: 0 })?;

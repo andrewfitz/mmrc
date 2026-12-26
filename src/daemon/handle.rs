@@ -561,6 +561,20 @@ impl Handler<'_> {
         }
         let class = UnitClass::of(&args, &r.env);
         let build = build_id(cargo_pid);
+        // And what takes whose place there once this build has ended.
+        if let Some((id, _)) = &unit_inputs
+            && let Some(t) = &roots.target
+            && build != 0
+        {
+            use crate::daemon::tidy;
+            let own = roots.src.is_some() || roots.package.is_some();
+            let target = match own {
+                true => tidy::target_of(&args, &r.tools, &r.env),
+                false => tidy::TARGET_DEPENDENCY,
+            };
+            let command = st.janitor.build_seen(cargo_pid, build, t);
+            (st.units).asked_for(id, target, command, build, std::time::SystemTime::now());
+        }
         if let Some((id, inputs)) = unit_inputs
             && build != 0
         {
@@ -1393,7 +1407,10 @@ impl Handler<'_> {
         // Its client's environment is not sent: its own off switch drops them there.
         self.notices_on(true, a.kind != AdmitKind::BuildScript);
         self.admit.predicted = admit_predicted(a.kind, st.script_runs.expected(&a.krate));
-        self.admit.used = Use::Work;
+        self.admit.used = match a.kind {
+            AdmitKind::Test => Use::Test,
+            AdmitKind::BuildScript | AdmitKind::Rustdoc => Use::Work,
+        };
         self.admit.lender = self.under_grant(a.grant);
         self.admit.borrowed = self.admit.lender.is_some();
         // A test runs what its build made; a build script is always this machine's.
@@ -1573,22 +1590,79 @@ pub(crate) fn crate_name(args: &[String]) -> String {
     String::new()
 }
 
-/// A usable entry for full key `fk`: shared, or bound to this target dir and checkout.
+/// A usable entry for full key `fk`: shared, or bound to this target dir and checkout. It is the
+/// checkout's current build of its unit from now on ([`claim`]).
 pub(super) fn lookup(store: &Store, fk: &crate::Digest, roots: &Roots) -> Option<Entry> {
     if let Some(e) = store.get(fk).filter(|e| !e.dir_bound) {
+        claim(store, fk, &e, roots);
         return Some(e);
     }
     if roots.target.is_none() && roots.src.is_none() {
         return None;
     }
-    store
-        .get(&key::bound_key(fk, roots))
-        .filter(|e| e.dir_bound)
+    let bound = key::bound_key(fk, roots);
+    let e = store.get(&bound).filter(|e| e.dir_bound)?;
+    claim(store, &bound, &e, roots);
+    Some(e)
+}
+
+/// Entry `e`, under `key` in `store`, is the current build of its unit for the checkout of
+/// `roots`: the one it had before goes ([`Store::claim`]).
+pub(crate) fn claim(store: &Store, key: &crate::Digest, e: &Entry, roots: &Roots) {
+    if let Some(at) = checkout_of(roots, e.dir_bound) {
+        store.claim(key, e, at);
+    }
+}
+
+/// Whose current build a unit compiled with `roots` is: its checkout's, whichever target dirs that
+/// builds in. What says nothing of the checkout is its target dir's, or that of all slots of a
+/// pool, which one checkout builds in: a crate of a registry or git source, a path dependency
+/// outside the workspace (checkouts that share it may build it with other flags), and a build
+/// `bound` to its target dir, of no use to another of the checkout's.
+fn checkout_of(roots: &Roots, bound: bool) -> Option<&Path> {
+    if let Some(p) = (roots.src.as_deref()).filter(|_| !bound || roots.target.is_none()) {
+        return Some(p);
+    }
+    let target = roots.target.as_deref()?;
+    let slot = (target.file_name().and_then(|n| n.to_str()))
+        .and_then(|n| n.strip_prefix("slot-"))
+        .is_some_and(|n| n.parse::<u32>().is_ok());
+    (target.parent().filter(|_| slot)).or(Some(target))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unit's builds are told apart by checkout, not by target dir; a dependency's by target
+    /// dir, the slots of a pool counting as one.
+    #[test]
+    fn a_checkout_has_one_build_of_a_unit() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let of = |target: &str, src: Option<PathBuf>, package: Option<PathBuf>| {
+            let roots = Roots {
+                target: p(target),
+                src,
+                package,
+                ..Roots::default()
+            };
+            [false, true].map(|b| checkout_of(&roots, b).map(Path::to_path_buf))
+        };
+        let (a, dep, pool) = (p("/w/a"), p("/w/dep"), p("/pools/ab"));
+        assert_eq!(
+            of("/pools/ab/slot-1", a.clone(), None),
+            [a.clone(), pool.clone()]
+        );
+        assert_eq!(of("/t/1", a.clone(), None), [a, p("/t/1")]);
+        assert_eq!(of("/t/1", None, dep), [p("/t/1"), p("/t/1")]);
+        assert_eq!(of("/t/1", None, None), [p("/t/1"), p("/t/1")]);
+        assert_eq!(of("/pools/ab/slot-0", None, None), [pool.clone(), pool]);
+        assert_eq!(
+            of("/w/slot-a", None, None),
+            [p("/w/slot-a"), p("/w/slot-a")]
+        );
+        assert_eq!(checkout_of(&Roots::default(), false), None);
+    }
 
     /// A target dir counts as shared once builds of two repositories (or worktrees) ran in
     /// it; builds from two dirs of one repository count as one checkout.

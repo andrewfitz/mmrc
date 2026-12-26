@@ -532,6 +532,7 @@ struct Shared {
     state: Mutex<Option<Weak<State>>>,
     /// Each peer node's toolchains last found `Ready` under its build (a leaf lock).
     ready: Mutex<ReadyBook>,
+    hosts: Mutex<HostBook>,
     /// When job sessions were last opened ahead for a build ([`Peers::building`]).
     build: Mutex<Option<Instant>>,
     /// When a build here last asked for a unit, and when a client last said that it builds.
@@ -593,6 +594,39 @@ struct ReadyBook {
 struct NodeReady {
     build: String,
     fps: HashMap<Digest, u64>,
+}
+
+/// `<state dir>/<HOSTS_FILE>`: what each peer node said it is and runs, so a machine that is
+/// away after a restart is still known for one of its platform.
+pub const HOSTS_FILE: &str = "peer-hosts";
+
+/// [`HOSTS_FILE`]'s kind; a node not connected for its `max_age` is dropped.
+const HOSTS_KIND: crate::daemon::keep::Kind = crate::daemon::keep::Kind {
+    tag: 12,
+    format: 1,
+    max_age: Duration::from_secs(30 * 86_400),
+};
+
+/// A peer whose session was lost no longer ago is taken to connect again: its daemon restarts,
+/// or the network blinked.
+const BACK_WITHIN: Duration = Duration::from_secs(60);
+
+/// What a peer node said of itself in its last `Welcome`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct NodeHost {
+    host: String,
+    runs: Vec<String>,
+    takes_commands: bool,
+    /// When (seconds since the epoch).
+    at: u64,
+}
+
+/// [`NodeHost`]s by node: in memory, read from [`HOSTS_FILE`] once the daemon's state dir is
+/// known, and written there as they change.
+#[derive(Debug, Default)]
+struct HostBook {
+    loaded: bool,
+    nodes: HashMap<NodeId, NodeHost>,
 }
 
 fn now_secs() -> u64 {
@@ -726,6 +760,53 @@ impl Shared {
             }
         }
         g
+    }
+
+    /// The host book, read from the state dir the first time it is known.
+    fn host_book(&self) -> MutexGuard<'_, HostBook> {
+        let dir = self.state().map(|st| st.paths.dir.clone());
+        let mut g = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(dir) = dir.filter(|_| !g.loaded) {
+            g.loaded = true;
+            let rows: Vec<(NodeId, NodeHost)> =
+                crate::daemon::keep::load(&dir.join(HOSTS_FILE), HOSTS_KIND).unwrap_or_default();
+            let oldest = now_secs().saturating_sub(HOSTS_KIND.max_age.as_secs());
+            for (node, n) in rows.into_iter().filter(|(_, n)| n.at >= oldest) {
+                g.nodes.entry(node).or_insert(n);
+            }
+        }
+        g
+    }
+
+    /// Peer `w.node` connected and said `w`: kept, and written to the state dir when it is new
+    /// or a day old.
+    fn note_host(&self, w: &Welcome) {
+        let n = NodeHost {
+            host: w.host_triple.clone(),
+            runs: w.runs.clone(),
+            takes_commands: w.takes_commands,
+            at: now_secs(),
+        };
+        let rows: Vec<(NodeId, NodeHost)> = {
+            let mut g = self.host_book();
+            let fresh = |old: &NodeHost| {
+                let same = NodeHost {
+                    at: old.at,
+                    ..n.clone()
+                };
+                *old == same && n.at.saturating_sub(old.at) < READY_REFRESH
+            };
+            if g.nodes.get(&w.node).is_some_and(fresh) {
+                return;
+            }
+            g.nodes.insert(w.node, n);
+            g.nodes.iter().map(|(k, v)| (*k, v.clone())).collect()
+        };
+        let Some(st) = self.state() else { return };
+        let path = st.paths.dir.join(HOSTS_FILE);
+        if let Err(e) = crate::daemon::keep::save(&path, HOSTS_KIND, &rows) {
+            tracing::debug!("writing {}: {e}", path.display());
+        }
     }
 
     /// The toolchains peer `node` had `Ready` lately while it ran mmrc `build`, here or in an
@@ -897,6 +978,8 @@ impl Apart {
 struct UpgradeRec {
     at: Instant,
     outcome: Option<Result<(), String>>,
+    /// When `outcome` came.
+    ended: Option<Instant>,
 }
 
 /// How an upgrade the control thread may wait for ends.
@@ -1673,6 +1756,7 @@ impl Peer {
         let rec = UpgradeRec {
             at: Instant::now(),
             outcome: None,
+            ended: None,
         };
         let shown = text(&rec);
         upgrades.insert(host.clone(), rec);
@@ -1702,6 +1786,7 @@ impl Peer {
                     .get_mut(&host)
                 {
                     rec.outcome = Some(res.clone());
+                    rec.ended = Some(Instant::now());
                 }
                 let _ = tx.send(res);
                 if let Some(l) = &link {
@@ -1773,6 +1858,7 @@ impl Peer {
         });
         let build = reader.theirs().map(|h| h.build.clone()).unwrap_or_default();
         let kept = self.shared.kept_ready(&w.node, &build);
+        self.shared.note_host(&w);
         {
             let mut st = self.lock();
             if st.stopping {
@@ -1995,6 +2081,10 @@ impl Peer {
                     }
                 }
                 Ok(r) => ctl.route(self.host(), r),
+                // Its daemon stopped, or handed over to a newer one.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    break io::Error::new(e.kind(), "it ended the session (its mmrc restarts?)");
+                }
                 Err(e) => break e,
             }
         };
@@ -2040,7 +2130,11 @@ impl Peer {
             // Not on EOF: a peer that restarts (an upgrade) loses no jobs by it.
             self.went_silent();
         }
-        if hung && let Some(l) = self.link() {
+        // Those opened ahead end with a daemon that restarts, too: an old one takes no new job.
+        let restarts = why.kind() == io::ErrorKind::UnexpectedEof;
+        if (hung || restarts)
+            && let Some(l) = self.link()
+        {
             l.drop_ahead();
         }
         healthy && (!hung || began.elapsed() >= self.t.backoff_max)
@@ -2260,6 +2354,45 @@ impl Peer {
             Some(Failure::Other(why)) => format!("unreachable: {why}"),
             _ => "starting".into(),
         }
+    }
+
+    /// Why this peer without a session is away for a short while only.
+    fn coming(&self) -> Option<&'static str> {
+        let upgraded = {
+            let g = (self.shared.upgrades.lock()).unwrap_or_else(|p| p.into_inner());
+            g.get(self.host()).map(|r| (r.outcome.clone(), r.ended))
+        };
+        match upgraded {
+            Some((None, _)) => return Some("is being upgraded"),
+            Some((Some(Ok(())), Some(at))) if at.elapsed() < BACK_WITHIN => {
+                return Some("was just upgraded");
+            }
+            _ => {}
+        }
+        let st = self.lock();
+        let lost = st.down_at.is_some_and(|at| at.elapsed() < BACK_WITHIN);
+        // Never connected and no reason yet why not: the first connect is under way.
+        let first = st.down_at.is_none() && st.error.is_none();
+        (!st.stopping && st.refused.is_none() && (lost || first)).then_some("is connecting")
+    }
+
+    /// This peer without a session as a machine for commands; `None`: it has one, or never said
+    /// what it is.
+    fn away(&self) -> Option<crate::platforms::Machine> {
+        if self.lock().live() {
+            return None;
+        }
+        let node = crate::net::identity::node_of(&self.spec.key);
+        let n = self.shared.host_book().nodes.get(&node).cloned()?;
+        Some(crate::platforms::Machine {
+            name: self.host().to_string(),
+            host: n.host,
+            runs: n.runs,
+            takes: false,
+            coming: (self.coming().filter(|_| n.takes_commands)).map(str::to_string),
+            queued: 0,
+            slots: 0,
+        })
     }
 
     fn status(&self, local_link: &dyn Fn() -> Option<LinkIdentity>) -> PeerStatus {
@@ -4138,6 +4271,7 @@ pub fn fetch_listed(
             });
             return Ok(None);
         }
+        crate::daemon::handle::claim(store, &key, &entry, &unit.roots);
         return Ok(Some((key, entry)));
     }
     Ok(None)
@@ -4192,6 +4326,7 @@ impl Default for Peers {
                 served: Mutex::new(Served::default()),
                 state: Mutex::new(None),
                 ready: Mutex::default(),
+                hosts: Mutex::default(),
                 build: Mutex::default(),
                 asked: Mutex::default(),
                 client_built: Mutex::default(),
@@ -4407,6 +4542,12 @@ impl Peers {
     pub fn sessions(&self) -> Vec<PeerHandle> {
         let list = self.lock().list.clone();
         list.iter().filter_map(Peer::handle).collect()
+    }
+
+    /// The peers without a control session whose platform is known.
+    pub fn away(&self) -> Vec<crate::platforms::Machine> {
+        let list = self.lock().list.clone();
+        list.iter().filter_map(|p| p.away()).collect()
     }
 
     /// A build asked for a unit: as builds start, tell the peers, whose `Load`s then come often
@@ -4967,6 +5108,7 @@ pub(crate) mod tests {
             client_built: Mutex::default(),
             uplinks: Default::default(),
             ready: Mutex::default(),
+            hosts: Mutex::default(),
         })
     }
 
@@ -5004,6 +5146,51 @@ pub(crate) mod tests {
 
     fn state_of(p: &Peer) -> String {
         p.state_text()
+    }
+
+    /// A machine is taken to come back while it is upgraded and just after, or when its session
+    /// was just lost; not when the upgrade failed, or it is only off.
+    #[test]
+    fn a_machine_being_upgraded_is_coming_back() {
+        static GO: Mutex<()> = Mutex::new(());
+        fn slow(l: &Link, _: u32) -> Result<(), String> {
+            drop(GO.lock());
+            match l.target().name.ends_with("-fails") {
+                true => Err("cannot copy".into()),
+                false => Ok(()),
+            }
+        }
+        let older = crate::remote::proto::PEER_PROTOCOL - 1;
+        let sh = shared_with(slow);
+        for (name, after) in [("co-a", Some("was just upgraded")), ("co-b-fails", None)] {
+            let p = upgradable(name, timeouts(), &sh);
+            assert_eq!(p.coming(), Some("is connecting"), "its first connect");
+            assert_eq!(p.away(), None, "it never said what it is");
+            sh.note_host(&Welcome {
+                node: crate::net::identity::node_of(&p.spec.key),
+                host_triple: "x86_64-unknown-linux-gnu".into(),
+                takes_commands: true,
+                ..welcome(1)
+            });
+            let held = GO.lock().unwrap();
+            let done = p.on_protocol_refusal(older, "b", 0).expect("an upgrade");
+            let m = p.away().unwrap();
+            assert_eq!(m.coming.as_deref(), Some("is being upgraded"));
+            assert_eq!(
+                (m.host.as_str(), m.takes),
+                ("x86_64-unknown-linux-gnu", false)
+            );
+            drop(held);
+            let _ = done.recv().unwrap();
+            assert_eq!(p.coming(), after);
+        }
+        let p = upgradable("co-c", timeouts(), &sh);
+        p.failed(Failure::Other("no answer".into()));
+        assert_eq!(p.coming(), None);
+        p.lock().down_at = Some(Instant::now());
+        assert_eq!(p.coming(), Some("is connecting"));
+        p.lock().down_at = Instant::now().checked_sub(BACK_WITHIN);
+        assert_eq!(p.coming(), None);
     }
 
     /// A refusal for an older peer protocol upgrades the peer: once per `upgrade_every` (per

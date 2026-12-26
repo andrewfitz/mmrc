@@ -200,7 +200,7 @@ fn handle(state: &State, stream: UnixStream, relayed: Option<Relayed>) -> anyhow
                 state.opts.watchdog,
                 &state.conns,
             )?;
-            crate::daemon::scripts::lookup_run(state, conn, run, again)
+            crate::daemon::scripts::lookup_run(state, conn, peer, run, again)
         }
         (
             Channel::Local,
@@ -313,9 +313,9 @@ fn control(state: &State, mut stream: UnixStream, c: Control) -> anyhow::Result<
     Ok(())
 }
 
-/// The connected members of the farm, for where a cargo command runs.
+/// The members of the farm whose platform is known, for where a cargo command runs.
 fn machines(state: &State) -> Vec<crate::platforms::Machine> {
-    (state.peers.sessions().iter())
+    let mut all: Vec<_> = (state.peers.sessions().iter())
         .map(|h| {
             let w = h.welcome();
             let load = h.load().map(|(l, _)| l).unwrap_or_default();
@@ -324,11 +324,18 @@ fn machines(state: &State) -> Vec<crate::platforms::Machine> {
                 host: w.host_triple,
                 runs: w.runs,
                 takes: w.takes_commands && !load.pin_needed,
+                coming: None,
                 queued: load.queued,
                 slots: load.slots_total,
             }
         })
-        .collect()
+        .collect();
+    for m in state.peers.away() {
+        if !all.iter().any(|a| a.name == m.name) {
+            all.push(m);
+        }
+    }
+    all
 }
 
 /// The daemon as `mmrc status` shows it.
@@ -416,6 +423,7 @@ pub fn status(state: &State) -> Status {
         build_scripts: crate::daemon::scripts::counts(&state.stats),
         shared_targets: state.target_users.shared(&state.cfg().pool_root_dir()),
         slots_stopped: state.slots_stopped(),
+        slots_outside: state.slots_outside(),
         builds: builds(state.conns.board(), std::time::Instant::now(), &|pid| {
             state.farm.progress.shown(pid)
         }),
@@ -566,6 +574,7 @@ fn storage(state: &State, cache_bytes: u64) -> StorageStatus {
         week_units: week.units,
         tidy: state.janitor.tidy_on(),
         short_passes: state.janitor.low_streak(),
+        drive_low: (state.admission.lowest_drive()).map(|l| crate::daemon::room::said(&l)),
         folder: state.opts.storage.clone(),
         folder_missing: missing,
         drive_hung_secs: hung.map(|t| t.as_secs()),

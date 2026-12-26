@@ -58,14 +58,46 @@ pub struct UnitRecord {
     pub last_build: u64,
     /// The units it was built from: its `--extern`s and its build script's run.
     pub inputs: Vec<UnitId>,
+    /// The first build a request saw it in (0: none has).
+    pub first_build: u64,
+    /// What it is a build of ([`target_of`], [`TARGET_UNKNOWN`] or [`TARGET_DEPENDENCY`]).
+    pub target: u64,
+    /// The commands that asked for it, each once ([`Units::asked_for`]).
+    pub uses: Vec<Use>,
 }
+
+/// A cargo command that asked for a unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Use {
+    /// [`command_id`], or [`COMMAND_UNKNOWN`].
+    pub command: u64,
+    /// The last build of that command that asked for it, and when.
+    pub build: u64,
+    pub at: SystemTime,
+}
+
+/// The command of a cargo that could not be looked at.
+pub const COMMAND_UNKNOWN: u64 = 0;
+
+/// What a unit is a build of was never told.
+pub const TARGET_UNKNOWN: u64 = 0;
+
+/// A build of a registry or git package: cargo wants it for what is built from it alone, so it
+/// goes with that.
+pub const TARGET_DEPENDENCY: u64 = 1;
+
+/// The commands remembered per unit: one with more counts as asked for by an unknown one too.
+const COMMANDS_KEPT: usize = 32;
 
 /// The units recorded, in the state dir (written aside as `units.tmp-<pid>`).
 pub const UNITS_FILE: &str = "units";
 
-/// `<dir>/units` starts with this byte; anything else reads as no records, so nothing is pruned
-/// until units are seen again.
-const UNITS_FORMAT: u8 = 1;
+/// `<dir>/units` starts with this byte, then [`SavedUnits`] and each record's [`SavedUses`];
+/// anything else reads as no records, so nothing is pruned until units are seen again.
+const UNITS_FORMAT: u8 = 2;
+
+/// The same without the [`SavedUses`]: read too.
+const UNITS_FORMAT_NO_USES: u8 = 1;
 
 /// The manifest a prune's trash dir holds (the paths moved, relative to the profile dir, one
 /// per line): it marks the dir as a prune's, which the janitor deletes even when the prune was
@@ -102,6 +134,9 @@ struct Saved {
     last_build: u64,
     inputs: Vec<u32>,
 }
+
+/// [`UnitRecord::first_build`], and its uses as (line, build, ms since the epoch).
+type SavedUses = (u64, u64, Vec<(u64, u64, u64)>);
 
 fn to_ms(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
@@ -175,12 +210,21 @@ impl Units {
     /// written: the records seen or referenced within [`janitor::LOST_USE_WINDOW`] before it
     /// was written count as referenced then; the others keep their times.
     pub fn open(path: &Path) -> Units {
-        let saved = fs::read(path).ok().and_then(|b| match b.split_first() {
-            Some((&UNITS_FORMAT, rest)) => postcard::from_bytes::<SavedUnits>(rest).ok(),
-            _ => None,
+        let saved = fs::read(path).ok().and_then(|b| {
+            let (format, rest) = b.split_first()?;
+            if ![UNITS_FORMAT, UNITS_FORMAT_NO_USES].contains(format) {
+                return None;
+            }
+            let (units, rest) = postcard::take_from_bytes::<SavedUnits>(rest).ok()?;
+            let uses: Vec<SavedUses> = match *format {
+                UNITS_FORMAT => postcard::from_bytes(rest).ok()?,
+                _ => Vec::new(),
+            };
+            Some((units, uses))
         });
         let mut inner = Inner::default();
-        if let Some(s) = saved {
+        if let Some((s, uses)) = saved {
+            let mut uses = uses.into_iter();
             let floor = janitor::unsaved_floor(path, s.clean);
             let dirs: Vec<Arc<Path>> = s.dirs.into_iter().map(Arc::from).collect();
             let ids: Vec<Option<UnitId>> = (s.records.iter())
@@ -193,6 +237,7 @@ impl Units {
                 })
                 .collect();
             for (r, id) in s.records.into_iter().zip(&ids) {
+                let (first_build, target, uses) = uses.next().unwrap_or_default();
                 let Some(id) = id.clone() else {
                     continue;
                 };
@@ -211,6 +256,15 @@ impl Units {
                     last_build: r.last_build,
                     inputs: (r.inputs.iter())
                         .filter_map(|i| ids.get(*i as usize).cloned().flatten())
+                        .collect(),
+                    first_build,
+                    target,
+                    uses: (uses.into_iter())
+                        .map(|(command, build, at)| Use {
+                            command,
+                            build,
+                            at: from_ms(at),
+                        })
                         .collect(),
                 };
                 inner.records.insert(id, Arc::new(rec));
@@ -267,15 +321,47 @@ impl Units {
                 last_referenced: UNIX_EPOCH,
                 last_build: build,
                 inputs: Vec::new(),
+                first_build: 0,
+                target: TARGET_UNKNOWN,
+                uses: Vec::new(),
             })
         });
         let r = Arc::make_mut(r);
+        if r.first_build == 0 {
+            r.first_build = build;
+        }
         if r.kind != kind {
             r.kind = kind.to_string();
         }
         r.last_seen = r.last_seen.max(now);
         r.last_build = build;
         r.inputs = inputs;
+        i.dirty = true;
+    }
+
+    /// `unit`, recorded by [`Units::seen`], is a build of `target` ([`target_of`]), and a build
+    /// of `command` ([`command_id`]) asked for it at `now`: that tells what takes its place later
+    /// ([`replaced_units`]).
+    pub fn asked_for(&self, unit: &UnitId, target: u64, command: u64, build: u64, now: SystemTime) {
+        let unit = resolved(unit.clone(), &mut HashMap::new());
+        let mut i = lock(&self.inner);
+        let Some(r) = i.records.get_mut(&unit) else {
+            return;
+        };
+        let r = Arc::make_mut(r);
+        r.target = target;
+        let new = Use {
+            command,
+            build,
+            at: now,
+        };
+        if let Some(u) = r.uses.iter_mut().find(|u| u.command == command) {
+            *u = new;
+        } else if r.uses.len() < COMMANDS_KEPT {
+            r.uses.push(new);
+        } else {
+            r.uses[0].command = COMMAND_UNKNOWN;
+        }
         i.dirty = true;
     }
 
@@ -398,12 +484,19 @@ fn encode(records: &[Arc<UnitRecord>], clean: bool) -> postcard::Result<Vec<u8>>
             }
         })
         .collect();
+    let uses: Vec<SavedUses> = (records.iter())
+        .map(|r| {
+            let uses = r.uses.iter().map(|u| (u.command, u.build, to_ms(u.at)));
+            (r.first_build, r.target, uses.collect())
+        })
+        .collect();
     let all = SavedUnits {
         clean,
         dirs,
         records: saved,
     };
-    postcard::to_extend(&all, vec![UNITS_FORMAT])
+    let bytes = postcard::to_extend(&all, vec![UNITS_FORMAT])?;
+    postcard::to_extend(&uses, bytes)
 }
 
 /// Write `bytes` to `path` aside (`<path>.tmp-<pid>`), then rename it into place.
@@ -429,6 +522,9 @@ fn reference(i: &mut Inner, unit: &UnitId, kind: &str, now: SystemTime) {
             last_referenced: UNIX_EPOCH,
             last_build: 0,
             inputs: Vec::new(),
+            first_build: 0,
+            target: TARGET_UNKNOWN,
+            uses: Vec::new(),
         })
     });
     let r = Arc::make_mut(r);
@@ -600,6 +696,268 @@ pub fn extern_kind(p: &Path) -> Option<String> {
 /// supersedes. A unit of the newest build is never dead, however long ago it was seen; a check
 /// unit never supersedes a build unit, nor the other way round ([`UnitRecord::kind`]).
 pub fn dead_units(records: &[Arc<UnitRecord>], now: SystemTime, keep_for: Duration) -> Vec<UnitId> {
+    not_kept(records, now, keep_for, true)
+}
+
+/// [`dead_units`] and, of the same age, those no newer unit supersedes: a program or test built
+/// once keeps itself and every library it was built from for good. Cargo builds one again, from
+/// the store if that still has it, once it is asked for.
+pub fn unused_units(
+    records: &[Arc<UnitRecord>],
+    now: SystemTime,
+    keep_for: Duration,
+) -> Vec<UnitId> {
+    not_kept(records, now, keep_for, false)
+}
+
+/// The units whose place a later build took, and that nothing left there is built from: they can
+/// go at once, for cargo finds nothing it would ask for missing. (`keep_for`: unless a build
+/// asked for them within it.)
+///
+/// Cargo asks mmrc for no unit that is fresh, so that a build did not name a unit says nothing.
+/// What does: every command that asked for it has since built with another unit of the same
+/// target ([`target_of`]), first seen after it, which is `made`. Two feature sets, a check
+/// beside a build, or what another command built never take a unit's place. A unit of a registry
+/// or git package is out of use once every unit recorded as built from it goes, and so is a
+/// build script's run. Those stay for [`unused_units`]: a build script's compile, for in the
+/// classic layout all have one name, with what it is built from; and a unit whose target or
+/// commands are not all known.
+pub fn replaced_units(
+    records: &[Arc<UnitRecord>],
+    now: SystemTime,
+    keep_for: Duration,
+    made: &dyn Fn(&UnitId) -> bool,
+) -> Vec<UnitId> {
+    let mut same: HashMap<(&Path, u64), Vec<&UnitRecord>> = HashMap::new();
+    let mut consumed: HashSet<&UnitId> = HashSet::new();
+    let by_id: HashMap<&UnitId, &UnitRecord> = records.iter().map(|r| (&r.id, &**r)).collect();
+    for r in records {
+        consumed.extend(&r.inputs);
+        if r.target > TARGET_DEPENDENCY {
+            (same.entry((&*r.id.profile_dir, r.target)).or_default()).push(r);
+        }
+    }
+    // When command `c` last asked for each unit, or for one built from it.
+    let wanted = |c: u64| -> HashMap<&UnitId, SystemTime> {
+        let mut asked: Vec<(SystemTime, &UnitRecord)> = (records.iter())
+            .filter_map(|r| Some((r.uses.iter().find(|u| u.command == c)?.at, &**r)))
+            .collect();
+        asked.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let mut out = HashMap::new();
+        for (at, r) in asked {
+            let mut todo = vec![&r.id];
+            while let Some(id) = todo.pop() {
+                if out.contains_key(id) {
+                    continue;
+                }
+                out.insert(id, at);
+                todo.extend(by_id.get(id).into_iter().flat_map(|r| &r.inputs));
+            }
+        }
+        out
+    };
+    let mut commands: HashMap<u64, HashMap<&UnitId, SystemTime>> = HashMap::new();
+    let mut may_go: HashSet<&UnitId> = HashSet::new();
+    let old = |u: &Use| keep_for.is_zero() || now.duration_since(u.at).is_ok_and(|d| d > keep_for);
+    for r in records {
+        let goes = match r.target {
+            // Named by what was built from it, never asked for.
+            TARGET_UNKNOWN => r.uses.is_empty() && r.kind == KIND_RUN && consumed.contains(&r.id),
+            _ if r.kind.contains(" build_script_") || !r.uses.iter().all(old) => false,
+            TARGET_DEPENDENCY => consumed.contains(&r.id),
+            target => r.uses.iter().all(|u| {
+                let asked = (commands.entry(u.command)).or_insert_with(|| wanted(u.command));
+                let others = &same[&(&*r.id.profile_dir, target)];
+                u.command != COMMAND_UNKNOWN
+                    && others.iter().any(|v| {
+                        v.id != r.id
+                            && v.first_build != u.build
+                            && v.produced > u.at
+                            && asked.get(&v.id).is_some_and(|at| *at > u.at)
+                            && made(&v.id)
+                    })
+            }),
+        };
+        if goes {
+            may_go.insert(&r.id);
+        }
+    }
+    unreached(records, |r| !may_go.contains(&r.id))
+}
+
+/// What a cargo run is ([`Use`]): where it runs and its command line `argv`, without what
+/// picks no unit (how it prints, how many jobs, which tests run, a program's own arguments).
+pub fn command_id(cwd: &Path, argv: &[String]) -> u64 {
+    const RUNS: [&str; 5] = ["run", "r", "test", "t", "bench"];
+    const QUIET: [&str; 8] = [
+        "-q",
+        "--quiet",
+        "-v",
+        "-vv",
+        "-vvv",
+        "--verbose",
+        "--no-fail-fast",
+        "--keep-going",
+    ];
+    const QUIET_VALUED: [&str; 4] = ["--color", "--message-format", "-j", "--jobs"];
+    const PLAIN: [&str; 17] = [
+        "--release",
+        "-r",
+        "--workspace",
+        "--all",
+        "--all-targets",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--doc",
+        "--all-features",
+        "--no-default-features",
+        "--locked",
+        "--offline",
+        "--frozen",
+        "--no-run",
+    ];
+    let args: Vec<std::ffi::OsString> = argv.iter().skip(1).map(Into::into).collect();
+    let mut h = blake3::Hasher::new();
+    let mut add = |s: &str| {
+        h.update(s.as_bytes());
+        h.update(&[0]);
+    };
+    add(&cwd.to_string_lossy());
+    match crate::fetch::subcommand(&args) {
+        Some((at, sub)) if crate::fetch::build_like(&args) => {
+            argv.iter().skip(1).take(at + 1).for_each(|a| add(a));
+            let runs = RUNS.contains(&sub);
+            let mut rest = argv.iter().skip(at + 2).map(String::as_str).peekable();
+            while let Some(a) = rest.next() {
+                if a == "--" {
+                    if !runs {
+                        rest.by_ref().for_each(&mut add);
+                    }
+                    break;
+                }
+                let jobs = (a.strip_prefix("-j")).is_some_and(|n| n.parse::<u32>().is_ok());
+                let flag = a.split_once('=').map_or(a, |(f, _)| f);
+                if QUIET.contains(&a) || jobs {
+                    continue;
+                }
+                if QUIET_VALUED.contains(&flag) {
+                    if flag == a {
+                        rest.next();
+                    }
+                    continue;
+                }
+                if !a.starts_with('-') {
+                    match sub {
+                        // The names of the tests that run.
+                        "test" | "t" | "bench" => continue,
+                        // From here on the program's arguments.
+                        "run" | "r" => break,
+                        _ => {}
+                    }
+                }
+                add(a);
+                // The value of a flag, or what may be one.
+                if a.starts_with('-') && flag == a && !PLAIN.contains(&a) {
+                    let value = rest.next_if(|v| !v.starts_with('-'));
+                    value.into_iter().for_each(&mut add);
+                }
+            }
+        }
+        _ => argv.iter().skip(1).for_each(|a| add(a)),
+    }
+    first_u64(&h)
+}
+
+/// What compile `a` builds, whatever it is built from: which target of which package, with which
+/// flags of its own, by which `compiler`.
+pub fn target_of(a: &crate::args::RustcArgs, compiler: &[String], env: &[(String, String)]) -> u64 {
+    // Differ from one build of a target to the next.
+    const OWN: [&str; 8] = [
+        "metadata",
+        "extra-filename",
+        "incremental",
+        "linker",
+        "link-arg",
+        "link-args",
+        "pre-link-arg",
+        "pre-link-args",
+    ];
+    let env = |k: &str| crate::envutil::lookup(env, k).unwrap_or_default();
+    let mut h = blake3::Hasher::new();
+    let mut add = |s: &str| {
+        h.update(s.as_bytes());
+        h.update(&[0]);
+    };
+    compiler.iter().for_each(|c| add(c));
+    add(env("RUSTUP_TOOLCHAIN"));
+    add(env("CARGO_PKG_NAME"));
+    // A registry package's dir names its version: by its place in the package.
+    let input = a.input.as_deref().unwrap_or(Path::new(""));
+    let package = Path::new(env("CARGO_MANIFEST_DIR"));
+    add(&(input.strip_prefix(package).unwrap_or(input)).to_string_lossy());
+    add(a.crate_name.as_deref().unwrap_or_default());
+    let mut flags: Vec<String> = Vec::new();
+    let mut argv = a.argv.iter().map(String::as_str);
+    while let Some(arg) = argv.next() {
+        if arg == "--test" {
+            flags.push(arg.into());
+            continue;
+        }
+        let picked = ["--cfg", "--crate-type", "--target", "--emit", "-C", "-Z"];
+        let Some(flag) = picked.into_iter().find(|f| arg.starts_with(f)) else {
+            continue;
+        };
+        let value = match arg[flag.len()..].trim_start_matches('=') {
+            "" => argv.next().unwrap_or_default(),
+            v => v,
+        };
+        let name = value.split('=').next().unwrap_or(value);
+        if flag != "-C" || !OWN.contains(&name) {
+            flags.push(format!("{flag} {value}"));
+        }
+    }
+    flags.sort();
+    flags.iter().for_each(|f| add(f));
+    first_u64(&h)
+}
+
+/// `h` as a number, never one with a meaning of its own ([`TARGET_UNKNOWN`],
+/// [`TARGET_DEPENDENCY`], [`COMMAND_UNKNOWN`]).
+fn first_u64(h: &blake3::Hasher) -> u64 {
+    let mut b = [0; 8];
+    b.copy_from_slice(&h.finalize().as_bytes()[..8]);
+    u64::from_le_bytes(b).max(TARGET_DEPENDENCY + 1)
+}
+
+/// The compile of unit `u` left its output: a file other than the dep info, which rustc also
+/// writes for a compile that fails.
+pub fn was_made(u: &UnitId) -> bool {
+    let output = |f: &String| !f.ends_with(".d");
+    let out = u.profile_dir.join("build").join(&u.name).join(&u.hash);
+    if real_dir(&out) {
+        return entries(&out.join("out")).iter().any(output);
+    }
+    let base = format!("{}-{}", u.name, u.hash);
+    (entries(&u.profile_dir.join("deps")).iter())
+        .filter(|f| {
+            let f = f.strip_prefix("lib").unwrap_or(f);
+            *f == base || f.strip_prefix(&base).is_some_and(|r| r.starts_with('.'))
+        })
+        .any(output)
+}
+
+/// The records of units that are none of: seen or referenced within `keep_for`, of the newest
+/// build of their profile dir, with `keep_last` superseded by nothing, or an input of such a
+/// one.
+fn not_kept(
+    records: &[Arc<UnitRecord>],
+    now: SystemTime,
+    keep_for: Duration,
+    keep_last: bool,
+) -> Vec<UnitId> {
     let recent = |r: &UnitRecord| {
         now.duration_since(r.last_seen.max(r.last_referenced))
             .map_or(true, |d| d <= keep_for)
@@ -634,13 +992,18 @@ pub fn dead_units(records: &[Arc<UnitRecord>], now: SystemTime, keep_for: Durati
         *e = (*e).max(r.produced);
     }
     let superseded = |r: &UnitRecord| latest.get(&key(r)).is_some_and(|t| *t > r.produced);
-    // Kept, and so are their inputs: units seen or referenced lately, of the newest build, or
-    // superseded by nothing.
+    // Kept: units seen or referenced lately, of the newest build, or superseded by nothing.
+    unreached(records, |r| {
+        recent(r) || of_newest(r) || (keep_last && !superseded(r))
+    })
+}
+
+/// The records of units neither `kept` nor, through any number of others, inputs of a kept one.
+fn unreached(records: &[Arc<UnitRecord>], kept: impl Fn(&UnitRecord) -> bool) -> Vec<UnitId> {
     let by_id: HashMap<&UnitId, &UnitRecord> = records.iter().map(|r| (&r.id, &**r)).collect();
     let mut reachable: HashSet<&UnitId> = HashSet::new();
-    let mut todo: Vec<&UnitId> = records
-        .iter()
-        .filter(|r| recent(r) || of_newest(r) || !superseded(r))
+    let mut todo: Vec<&UnitId> = (records.iter())
+        .filter(|r| kept(r))
         .map(|r| &r.id)
         .collect();
     while let Some(id) = todo.pop() {
@@ -952,7 +1315,7 @@ pub fn prune_paths(
         return Ok(None);
     }
     let files: Vec<PathBuf> = paths.iter().map(|(p, rel)| p.join(rel)).collect();
-    if !janitor::idle_twice(&files, &[]) {
+    if !janitor::Below::new(target_dir, &files).idle_twice() {
         return Ok(None);
     }
     let mut links = HashMap::new();
@@ -979,7 +1342,10 @@ pub fn prune_paths(
     let still_free = match janitor::scan(target_dir) {
         Ok(Ok(again)) => held.take(&again.locks).unwrap_or(false),
         _ => false,
-    } && matches!(janitor::in_use(&watched, &[]), Ok(false));
+    } && matches!(
+        janitor::Below::new(target_dir, &watched).in_use(),
+        Ok(false)
+    );
     if !still_free {
         put_back(&done, trash);
         return Ok(None);
@@ -1276,6 +1642,9 @@ mod tests {
             last_referenced: UNIX_EPOCH,
             last_build: build,
             inputs: inputs.iter().map(|i| (*i).clone()).collect(),
+            first_build: build,
+            target: TARGET_UNKNOWN,
+            uses: Vec::new(),
         }
     }
 
@@ -1323,6 +1692,34 @@ mod tests {
             &[],
         ));
         assert_eq!(dead(&b), vec![a1.clone(), top1.clone()]);
+        // Not while room is short: a program built once goes with the library only it used,
+        // unless it was used lately; the newest build stays.
+        let (once, a0) = (
+            uid(p, "once", "0000000000000031"),
+            uid(p, "a0", "0000000000000032"),
+        );
+        let solo = b[4].id.clone();
+        let mut c = b.clone();
+        c.push(rec(now, &a0, "lib a0", 40 * DAY, Some(30 * DAY), 1, &[]));
+        c.push(rec(
+            now,
+            &once,
+            "bin once",
+            40 * DAY,
+            Some(30 * DAY),
+            1,
+            &[&a0],
+        ));
+        let unused = |rs: &[UnitRecord]| {
+            let shared: Vec<Arc<UnitRecord>> = rs.iter().cloned().map(Arc::new).collect();
+            unused_units(&shared, now, keep)
+        };
+        let mut all = vec![a1.clone(), top1.clone(), solo.clone(), a0.clone(), once];
+        all.sort();
+        assert_eq!(dead(&c), vec![a1.clone(), top1.clone()]);
+        assert_eq!(unused(&c), all);
+        c[6].last_referenced = now - DAY;
+        assert_eq!(unused(&c), vec![a1.clone(), solo, top1.clone()]);
         // A newer unit of another kind (a test of `a`) supersedes nothing.
         let mut b = base.clone();
         b[0].kind = "test a".into();
@@ -1446,6 +1843,180 @@ mod tests {
         ));
         let got = dead(&h);
         assert!(!got.contains(&run1) && !got.contains(&am), "{got:?}");
+    }
+
+    /// A unit goes once every command that asked for it has built with another unit of the same
+    /// target since, and nothing left is built from it.
+    #[test]
+    fn replaced_units_rule() {
+        let p = "/t/debug";
+        let id = |name: &str, n: u32| uid(p, name, &format!("{n:016x}"));
+        // Hour by hour: (unit, kind, target, command, build, inputs).
+        type Seen<'a> = (UnitId, &'a str, u64, u64, u64, Vec<(UnitId, String)>);
+        let td = tempfile::tempdir().unwrap();
+        let start = SystemTime::now() - 10 * DAY;
+        let at = |i: usize| start + Duration::from_secs(3600) * (i as u32);
+        let replaced = |seen: &[Seen], failed: &[UnitId]| {
+            let units = Units::open(&td.path().join("none"));
+            for (i, (u, kind, target, command, build, inputs)) in seen.iter().enumerate() {
+                units.seen(u.clone(), kind, inputs.clone(), *build, at(i));
+                units.asked_for(u, *target, *command, *build, at(i));
+            }
+            let all = units.list();
+            replaced_units(&all, SystemTime::now(), Duration::ZERO, &|u| {
+                !failed.contains(u)
+            })
+        };
+        let on = |u: &UnitId, kind: &str| (u.clone(), kind.to_string());
+        const DEP: u64 = TARGET_DEPENDENCY;
+        // `dep` of a registry, `lib` and `top` of the workspace, `top` with a build script's run.
+        let (dep1, lib1, top1, run1) = (id("dep", 1), id("lib", 1), id("top", 1), id("run", 1));
+        let (dep2, lib2, top2) = (id("dep", 2), id("lib", 2), id("top", 2));
+        let first = vec![
+            (dep1.clone(), "lib dep", DEP, 7, 1, vec![]),
+            (
+                lib1.clone(),
+                "lib lib",
+                10,
+                7,
+                1,
+                vec![on(&dep1, "lib dep")],
+            ),
+            (
+                top1.clone(),
+                "bin top",
+                11,
+                7,
+                1,
+                vec![on(&lib1, "lib lib"), on(&run1, KIND_RUN)],
+            ),
+        ];
+        let again = |command: u64| {
+            vec![
+                (dep2.clone(), "lib dep", DEP, command, 2, vec![]),
+                (
+                    lib2.clone(),
+                    "lib lib",
+                    10,
+                    command,
+                    2,
+                    vec![on(&dep2, "lib dep")],
+                ),
+                (
+                    top2.clone(),
+                    "bin top",
+                    11,
+                    command,
+                    2,
+                    vec![on(&lib2, "lib lib")],
+                ),
+            ]
+        };
+        let none: Vec<UnitId> = Vec::new();
+        assert_eq!(replaced(&first, &[]), none);
+        let mut all = vec![dep1.clone(), lib1.clone(), run1.clone(), top1.clone()];
+        all.sort();
+        let both = [first.clone(), again(7)].concat();
+        assert_eq!(replaced(&both, &[]), all);
+        // The new program failed to compile: the old one stays, with all it is built from.
+        assert_eq!(replaced(&both, std::slice::from_ref(&top2)), none);
+        // By another command: the first still wants its own...
+        let other = [first.clone(), again(8)].concat();
+        assert_eq!(replaced(&other, &[]), none);
+        // ...until it builds its own program from what the other one compiled.
+        let top3 = id("top", 3);
+        let own = [
+            other.clone(),
+            vec![(top3, "bin top", 11, 7, 3, vec![on(&lib2, "lib lib")])],
+        ]
+        .concat();
+        assert_eq!(replaced(&own, &[]), all);
+        // Another target of the same name (a test, other features) replaces nothing.
+        let mut features = both.clone();
+        features[5].2 = 12;
+        assert_eq!(replaced(&features, &[]), none);
+        // Two versions of a dependency in one build: only the changed one's old build goes.
+        let (old, new) = (id("dep", 8), id("dep", 9));
+        let mut two = both.clone();
+        two.insert(0, (old.clone(), "lib dep", DEP, 7, 1, vec![]));
+        two[3].5.push(on(&old, "lib dep"));
+        two[6].5.push(on(&old, "lib dep"));
+        two.push((new, "lib dep", DEP, 7, 2, vec![]));
+        assert_eq!(replaced(&two, &[]), all);
+        // A build script stays, and what it is built from.
+        let (script1, script2) = (id("build_script_build", 1), id("build_script_build", 2));
+        let kind = "bin build_script_build";
+        let scripts = [
+            (dep1.clone(), "lib dep", DEP, 7, 1, vec![]),
+            (script1, kind, 20, 7, 1, vec![on(&dep1, "lib dep")]),
+            (script2, kind, 20, 7, 2, vec![]),
+        ];
+        assert_eq!(replaced(&scripts, &[]), none);
+        // An unknown command, and a unit asked for by none, tell nothing.
+        let mut unknown = both.clone();
+        unknown.iter_mut().for_each(|s| s.3 = COMMAND_UNKNOWN);
+        assert_eq!(replaced(&unknown, &[]), none);
+    }
+
+    /// Commands that pick the same units are one; those that may pick others are not.
+    #[test]
+    fn commands_are_told_apart_by_the_units_they_pick() {
+        let id = |c: &str| {
+            let argv: Vec<String> = c.split(' ').map(Into::into).collect();
+            command_id(Path::new("/w"), &argv)
+        };
+        for (a, b) in [
+            ("cargo test -p core", "cargo test -p core one_test"),
+            ("cargo test one", "cargo test two -- --nocapture"),
+            ("cargo build", "cargo build -q -j 4 --message-format=json"),
+            ("cargo run -p app", "cargo run -p app serve --features x"),
+        ] {
+            assert_eq!(id(a), id(b), "{a} | {b}");
+        }
+        for (a, b) in [
+            ("cargo build", "cargo check"),
+            ("cargo build -p a", "cargo build -p b"),
+            ("cargo test --features a", "cargo test --features b"),
+            ("cargo test --new-flag a", "cargo test --new-flag b"),
+            ("cargo rustc -- -Cx", "cargo rustc -- -Cy"),
+            ("cargo build", "cargo build --release"),
+        ] {
+            assert_ne!(id(a), id(b), "{a} | {b}");
+        }
+        let argv = ["cargo".to_string(), "build".to_string()];
+        assert_ne!(
+            command_id(Path::new("/w"), &argv),
+            command_id(Path::new("/x"), &argv)
+        );
+    }
+
+    /// What asked for a unit is saved with it; a file of before that is read without.
+    #[test]
+    fn uses_are_saved() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join(UNITS_FILE);
+        let units = Units::open(&path);
+        let a = uid("/t/debug", "a", "0000000000000021");
+        let now = from_ms(to_ms(SystemTime::now()));
+        units.seen(a.clone(), "lib a", vec![], 3, now);
+        units.asked_for(&a, 40, 7, 3, now);
+        units.save_at_exit();
+        let r = Units::open(&path).list().remove(0);
+        assert_eq!((r.first_build, r.target), (3, 40));
+        let used = Use {
+            command: 7,
+            build: 3,
+            at: now,
+        };
+        assert_eq!(r.uses, [used]);
+        let mut b = fs::read(&path).unwrap();
+        let (_, uses) = postcard::take_from_bytes::<SavedUnits>(&b[1..]).unwrap();
+        let end = b.len() - uses.len();
+        b.truncate(end);
+        b[0] = UNITS_FORMAT_NO_USES;
+        fs::write(&path, b).unwrap();
+        let r = Units::open(&path).list().remove(0);
+        assert_eq!((r.id.clone(), r.last_seen, r.uses.len()), (a, now, 0));
     }
 
     /// A unit's kind and inputs follow its last sighting; a referenced input gets a record.

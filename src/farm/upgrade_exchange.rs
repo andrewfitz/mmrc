@@ -1118,8 +1118,9 @@ fn serve_on(
     s.conn.send_close_notify();
     let _ = s.conn.complete_io(&mut s.sock);
     // The new binary takes over: this daemon starts it itself, as a machine without the service
-    // has nothing else that would.
-    if upgraded && state.opts.hooks.upgrade_runner().is_none() {
+    // has nothing else that would. Not one that is the build asked for: its binary did not change.
+    let same = crate::farm::upgrade::same_build(&ask.build, crate::build());
+    if upgraded && !same && state.opts.hooks.upgrade_runner().is_none() {
         tracing::info!("farm: upgraded: handing over to the new mmrc");
         state.end(crate::daemon::state::End::Handoff);
     }

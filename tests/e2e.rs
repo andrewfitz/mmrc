@@ -340,6 +340,51 @@ fn edit_invalidates_exactly_dependents() {
     );
 }
 
+/// Two checkouts edit a library and build in turn: the cache holds one build of it and of the
+/// program for each, the earlier ones go within seconds, and a new target dir of either checkout
+/// compiles nothing.
+#[test]
+fn earlier_builds_go_once_a_checkout_has_newer_ones() {
+    let w = World::new();
+    let d = start_daemon(&w.rf_dir("rf"));
+    let (one, two) = (w.checkout("one"), w.checkout("two"));
+    let (a, b) = (w.target("a"), w.target("b"));
+    let build = |ws: &Path, t: &Path| {
+        ok(&mut cargo(ws, t, &d.dir, &["build", "-p", "app"]), "build");
+    };
+    // The builds stored of the library and of the program.
+    let stored = || {
+        let mut found = [0, 0];
+        mmrc::store::read_entries(&d.dir.join("store"), &mut |_, e| {
+            let of = |s: &str| (e.unit.as_ref()).is_some_and(|u| u.package.replace('-', "_") == s);
+            found[0] += usize::from(of("core_lib"));
+            found[1] += usize::from(of("app"));
+        })
+        .unwrap();
+        found
+    };
+    let source = Path::new("core_lib/src/lib.rs");
+    let first = std::fs::read_to_string(one.join(source)).unwrap();
+    for n in 0..4 {
+        for (ws, t, name) in [(&one, &a, "one"), (&two, &b, "two")] {
+            let text = format!("{first}\npub fn {name}_{n}() -> u32 {{ {n} }}\n");
+            std::fs::write(ws.join(source), text).unwrap();
+            build(ws, t);
+        }
+    }
+    let deadline = Instant::now() + DAEMON_PATIENCE;
+    while stored() != [2, 2] {
+        assert!(Instant::now() < deadline, "stored: {:?}", stored());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let before = d.stats();
+    build(&one, &w.target("c"));
+    build(&two, &w.target("d"));
+    let after = d.stats();
+    assert_eq!(compiled_delta(&after, &before), 0, "{before} -> {after}");
+    assert_eq!(stored(), [2, 2]);
+}
+
 /// A binary that bakes its target dir is not shared across target dirs, and
 /// still is within one.
 #[test]
@@ -1451,8 +1496,15 @@ fn purge_knows_every_name_a_run_leaves() {
         v.sort();
         v
     };
-    // The harness's own: the daemon's stderr, and what `HOME` = the state dir puts there.
-    let harness = ["test-daemon.log", ".config", ".cargo", ".rustup"];
+    // The harness's own: its daemon's program and stderr, and what `HOME` = the state dir puts
+    // there.
+    let harness = [
+        "test-daemon",
+        "test-daemon.log",
+        ".config",
+        ".cargo",
+        ".rustup",
+    ];
     let all = names(&dir);
     let stray: Vec<&String> = all
         .iter()

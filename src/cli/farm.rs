@@ -46,7 +46,9 @@ Acting on a machine (asks first; without a terminal, only with --yes):
   mmrc farm reload|tidy|clear-cache|restart|upgrade <machine> [--yes]  reload its config, run
                                           a tidy pass, empty its cache, restart its daemon,
                                           or bring it to this machine's mmrc
-  mmrc farm install <machine> [--yes]     install the tools it is missing there
+  mmrc farm install <machine> [<name>...] [--yes]  install the tools it is missing there, or
+                                          those named (ffmpeg, cmake, ...)
+  mmrc farm install <machine> <name>... --skip [--yes]  it goes without them: never offered again
 
 Membership (an admin's):
   mmrc farm invite                        a one-use join code, open 10 minutes
@@ -211,6 +213,7 @@ pub(super) fn parse(args: &[String]) -> Result<Cmd, String> {
         match a {
             "--yes" | "-y" => flags.push("--yes"),
             "--json" => flags.push("--json"),
+            "--skip" => flags.push("--skip"),
             "--ephemeral" => flags.push("--ephemeral"),
             "--at" | "--token" | "--expires" | "--farm" | "--id" => {
                 let v = it
@@ -247,11 +250,13 @@ pub(super) fn parse(args: &[String]) -> Result<Cmd, String> {
         "log" => &["--lines"],
         "doctor" => &[],
         "slots" => &["--yes", "--cores", "--serve-slots"],
+        "install" => &["--yes", "--skip"],
         _ => &["--yes"],
     };
     if let Some(f) = flags.iter().find(|f| !takes.contains(f)) {
         return Err(usage(format!("{cmd} does not take {f}")));
     }
+    let skip = flags.contains(&"--skip");
     let yes = flags.contains(&"--yes");
     let json = flags.contains(&"--json");
     let bad = |what: &str| usage(format!("{cmd}: {what}"));
@@ -313,7 +318,22 @@ pub(super) fn parse(args: &[String]) -> Result<Cmd, String> {
         ),
         ("reload", [machine]) => act(machine, Action::Reload),
         ("tidy", [machine]) => act(machine, Action::Tidy),
+        ("install", [_]) if skip => Err(bad("--skip takes the names of what to go without")),
         ("install", [machine]) => act(machine, Action::Install),
+        ("install", [machine, names @ ..]) => {
+            if let Some(n) = names.iter().find(|n| crate::buildtools::item(n).is_none()) {
+                let all = crate::buildtools::all_names();
+                return Err(bad(&format!("{n:?} is nothing it installs there: {all}")));
+            }
+            let names = names.iter().map(|n| n.to_string()).collect();
+            act(
+                machine,
+                Action::Tools {
+                    names,
+                    without: skip,
+                },
+            )
+        }
         ("clear-cache", [machine]) => act(machine, Action::ClearCache),
         ("restart", [machine]) => act(machine, Action::Restart),
         ("upgrade", [machine]) => Ok(Cmd::Upgrade {
@@ -402,9 +422,9 @@ pub(super) fn parse(args: &[String]) -> Result<Cmd, String> {
         }
         (
             "status" | "details" | "log" | "doctor" | "serve" | "send" | "dev" | "cancel" | "slots"
-            | "peer" | "reload" | "tidy" | "clear-cache" | "restart" | "upgrade" | "members"
-            | "tokens" | "invite" | "remove" | "leave" | "restore" | "add" | "token" | "network"
-            | "networks" | "ack" | "pin",
+            | "peer" | "install" | "reload" | "tidy" | "clear-cache" | "restart" | "upgrade"
+            | "members" | "tokens" | "invite" | "remove" | "leave" | "restore" | "add" | "token"
+            | "network" | "networks" | "ack" | "pin",
             _,
         ) => Err(bad("wrong number of words")),
         _ => Err(usage(format!("unknown command {cmd}"))),
@@ -1334,6 +1354,35 @@ mod tests {
         assert_eq!(duration_secs("12h"), Some(43_200));
         assert_eq!(duration_secs("45"), Some(45));
         assert_eq!(duration_secs("0d"), None);
+    }
+
+    #[test]
+    fn install_takes_names_of_the_list_only() {
+        let p = |l: &str| parse(&(l.split(' ').map(String::from)).collect::<Vec<_>>());
+        let tools = |without| Action::Tools {
+            names: vec!["ffmpeg".into(), "cmake".into()],
+            without,
+        };
+        for (line, want) in [
+            ("install node-s --yes", Action::Install),
+            ("install node-s ffmpeg cmake --yes", tools(false)),
+            ("install node-s ffmpeg cmake --skip --yes", tools(true)),
+        ] {
+            match p(line) {
+                Ok(Cmd::Act {
+                    machine, action, ..
+                }) => assert_eq!((machine.as_str(), action), ("node-s", want)),
+                _ => panic!("{line}"),
+            }
+        }
+        for bad in [
+            "install",
+            "install node-s https://example.com/x",
+            "install node-s --skip",
+            "tidy node-s --skip",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

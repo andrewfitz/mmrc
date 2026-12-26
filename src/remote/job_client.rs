@@ -1069,9 +1069,9 @@ pub fn prepare(
 
 /// [`prepare`], and without a `manifest`, the files and variables `hint` names (the newest
 /// manifest of the unit's class) shipped as well: those that exist and could ship (inside
-/// the roots, no `..` a symlink redirects); the rest are left out, not refused. With `cross`,
-/// the job is for a peer of any host ([`cross_eligible`]); without, for one of this host with
-/// `tc` itself, which only a unit targeting the host may be.
+/// the roots, no `..` a symlink redirects). One of the hint's that exists and can't keeps the
+/// unit here. With `cross`, the job is for a peer of any host ([`cross_eligible`]); without, for
+/// one of this host with `tc` itself, which only a unit targeting the host may be.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_with_hint(
     unit: &Unit,
@@ -1185,7 +1185,10 @@ pub fn prepare_with_hint(
             .map(|p| in_overlay(p, unit))
             .filter(|p| !files.contains(p))
             .partition(shippable);
-        hint_left_out = left.iter().any(|p| p.exists());
+        // The last compile of its class read them: this one would look for them there in vain.
+        if left.iter().any(|p| p.exists()) {
+            return Err(OUTSIDE);
+        }
         files.extend(hinted);
     }
     // What the sources name themselves (`include_str!("../../data.json")`): nothing else tells
@@ -2474,12 +2477,15 @@ fn missing_output<'a>(expected: &'a [PathBuf], outputs: &[RemoteOutput]) -> Opti
 }
 
 /// How a job goes on when its session breaks: a new session from `dial`, after a backoff,
-/// at most [`RETRIES`] times per phase, and not past `give_up`.
+/// at most [`RETRIES`] times per phase without getting further, and not past `give_up`.
 pub struct Redial<'a> {
     pub dial: &'a mut dyn FnMut() -> io::Result<Session>,
-    /// Past this, the job is given up (it compiles here).
+    /// Past this, a job still sent or compiling is given up (it compiles here). One that
+    /// compiled is not: only its outputs are left to bring.
     pub give_up: Option<Instant>,
-    /// Called before each wait for a new session; true gives the job up at once.
+    /// Called before each wait for a new session, but not before the first one after a session
+    /// that ended rather than went silent: its peer may well answer at once. True gives the job
+    /// up.
     pub hedge: &'a mut dyn FnMut() -> bool,
     /// Sessions opened after the first.
     pub redialed: u32,
@@ -2502,8 +2508,10 @@ pub fn silence_for(rtt_p90: Option<Duration>, heartbeat: Duration, most: Duratio
         .min(most)
 }
 
-/// New sessions a job tries per phase before it is given up.
+/// New sessions a job tries per phase, without getting further, before it is given up.
 pub const RETRIES: u32 = 4;
+/// A session that brought this much got the job further, whatever ended it.
+const FURTHER: u64 = 1 << 20;
 /// The first backoff before a new session, doubled each time up to [`BACKOFF_MAX`].
 pub const BACKOFF: Duration = Duration::from_millis(200);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
@@ -2599,6 +2607,7 @@ fn drive(
         let until = (redial.as_deref())
             .filter(|r| r.redialed > 0)
             .and_then(|r| r.give_up);
+        let before = session.bytes().1;
         let f = match attempt(
             session, p, store, held, silence, sink, phases, &mut got, began, until,
         ) {
@@ -2609,14 +2618,17 @@ fn drive(
             return Err(f);
         };
         let phase = got.phase();
-        if failed_in != Some(phase) {
+        let came = session.bytes().1 - before;
+        if failed_in != Some(phase) || came >= FURTHER {
             failed_in = Some(phase);
             tries = 0;
         }
+        let ended = f.reason != FallbackReason::Silence;
         loop {
             tries += 1;
-            let late = r.give_up.is_some_and(|t| Instant::now() >= t);
-            if tries > RETRIES || late || sink.cancelled() || (r.hedge)() {
+            let late = phase != Phase::Pull && r.give_up.is_some_and(|t| Instant::now() >= t);
+            let first = tries == 1 && ended;
+            if tries > RETRIES || late || sink.cancelled() || (!first && (r.hedge)()) {
                 r.lost = true;
                 return Err(f);
             }
@@ -3922,7 +3934,17 @@ const E: &str = include_str!(concat!(
             unit
         };
         let unit = of(&[prefix(&of(&argv), &tc()), argv.clone()].concat());
-        let job = prepare(&unit, None, &tc(), &HashCache::new(), None, &[], 1 << 30).unwrap();
+        // One of them can't go: it stays behind, unless the last compile is known to have read it.
+        let hinted = |hint: Option<&DepInfo>| {
+            let hc = HashCache::new();
+            prepare_with_hint(&unit, None, hint, &tc(), &hc, None, None, &[], 1 << 30)
+        };
+        let read = DepInfo {
+            files: vec![away.clone()],
+            ..DepInfo::default()
+        };
+        assert_eq!(hinted(Some(&read)).err().map(|e| e.0), Some(OUTSIDE.0));
+        let job = hinted(None).unwrap();
         let mut sent: Vec<PathBuf> = (job.spec.inputs.iter())
             .filter_map(|i| collapse(Path::new(&i.path)))
             .filter_map(|f| Some(f.strip_prefix(&w).ok()?.to_path_buf()))

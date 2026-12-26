@@ -314,58 +314,65 @@ pub fn serve_peer(
             };
             control(state, conn, hello.node, key, arrival, metered)
         }
-        Purpose::Job => match job_first(&mut conn, first)? {
-            PeerMsg::Job(_) | PeerMsg::Reattach { .. } if still().is_err() => {
-                if let Err(r) = still() {
-                    conn.send(&PeerReply::Refuse(r))?;
+        Purpose::Job => {
+            let asked = job_first(&mut conn, first)?;
+            // A daemon that is replaced ends its jobs first; one that is already takes no new
+            // one ([`crate::remote::job_server::run`] refuses it).
+            let _held = state.conns.hold_for_peer();
+            match asked {
+                PeerMsg::Job(_) | PeerMsg::Reattach { .. } if still().is_err() => {
+                    if let Err(r) = still() {
+                        conn.send(&PeerReply::Refuse(r))?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            PeerMsg::Job(spec) => {
-                let _running = Running::start(&state.stats.served_jobs_running);
-                // For the farm's details and `cancel` (once the job is taken): its origin is
-                // the client's name and its checkout folder's (never a path).
-                let machine = state
-                    .peers
-                    .host_of(&hello.node)
-                    .or_else(|| state.farm.name_of(&hello.node))
-                    .unwrap_or_else(|| "?".into());
-                let origin = crate::farm::origin(&machine, &spec.cwd);
-                state.opts.hooks.fire(HookPoint::JobStarted);
-                if spec.job != [0; 16]
-                    && crate::remote::detach::Kept::find(&spec.job, &hello.node).is_some()
-                {
-                    let mut conn = conn;
-                    crate::remote::job_server::drain_ahead(&mut conn, &spec, first);
-                    return crate::remote::detach::reattach(
-                        state, conn, hello.node, spec.job, 0, 0, spec.push,
-                    );
+                PeerMsg::Job(spec) => {
+                    let _running = Running::start(&state.stats.served_jobs_running);
+                    // For the farm's details and `cancel` (once the job is taken): its origin is
+                    // the client's name and its checkout folder's (never a path).
+                    let machine = state
+                        .peers
+                        .host_of(&hello.node)
+                        .or_else(|| state.farm.name_of(&hello.node))
+                        .unwrap_or_else(|| "?".into());
+                    let origin = crate::farm::origin(&machine, &spec.cwd);
+                    state.opts.hooks.fire(HookPoint::JobStarted);
+                    if spec.job != [0; 16]
+                        && crate::remote::detach::Kept::find(&spec.job, &hello.node).is_some()
+                    {
+                        let mut conn = conn;
+                        crate::remote::job_server::drain_ahead(&mut conn, &spec, first);
+                        return crate::remote::detach::reattach(
+                            state, conn, hello.node, spec.job, 0, 0, spec.push,
+                        );
+                    }
+                    crate::remote::job_server::run(state, conn, spec, origin, hello.node)
                 }
-                crate::remote::job_server::run(state, conn, spec, origin, hello.node)
-            }
-            PeerMsg::Reattach {
-                job,
-                stdout_from,
-                stderr_from,
-            } => {
-                let _running = Running::start(&state.stats.served_jobs_running);
-                crate::remote::detach::reattach(
-                    state,
-                    conn,
-                    hello.node,
+                PeerMsg::Reattach {
                     job,
                     stdout_from,
                     stderr_from,
-                    false,
-                )
+                } => {
+                    let _running = Running::start(&state.stats.served_jobs_running);
+                    crate::remote::detach::reattach(
+                        state,
+                        conn,
+                        hello.node,
+                        job,
+                        stdout_from,
+                        stderr_from,
+                        false,
+                    )
+                }
+                other => anyhow::bail!("job session opened with {other:?}"),
             }
-            other => anyhow::bail!("job session opened with {other:?}"),
-        },
+        }
         Purpose::Pull => pull(state, conn, &hello.node, &still),
         Purpose::Probe => Ok(()),
         Purpose::Push => crate::remote::job_server::take_offers(state, conn, hello.node, &still),
         Purpose::Install => {
             let first = conn.recv(Some(first))?;
+            let _held = state.conns.hold_for_peer();
             if let Err(r) = still() {
                 conn.send(&PeerReply::Refuse(r))?;
                 return Ok(());
@@ -374,7 +381,7 @@ pub fn serve_peer(
         }
         Purpose::Run => {
             // A drain waits for it, as for a request of this machine's own.
-            let _held = state.conns.hold();
+            let _held = state.conns.hold_for_peer();
             let first = conn.recv(Some(first))?;
             if let Err(r) = still() {
                 conn.send(&PeerReply::Refuse(r))?;
@@ -570,6 +577,11 @@ fn control(
                 let mut next = std::time::Instant::now();
                 let mut loads: u32 = 0;
                 loop {
+                    // This daemon ends, its jobs first: the client connects to the next one.
+                    if state.conns.draining() {
+                        crate::sys::net::end(&reader);
+                        return;
+                    }
                     // Removed from the farm: told so on the way out, as this may be the only
                     // session between the two, and a new one is refused.
                     if !state.membership.is_member(&key) {
@@ -1294,7 +1306,7 @@ pub(crate) fn find_target_tools_in(
 
 /// A pull session: for each `Pull`, stream the blobs asked for that entries `client` got here
 /// name ([`State::granted`]), each from whichever open store has it, any other as missing;
-/// until `Done` or the client leaves (or is silent for `opts.remote_silence`).
+/// until `Done` or the client leaves (or is silent for [`client_busy_max`]).
 fn pull(
     state: &State,
     mut conn: PeerConn,
@@ -1303,9 +1315,13 @@ fn pull(
 ) -> anyhow::Result<()> {
     // Opened (if it is not yet), so a pull right after the daemon starts finds its blobs.
     state.stores.store_at(&state.opts.store_root)?;
+    conn.patient()?;
     loop {
-        match conn.recv(Some(state.opts.remote_silence)) {
+        match conn.recv(Some(client_busy_max(state))) {
             Ok(PeerMsg::Pull { list, wire }) => {
+                // A drain waits for what is being sent, not for a next request.
+                let _held = state.conns.hold_for_peer();
+                conn.progress();
                 if let Err(r) = still() {
                     conn.send(&PeerReply::Refuse(r))?;
                     return Ok(());
@@ -1320,6 +1336,14 @@ fn pull(
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// How long a client that takes a job's results, or sends its inputs, may be silent. It says
+/// nothing while its own disk is slow to take or give them, which may be minutes, and giving up
+/// on it would throw finished work away. One that is gone is found long before, by the end of
+/// its connection.
+pub fn client_busy_max(state: &State) -> Duration {
+    state.opts.remote_silence * 20
 }
 
 /// Threads a peer spends compressing the blobs of one request that asks for `wanted`: at
@@ -1970,6 +1994,92 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// A daemon that is replaced waits for the jobs it has, but not for a session nothing was
+    /// asked on, ends the control sessions, and takes no new job.
+    #[test]
+    fn a_daemon_that_is_replaced_ends_its_jobs_first() {
+        let (_td, st) = state(|o| o.load_every = Duration::from_millis(50));
+        let key = [7; 32];
+        join_farm(&st, key);
+        let (started, starts) = mpsc::channel();
+        let (go, gone) = mpsc::channel::<()>();
+        let gone = std::sync::Mutex::new(gone);
+        let park = move || {
+            let _ = started.send(());
+            let _ = gone.lock().unwrap().recv();
+        };
+        st.opts.hooks.on(HookPoint::JobStarted, Arc::new(park));
+        let hello = |purpose| PeerHello {
+            metered: false,
+            version: "test".into(),
+            node: crate::net::identity::node_of(&key),
+            purpose,
+            port: 0,
+            vpn: Default::default(),
+            direct: Vec::new(),
+        };
+        let spec = crate::remote::proto::JobSpec {
+            toolchain: [0; 32],
+            toolchain_id: ToolchainId {
+                release: "1".into(),
+                commit: "c".into(),
+                host: "h".into(),
+            },
+            clippy: false,
+            args: vec![],
+            cwd: "/w".into(),
+            env: vec![],
+            inputs: vec![],
+            dirs: vec![],
+            roots: vec![],
+            links: false,
+            link: None,
+            link_tools: None,
+            cross: None,
+            wire: Wire::default(),
+            job: [0; 16],
+            speculative: false,
+            push: false,
+            ahead: vec![],
+            own_env: vec![],
+            earlier: vec![],
+            proofs: vec![],
+        };
+        std::thread::scope(|sc| {
+            let open = |purpose| {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                ours.set_read_timeout(Some(Duration::from_secs(60)))
+                    .unwrap();
+                let (st, h) = (&st, hello(purpose));
+                sc.spawn(move || serve_peer(st, theirs, h, key, Arrival::default()));
+                let first = read_frame::<_, PeerReply>(&mut &ours).unwrap();
+                assert!(matches!(first, PeerReply::Welcome(_)), "{first:?}");
+                ours
+            };
+            let ctl = open(Purpose::Control);
+            let idle = open(Purpose::Job);
+            let job = open(Purpose::Job);
+            assert_eq!(st.conns.len(), 0, "nothing was asked yet");
+            write_frame(&mut &job, &PeerMsg::Job(spec)).unwrap();
+            starts.recv_timeout(Duration::from_secs(60)).unwrap();
+            st.conns.drain();
+            assert!(!st.conns.wait_peers(Duration::from_millis(100)));
+            // The client is told by the end of its control session.
+            while read_frame::<_, PeerReply>(&mut &ctl).is_ok() {}
+            go.send(()).unwrap();
+            let answer = loop {
+                match read_frame::<_, PeerReply>(&mut &job).unwrap() {
+                    PeerReply::Heartbeat => continue,
+                    r => break r,
+                }
+            };
+            assert_eq!(answer, PeerReply::Refuse(Refusal::Busy));
+            drop(job);
+            assert!(st.conns.wait_peers(Duration::from_secs(60)));
+            drop(idle);
+        });
     }
 
     fn r_text(r: &PeerReply) -> String {

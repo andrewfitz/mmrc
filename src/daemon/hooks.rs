@@ -46,6 +46,8 @@ pub enum HookPoint {
     /// The thread that asks whether the storage's drive answers, right before it asks: a hook
     /// that blocks is a drive that hangs.
     DriveAsked,
+    /// A command that is to run elsewhere, before the files it takes along are read.
+    BeforeRunRead,
 }
 
 /// A hook: run on the daemon's thread at its [`HookPoint`].
@@ -588,6 +590,8 @@ impl Hooks {
     /// - `MMRC_TEST_PAUSE_CRATE`: requests for this crate hang in their handler;
     /// - `MMRC_TEST_ALWAYS_SEND`: [`Hooks::always_send`] (not with `0`);
     /// - `MMRC_TEST_ALWAYS_OFFLOAD`: [`Hooks::always_offloads`] (not with `0`);
+    /// - `MMRC_TEST_DRIVE_HANGS=<file>`: the storage's drive hangs while this file exists
+    ///   ([`HookPoint::DriveAsked`], [`HookPoint::BeforeRunRead`]);
     /// - `MMRC_TEST_PEER_OVERHEAD_MS`: [`Hooks::overhead_seed`];
     /// - `MMRC_TEST_SPECULATE_ANY`: [`Hooks::speculate_any`] (not with `0`);
     /// - `MMRC_TEST_SHARED_CODEGEN`: [`Hooks::shared_codegen`] (not with `0`);
@@ -644,6 +648,15 @@ impl Hooks {
                     }),
                 );
             }
+        }
+        if let Some(f) = getenv("MMRC_TEST_DRIVE_HANGS").map(PathBuf::from) {
+            let hangs: HookFn = Arc::new(move || {
+                while f.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            h.on(HookPoint::DriveAsked, hangs.clone());
+            h.on(HookPoint::BeforeRunRead, hangs);
         }
         if let Some(v) = getenv("MMRC_TEST_PROTOCOL").and_then(|v| v.trim().parse().ok()) {
             h.set_protocol(v);

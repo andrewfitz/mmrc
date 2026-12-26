@@ -51,8 +51,12 @@ pub enum Step {
     Zig,
     /// `cargo install --locked` of this crate.
     Crate(&'static str),
+    /// One of [`crate::buildtools::download`], into mmrc's own dir.
+    Tool(&'static str),
     /// A command that needs root.
     Root(Vec<&'static str>),
+    /// A package manager that needs none, but whose packages are the user's to agree to.
+    User(Vec<&'static str>),
 }
 
 impl Step {
@@ -60,7 +64,9 @@ impl Step {
         match self {
             Step::Zig => format!("download zig {ZIG} from ziglang.org into mmrc's folder"),
             Step::Crate(c) => format!("cargo install --locked {c}"),
+            Step::Tool(name) => crate::buildtools::download::text(name),
             Step::Root(words) => format!("sudo {}", words.join(" ")),
+            Step::User(words) => words.join(" "),
         }
     }
 }
@@ -68,7 +74,7 @@ impl Step {
 impl Extra {
     /// Whether mmrc may install it with nobody asked: no root.
     pub fn by_itself(&self) -> bool {
-        (self.steps.iter()).all(|s| matches!(s, Step::Zig | Step::Crate(_)))
+        (self.steps.iter()).all(|s| matches!(s, Step::Zig | Step::Crate(_) | Step::Tool(_)))
     }
 }
 
@@ -328,7 +334,8 @@ fn zig_for(host: &str) -> Option<(String, String)> {
     Some((url, sha.to_string()))
 }
 
-fn tools() -> PathBuf {
+/// mmrc's own folder for them.
+pub(crate) fn tools() -> PathBuf {
     crate::config::paths().dir.join(TOOLS_DIR)
 }
 
@@ -337,10 +344,31 @@ pub fn zig_dir() -> PathBuf {
     tools().join(format!("zig-{ZIG}"))
 }
 
+/// Who is there while something is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    /// Nobody was asked.
+    Nobody,
+    /// The user, at this terminal.
+    Here,
+    /// A user who said yes at another machine: a password can't be typed.
+    Away,
+}
+
 /// Install `e`, `say` told each step. One that another process is installing is waited for.
 /// Never asks: only [`Extra::by_itself`] ones, unless the user `agreed` to the rest.
 pub fn install(e: &Extra, agreed: bool, say: &dyn Fn(&str)) -> Result<(), String> {
-    if !agreed && !e.by_itself() {
+    install_for(e, if agreed { Who::Here } else { Who::Nobody }, say)
+}
+
+/// [`install`] for a user who agreed at another machine: what needs root is run only where the
+/// system asks for no password.
+pub fn install_unseen(e: &Extra, say: &dyn Fn(&str)) -> Result<(), String> {
+    install_for(e, Who::Away, say)
+}
+
+fn install_for(e: &Extra, who: Who, say: &dyn Fn(&str)) -> Result<(), String> {
+    if who == Who::Nobody && !e.by_itself() {
         let steps: Vec<String> = e.steps.iter().map(|s| format!("`{}`", s.text())).collect();
         return Err(format!("{} needs you: {}", e.name, steps.join(", ")));
     }
@@ -351,13 +379,17 @@ pub fn install(e: &Extra, agreed: bool, say: &dyn Fn(&str)) -> Result<(), String
     crate::pool::flock(&lock, crate::sys::LOCK_EX);
     let failed = dir.join(format!("{}.failed", e.name));
     // Another may have installed it, or part of it, meanwhile.
-    let Some(left) = missing().into_iter().find(|m| m.name == e.name) else {
+    let left = match crate::buildtools::item(e.name) {
+        Some(_) => crate::buildtools::to_install(&[e.name.to_string()]).0,
+        None => missing(),
+    };
+    let Some(left) = left.into_iter().find(|m| m.name == e.name) else {
         return Ok(());
     };
     let mut done = Ok(());
     for s in &left.steps {
         say(&s.text());
-        done = run(s);
+        done = run(s, e.name, who);
         if done.is_err() {
             break;
         }
@@ -374,7 +406,7 @@ pub fn install(e: &Extra, agreed: bool, say: &dyn Fn(&str)) -> Result<(), String
 }
 
 /// Why the last install of `name` failed, if that was within [`FAILED_FOR`].
-fn failed_lately(name: &str) -> Option<String> {
+pub(crate) fn failed_lately(name: &str) -> Option<String> {
     let f = tools().join(format!("{name}.failed"));
     let age = f.metadata().ok()?.modified().ok()?.elapsed().ok()?;
     (age < FAILED_FOR)
@@ -405,8 +437,13 @@ pub fn before_a_command(e: &Extra) -> bool {
     }
 }
 
-fn run(s: &Step) -> Result<(), String> {
+fn run(s: &Step, name: &str, who: Who) -> Result<(), String> {
     use crate::setup::Changes;
+    let undone = |words: &[&str]| {
+        if let Some(undo) = undo_of(words) {
+            Changes::note(|r| r.did(&format!("`{}`", s.text()), &format!("`{undo}`")));
+        }
+    };
     match s {
         Step::Zig => {
             install_zig()?;
@@ -420,6 +457,27 @@ fn run(s: &Step) -> Result<(), String> {
                     &format!("`cargo uninstall {c}`"),
                 );
             });
+            Ok(())
+        }
+        Step::Tool(tool) => crate::buildtools::download::install(tool),
+        Step::User(words) => {
+            let program = crate::buildtools::manager_program(words[0])
+                .ok_or_else(|| format!("no {} here", words[0]))?;
+            if who == Who::Away {
+                let mut all: Vec<&OsStr> = vec![program.as_os_str()];
+                all.extend(words[1..].iter().map(OsStr::new));
+                quietly(&all, with_own_dir(&program))?;
+            } else {
+                let mut c = std::process::Command::new(&program);
+                c.args(&words[1..]);
+                for_the_user(c, &s.text())?;
+            }
+            undone(words);
+            Ok(())
+        }
+        Step::Root(words) if who == Who::Away => {
+            as_root_unseen(words, name)?;
+            undone(words);
             Ok(())
         }
         Step::Root(words) => {
@@ -443,16 +501,69 @@ fn run(s: &Step) -> Result<(), String> {
                 ),
                 _ => e,
             })?;
-            if let Some(undo) = undo_of(words) {
-                Changes::note(|r| r.did(&format!("`{}`", s.text()), &format!("`{undo}`")));
-            }
+            undone(words);
             Ok(())
         }
     }
 }
 
-/// The command that takes out the packages `words` (a [`Step::Root`]) installed.
+/// This process's environment with the dir of `program` on its `PATH`: a package manager runs
+/// programs of its own, and a service's `PATH` has none of them.
+fn with_own_dir(program: &Path) -> Vec<(OsString, OsString)> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let own = program.parent().map(Path::to_path_buf);
+    let dirs = own.into_iter().chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(dirs).unwrap_or(path);
+    (std::env::vars_os().filter(|(k, _)| !is_path(k)))
+        .chain([("PATH".into(), path)])
+        .collect()
+}
+
+/// Whether the variable `k` is the `PATH`, which Windows spells `Path`.
+pub(crate) fn is_path(k: &OsStr) -> bool {
+    k == "PATH" || (cfg!(windows) && k.eq_ignore_ascii_case("PATH"))
+}
+
+/// Run `words`, which install `name`, as root with nobody at the terminal: only where this
+/// account needs no password for it.
+fn as_root_unseen(words: &[&str], name: &str) -> Result<(), String> {
+    let program = crate::buildtools::manager_program(words[0])
+        .ok_or_else(|| format!("no {} here", words[0]))?;
+    let sudo = crate::setup::sudo_program().filter(|s| s.is_file());
+    let root = crate::sys::euid() == 0;
+    let as_root = |args: &[&str]| {
+        let mut all: Vec<&OsStr> = Vec::new();
+        match &sudo {
+            _ if root => {}
+            // `-n`: fails where it would ask.
+            Some(s) => all.extend([s.as_os_str(), "-n".as_ref()]),
+            None => return Err(crate::buildtools::wants_password(name)),
+        }
+        all.push(program.as_os_str());
+        all.extend(args.iter().map(OsStr::new));
+        quietly(&all, std::env::vars_os().collect())
+    };
+    let asks = |why: &str| why.contains("password") || why.contains("a terminal is required");
+    let run = |args: &[&str]| {
+        as_root(args).map_err(|why| match asks(&why) {
+            true => crate::buildtools::wants_password(name),
+            false => why,
+        })
+    };
+    let first = run(&words[1..]);
+    // Its lists may be old, or were never fetched.
+    if first.is_err() && words[0] == "apt-get" && run(&["update"]).is_ok() {
+        return run(&words[1..]);
+    }
+    first
+}
+
+/// The command that takes out the packages `words` (a [`Step::Root`] or [`Step::User`])
+/// installed.
 fn undo_of(words: &[&str]) -> Option<String> {
+    if let ["brew", "install", packages @ ..] = words {
+        return Some(format!("brew uninstall {}", packages.join(" ")));
+    }
     let (manager, install, _) = MANAGERS.iter().find(|(m, ..)| words.first() == Some(m))?;
     let packages = words.get(1 + install.len()..)?.join(" ");
     let remove = match *manager {
@@ -580,7 +691,6 @@ fn on_path(p: &str) -> bool {
 
 /// Download the official zig and put it at [`zig_dir`], whole or not at all.
 fn install_zig() -> Result<(), String> {
-    use sha2::Digest;
     let host = crate::remote::server::host_triple();
     let (url, sha) = zig_for(&host).ok_or_else(|| format!("no official zig for {host}"))?;
     let at = zig_dir();
@@ -589,43 +699,9 @@ fn install_zig() -> Result<(), String> {
     remove_unfinished(&tools());
     std::fs::create_dir_all(&new).map_err(text)?;
     let got = (|| {
-        let env = || std::env::vars_os().collect::<Vec<_>>();
-        let archive = new.join(url.rsplit('/').next().unwrap_or("zig"));
-        let curl: [&OsStr; 9] = [
-            "curl".as_ref(),
-            "-fsSL".as_ref(),
-            "--retry".as_ref(),
-            "3".as_ref(),
-            "--connect-timeout".as_ref(),
-            "20".as_ref(),
-            "-o".as_ref(),
-            archive.as_os_str(),
-            url.as_ref(),
-        ];
-        quietly(&curl, env())?;
-        let mut h = sha2::Sha256::new();
-        let mut f = std::fs::File::open(&archive).map_err(text)?;
-        io::copy(&mut f, &mut h).map_err(text)?;
-        let is: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if is != sha {
-            return Err(format!("{url} is not the zig it should be (SHA-256 {is})"));
-        }
+        let archive = download(&url, &sha, &new, "zig")?;
         // Unpacked beside the archive, in a dir named after it.
-        let program = tar_program();
-        let tar: [&OsStr; 5] = [
-            program.as_os_str(),
-            "-C".as_ref(),
-            new.as_os_str(),
-            "-xf".as_ref(),
-            archive.as_os_str(),
-        ];
-        quietly(&tar, env()).map_err(|e| {
-            if cfg!(target_os = "linux") && !on_path("xz") {
-                format!("{e}; tar may need `xz`: install it (xz-utils or xz), then try again")
-            } else {
-                e
-            }
-        })?;
+        untar(&archive, &new)?;
         let zig = crate::sys::fs::exe_name("zig");
         let dir = (std::fs::read_dir(&new).map_err(text)?.flatten())
             .map(|e| e.path())
@@ -636,6 +712,56 @@ fn install_zig() -> Result<(), String> {
     })();
     let _ = std::fs::remove_dir_all(&new);
     got
+}
+
+/// Fetch the archive at `url` into dir `new`, and only if its SHA-256 is `sha`: `what` it is,
+/// for the error.
+pub(crate) fn download(url: &str, sha: &str, new: &Path, what: &str) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let text = |e: io::Error| format!("{}: {e}", new.display());
+    let archive = new.join(url.rsplit('/').next().unwrap_or(what));
+    let curl: [&OsStr; 9] = [
+        "curl".as_ref(),
+        "-fsSL".as_ref(),
+        "--retry".as_ref(),
+        "3".as_ref(),
+        "--connect-timeout".as_ref(),
+        "20".as_ref(),
+        "-o".as_ref(),
+        archive.as_os_str(),
+        url.as_ref(),
+    ];
+    quietly(&curl, std::env::vars_os().collect())?;
+    let mut h = sha2::Sha256::new();
+    let mut f = std::fs::File::open(&archive).map_err(text)?;
+    io::copy(&mut f, &mut h).map_err(text)?;
+    let is: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if is != sha {
+        return Err(format!(
+            "{url} is not the {what} it should be (SHA-256 {is})"
+        ));
+    }
+    Ok(archive)
+}
+
+/// Unpack `archive` into dir `to` with the system's tar.
+pub(crate) fn untar(archive: &Path, to: &Path) -> Result<(), String> {
+    let program = tar_program();
+    let tar: [&OsStr; 5] = [
+        program.as_os_str(),
+        "-C".as_ref(),
+        to.as_os_str(),
+        "-xf".as_ref(),
+        archive.as_os_str(),
+    ];
+    quietly(&tar, std::env::vars_os().collect()).map_err(|e| {
+        let xz = archive.extension().is_some_and(|x| x == "xz");
+        if cfg!(target_os = "linux") && xz && !on_path("xz") {
+            format!("{e}; tar may need `xz`: install it (xz-utils or xz), then try again")
+        } else {
+            e
+        }
+    })
 }
 
 // ---- The daemon ----

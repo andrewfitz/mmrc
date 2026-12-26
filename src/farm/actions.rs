@@ -133,6 +133,7 @@ pub fn apply(state: &State, action: &Action, by: &str, from: &str) -> Result<Str
             }
             Ok(installing(&own, &rest))
         }
+        Action::Tools { names, without } => crate::buildtools::asked(state, names, *without),
         Action::ClearCache => clear_cache(state),
         Action::Restart => {
             // The daemon starts the one that takes over itself, whatever started it; one
@@ -196,29 +197,79 @@ fn installing(own: &[crate::extras::Extra], rest: &[crate::extras::Extra]) -> St
     out
 }
 
-/// Empty every store's blobs, entries and manifests (as `mmrc clean` does), then rebuild
-/// the open stores' indexes.
+/// [`clear_cache`] answers after this long at the latest, before who asked gives up
+/// ([`super::serve::REQUEST_TIMEOUT`]): deleting a large store's files takes minutes.
+const CLEAR_ANSWER: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// The part of clearing a cache that is left once its stores are empty.
+type Clearing = Box<dyn FnOnce(&crate::store::Cleared) + Send>;
+
+/// Empty every store of this machine, while compiles go on using them: one the daemon has open
+/// is empty at once ([`crate::store::Store::set_aside`]), and its old files are deleted then. What
+/// can't be deleted holds up nothing else.
 fn clear_cache(state: &State) -> Result<String, String> {
-    let mut freed = 0u64;
+    use crate::store;
+    let cleared = std::sync::Arc::new(store::Cleared::default());
+    let open = state.stores.open_stores();
+    let mut work: Vec<Clearing> = Vec::new();
     for root in crate::daemon::stores::all_roots(&state.cfg()) {
-        freed += crate::cli::clean::clean_store(&root).map_err(|e| e.to_string())?;
+        if let Some(t) = state.stores.hung(&root) {
+            let e = std::io::Error::other(format!("its drive has not answered for {t:?}"));
+            cleared.fail(&root, &e);
+            continue;
+        }
+        match open.iter().find(|s| s.root() == root) {
+            None => work.push(Box::new(move |c| store::clean_root(&root, c))),
+            Some(s) => match s.set_aside() {
+                Ok(aside) => work.push(Box::new(move |c| store::remove_aside(&aside, c))),
+                Err(e) => {
+                    tracing::info!("clearing {} file by file: {e}", root.display());
+                    let s = s.clone();
+                    work.push(Box::new(move |c| s.clear_each(c)));
+                }
+            },
+        }
     }
-    for s in state.stores.open_stores() {
-        state.stores.recount(&s);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let theirs = cleared.clone();
+    let delete = move || {
+        for w in work {
+            w(&theirs);
+        }
+        tracing::info!("clear cache: freed {}", super::bytes(theirs.freed()));
+        drop(tx);
+    };
+    std::thread::Builder::new()
+        .name("mmrc-clear".into())
+        .spawn(delete)
+        .map_err(|e| format!("starting a thread to delete the files: {e}"))?;
+    let over = rx.recv_timeout(CLEAR_ANSWER) != Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+    let freed = super::bytes(cleared.freed());
+    let mut said = if over {
+        format!("cache cleared: freed {freed}")
+    } else {
+        format!("cache cleared: freed {freed} so far, the rest is still being deleted")
+    };
+    if let Some(why) = cleared.failures() {
+        said = format!("{said}; {why}");
+        if cleared.freed() == 0 {
+            return Err(said);
+        }
     }
-    Ok(format!("cache cleared: freed {}", super::bytes(freed)))
+    Ok(said)
 }
 
-fn set_top(doc: &mut toml_edit::DocumentMut, key: &str, v: i64) {
+pub fn set_top(doc: &mut toml_edit::DocumentMut, key: &str, v: impl Into<toml_edit::Value>) {
+    let v = v.into();
     match doc.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
         Some(old) => {
             let decor = old.decor().clone();
-            *old = toml_edit::Value::from(v);
+            *old = v;
             *old.decor_mut() = decor;
         }
         None => {
             // At the top, before any table: no table's key.
-            doc.insert(key, toml_edit::Item::Value(toml_edit::Value::from(v)));
+            doc.insert(key, toml_edit::Item::Value(v));
             if let Some(mut k) = doc.key_mut(key) {
                 k.leaf_decor_mut().set_prefix("");
             }

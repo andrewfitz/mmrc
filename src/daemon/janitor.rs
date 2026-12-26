@@ -30,6 +30,11 @@
 //! `toolchain_keep`; (4) state-dir jsonl files capped at [`LOG_CAP`]; (5) the storage folder's
 //! budget ([`crate::daemon::budget`]; also every `budget_every` on its own); (6) leftovers and
 //! trash. A pass that leaves a volume short of `janitor_free` runs the pressure order at once.
+//!
+//! Target dirs outside the storage folder ([`Places`]) are let go of by the same ages between
+//! tidy passes: older and unused units, dirs whose worktree is gone; and those on the folder's
+//! drive count toward its budget. A drive that runs low is cleaned up sooner and harder
+//! ([`Janitor::reclaim_pass`], asked for by [`crate::daemon::room`]).
 
 use crate::daemon::budget;
 use crate::daemon::drive::Drives;
@@ -394,7 +399,7 @@ pub fn judge(r: &TargetRecord, now: SystemTime, idle: Duration) -> Verdict {
 /// The checkout is missing from a volume that is mounted, or it is a worktree (`.git` a file)
 /// whose gitdir was pruned from a repository that is there. Anything unreadable or unexpected
 /// counts as present.
-fn checkout_gone(c: &CheckoutUse) -> bool {
+pub(crate) fn checkout_gone(c: &CheckoutUse) -> bool {
     match fs::metadata(&c.path) {
         Ok(_) => worktree_pruned(&c.path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => missing_on_its_volume(&c.path, c.dev),
@@ -744,20 +749,13 @@ fn spellings(p: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Whether `p` is `root` or inside it, by whole components; on Windows regardless of case and
-/// of the `\\?\` prefix.
-fn under(p: &Path, root: &Path) -> bool {
+/// `p` as paths are compared: on Windows regardless of case and of the `\\?\` prefix.
+fn plain(p: &Path) -> std::borrow::Cow<'_, Path> {
     if cfg!(windows) {
-        let low = |x: &Path| {
-            PathBuf::from(
-                crate::sys::fs::simplified(x)
-                    .to_string_lossy()
-                    .to_lowercase(),
-            )
-        };
-        return low(p).starts_with(low(root));
+        let p = crate::sys::fs::simplified(p);
+        return PathBuf::from(p.to_string_lossy().to_lowercase()).into();
     }
-    p.starts_with(root)
+    p.into()
 }
 
 /// The process check is run twice this far apart before a rename: between two test
@@ -800,11 +798,40 @@ struct Claims {
 impl Claims {
     /// True if they touch one of `dirs` (a target dir in one, or holding one), or a manifest
     /// is in one of `checkouts`.
-    fn touch(&self, dirs: &[PathBuf], checkouts: &[PathBuf]) -> bool {
-        let nested = |a: &Path, b: &Path| under(a, b) || under(b, a);
-        dirs.iter().any(|d| {
-            self.paths.iter().any(|p| under(p, d)) || self.targets.iter().any(|t| nested(t, d))
-        }) || (self.manifest_dirs.iter()).any(|m| checkouts.iter().any(|c| under(m, c)))
+    fn touch(&self, dirs: &Roots, checkouts: &Roots) -> bool {
+        self.paths.iter().any(|p| dirs.hold(p))
+            || (self.targets.iter()).any(|t| dirs.hold(t) || dirs.are_in(t))
+            || self.manifest_dirs.iter().any(|m| checkouts.hold(m))
+    }
+}
+
+/// Dirs and files to look for: a path is looked up by its own parents, as there may be
+/// thousands of them and tens of thousands of paths.
+struct Roots {
+    roots: HashSet<PathBuf>,
+    above: HashSet<PathBuf>,
+}
+
+impl Roots {
+    fn new(all: impl IntoIterator<Item = PathBuf>) -> Roots {
+        let roots: HashSet<PathBuf> = all.into_iter().map(|p| plain(&p).into_owned()).collect();
+        let mut above = HashSet::new();
+        for a in roots.iter().flat_map(|r| r.ancestors()) {
+            if !above.contains(a) {
+                above.insert(a.to_path_buf());
+            }
+        }
+        Roots { roots, above }
+    }
+
+    /// `p` is one of them or inside one.
+    fn hold(&self, p: &Path) -> bool {
+        plain(p).ancestors().any(|a| self.roots.contains(a))
+    }
+
+    /// One of them is `p` or inside it.
+    fn are_in(&self, p: &Path) -> bool {
+        self.above.contains(&*plain(p))
     }
 }
 
@@ -834,15 +861,7 @@ impl Proc {
         let mut it = argv.iter().skip(1);
         while let Some(a) = it.next() {
             let b = a.as_bytes();
-            let after_eq = b.iter().position(|&x| x == b'=').map(|i| &b[i + 1..]);
-            for part in [Some(b), after_eq].into_iter().flatten() {
-                if part.first() == Some(&b'/')
-                    || (cfg!(windows) && Path::new(std::ffi::OsStr::from_bytes(part)).is_absolute())
-                {
-                    c.paths
-                        .push(resolved(Path::new(std::ffi::OsStr::from_bytes(part))));
-                }
-            }
+            c.paths.extend(paths_in(a).map(resolved));
             for (flag, is_target) in [(&b"--target-dir"[..], true), (b"--manifest-path", false)] {
                 let value = if b == flag {
                     it.next().cloned()
@@ -889,10 +908,73 @@ impl Proc {
     }
 }
 
+/// The absolute paths argument `a` names: itself, and what follows its first `=`.
+fn paths_in(a: &std::ffi::OsStr) -> impl Iterator<Item = &Path> {
+    let b = a.as_bytes();
+    let after_eq = b.iter().position(|&x| x == b'=').map(|i| &b[i + 1..]);
+    ([Some(b), after_eq].into_iter().flatten())
+        .map(|part| Path::new(std::ffi::OsStr::from_bytes(part)))
+        .filter(|p| p.as_os_str().as_bytes().first() == Some(&b'/') || p.is_absolute())
+}
+
+/// How long a path's place, once looked up, is taken as it was.
+const RESOLVED_KEPT: Duration = Duration::from_secs(300);
+
+/// The most threads that look paths up.
+const RESOLVERS: usize = 8;
+
+/// Where the paths running processes name are ([`resolved`]), and when each was looked up. The
+/// compiles of a busy machine name the same ten thousand over and over, each look at the
+/// processes asks for all of them, and one takes milliseconds on a busy drive.
+static RESOLVED: Mutex<Option<HashMap<PathBuf, (PathBuf, Instant)>>> = Mutex::new(None);
+
+fn known_place(p: &Path) -> Option<PathBuf> {
+    let known = lock(&RESOLVED);
+    let (to, at) = known.as_ref()?.get(p)?;
+    (at.elapsed() < RESOLVED_KEPT).then(|| to.clone())
+}
+
+/// Look up, on several threads, the paths the cargo-like processes of `all` name that are not
+/// known, and forget the old ones.
+fn look_up_paths(all: &[Proc]) {
+    let todo: Vec<&Path> = {
+        let mut known = lock(&RESOLVED);
+        let known = known.get_or_insert_default();
+        known.retain(|_, (_, at)| at.elapsed() < RESOLVED_KEPT);
+        let named = (all.iter().filter(|p| p.mine && p.cargo_like()))
+            .filter_map(|p| p.args.as_ref())
+            .flat_map(|(argv, _)| argv.iter().skip(1).flat_map(|a| paths_in(a)));
+        let new: HashSet<&Path> = named.filter(|p| !known.contains_key(*p)).collect();
+        new.into_iter().collect()
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let look = || {
+        while let Some(p) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+            resolved(p);
+        }
+    };
+    let threads = (todo.len() / 100).min(RESOLVERS);
+    std::thread::scope(|s| {
+        // One that can't be started: this one does its part.
+        for _ in 1..threads {
+            let _ = std::thread::Builder::new().spawn_scoped(s, || {
+                crate::sys::low_priority_thread();
+                look()
+            });
+        }
+        look()
+    });
+}
+
 /// `p` (absolute) as the filesystem has it if it exists, else with `.` and `..` taken out
 /// lexically.
 fn resolved(p: &Path) -> PathBuf {
+    if let Some(to) = known_place(p) {
+        return to;
+    }
     if let Ok(c) = p.canonicalize() {
+        (lock(&RESOLVED).get_or_insert_default())
+            .insert(p.to_path_buf(), (c.clone(), Instant::now()));
         return c;
     }
     let mut out = PathBuf::new();
@@ -931,28 +1013,34 @@ fn uses(
     all: Vec<Proc>,
     again: impl Fn(crate::sys::Pid) -> Proc,
 ) -> bool {
-    let dirs: Vec<PathBuf> = dirs.iter().flat_map(|d| spellings(d)).collect();
-    let checkouts: Vec<PathBuf> = checkouts.iter().flat_map(|c| spellings(c)).collect();
-    let cwds: Vec<PathBuf> = dirs.iter().chain(&checkouts).cloned().collect();
-    let inside = |p: &Option<PathBuf>, roots: &[PathBuf]| {
-        p.as_ref()
-            .is_some_and(|p| roots.iter().any(|r| under(p, r)))
-    };
+    let spelled = |v: &[PathBuf]| Roots::new(v.iter().flat_map(|d| spellings(d)));
+    uses_any(&spelled(dirs), &spelled(checkouts), all, again)
+}
+
+/// [`uses`], of dirs in each of their spellings.
+fn uses_any(
+    dirs: &Roots,
+    checkouts: &Roots,
+    all: Vec<Proc>,
+    again: impl Fn(crate::sys::Pid) -> Proc,
+) -> bool {
+    look_up_paths(&all);
+    let inside = |p: &Option<PathBuf>, r: &Roots| p.as_ref().is_some_and(|p| r.hold(p));
     // The daemon itself builds nothing: what its argv and environment name (a
     // `CARGO_TARGET_DIR` it inherited) claims nothing.
     let me = crate::sys::Pid::try_from(std::process::id()).unwrap_or(0);
     // Some(true): in use; Some(false): not; None: a cargo-like process that can't be told.
     let judge = |p: &Proc| {
-        if inside(&p.exe, &dirs) || inside(&p.cwd, &cwds) {
+        if inside(&p.exe, dirs) || inside(&p.cwd, dirs) || inside(&p.cwd, checkouts) {
             return Some(true);
         }
-        if p.pid != me && p.open.iter().any(|f| dirs.iter().any(|d| under(f, d))) {
+        if p.pid != me && p.open.iter().any(|f| dirs.hold(f)) {
             return Some(true);
         }
         if !(p.mine && p.cargo_like()) || p.pid == me {
             return Some(false);
         }
-        p.claims().map(|c| c.touch(&dirs, &checkouts))
+        p.claims().map(|c| c.touch(dirs, checkouts))
     };
     let mut unsure = Vec::new();
     for p in &all {
@@ -971,16 +1059,52 @@ fn uses(
         .any(|pid| judge(&again(pid)) != Some(false))
 }
 
+/// Files and dirs below target dir `dir`, with no link between: what [`idle_twice`] and
+/// [`in_use`] look for, only `dir` being looked up, as there may be thousands of them.
+pub(crate) struct Below {
+    dir: PathBuf,
+    roots: Roots,
+}
+
+impl Below {
+    pub(crate) fn new(dir: &Path, files: &[PathBuf]) -> Below {
+        let bases = spellings(dir);
+        let roots = files.iter().flat_map(|f| match f.strip_prefix(dir) {
+            Ok(rel) => bases.iter().map(|b| b.join(rel)).collect(),
+            Err(_) => spellings(f),
+        });
+        Below {
+            dir: dir.to_path_buf(),
+            roots: Roots::new(roots),
+        }
+    }
+
+    /// [`in_use`], of these.
+    pub(crate) fn in_use(&self) -> io::Result<bool> {
+        let none = Roots::new([]);
+        Ok(uses_any(&self.roots, &none, processes()?, process))
+    }
+
+    /// [`idle_twice`], of these.
+    pub(crate) fn idle_twice(&self) -> bool {
+        no_use_twice(&self.dir, || self.in_use())
+    }
+}
+
 /// No process uses `dirs` (see [`in_use`]), by two looks [`PROCESS_RECHECK`] apart; a failure
 /// to look counts as in use.
 pub(crate) fn idle_twice(dirs: &[PathBuf], checkouts: &[PathBuf]) -> bool {
-    let idle = || match in_use(dirs, checkouts) {
+    no_use_twice(&dirs[0], || in_use(dirs, checkouts))
+}
+
+fn no_use_twice(dir: &Path, in_use: impl Fn() -> io::Result<bool>) -> bool {
+    let idle = || match in_use() {
         Ok(busy) => !busy,
         Err(e) => {
             crate::log::limited("janitor_processes", |n| {
                 tracing::warn!(
                     "listing processes: {e}; keeping {}{}",
-                    dirs[0].display(),
+                    dir.display(),
                     crate::log::more(n)
                 )
             });
@@ -1294,6 +1418,8 @@ pub struct TrashJournal {
     stuck: Mutex<HashMap<PathBuf, (String, bool)>>,
     /// The janitor's: trash on a drive that hangs waits.
     drives: Option<Arc<Drives>>,
+    /// Another daemon takes over: [`JournalLock::empty`] leaves the rest of the trash to it.
+    stop: AtomicBool,
 }
 
 /// A journaled trash dir: ready to delete, or still being checked (pending).
@@ -1318,6 +1444,7 @@ impl TrashJournal {
             here: Mutex::new(()),
             stuck: Mutex::new(HashMap::new()),
             drives: None,
+            stop: AtomicBool::new(false),
         }
     }
 
@@ -1482,6 +1609,9 @@ impl JournalLock<'_> {
             Vec::new()
         });
         for j in all {
+            if self.journal.stop.load(Ordering::Relaxed) {
+                break;
+            }
             let p = &j.path;
             if (self.journal.drives.as_ref()).is_some_and(|d| d.hung(p)) {
                 continue;
@@ -1542,13 +1672,18 @@ impl JournalLock<'_> {
     /// build made) is made writable and deleted again. A failure is logged at
     /// most once a minute per dir and kept for [`TrashJournal::take_stuck`].
     fn delete(&self, p: &Path) -> io::Result<()> {
-        let res = fs::remove_dir_all(p).or_else(|e| {
+        let stop = &self.journal.stop;
+        let res = remove_unless(p, stop, TRASH_LEVELS).or_else(|e| {
             if e.kind() != io::ErrorKind::PermissionDenied {
                 return Err(e);
             }
             make_writable(p);
-            fs::remove_dir_all(p)
+            remove_unless(p, stop, TRASH_LEVELS)
         });
+        // Not stuck: the next daemon goes on with it.
+        if res.is_err() && stop.load(Ordering::Relaxed) {
+            return res;
+        }
         let mut stuck = lock(&self.journal.stuck);
         match &res {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -1565,6 +1700,31 @@ impl JournalLock<'_> {
         }
         res
     }
+}
+
+/// How many levels of a trash dir [`remove_unless`] deletes entry by entry: down to a profile dir's
+/// `deps`, `build` and `incremental`.
+const TRASH_LEVELS: u32 = 3;
+
+/// `fs::remove_dir_all(p)` that `stop` cuts short between the entries of its first `levels` levels:
+/// a build dir of many gigabytes takes minutes, in which no other daemon could tidy.
+fn remove_unless(p: &Path, stop: &AtomicBool, levels: u32) -> io::Result<()> {
+    if levels == 0 {
+        return fs::remove_dir_all(p);
+    }
+    for e in fs::read_dir(p)? {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            remove_unless(&e.path(), stop, levels - 1)?;
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    fs::remove_dir_all(p)
 }
 
 /// Give the owner write and search permission on every dir under `p` (and `p`) they own,
@@ -1899,6 +2059,12 @@ fn is_zero(n: &u64) -> bool {
 
 /// Why a prune's event names its dir.
 const WHY_PRUNED: &str = "superseded units";
+/// The same, whatever the budget ([`Janitor::older_pass`]).
+const WHY_OLDER: &str = "older or unused units";
+/// The same, of units nothing superseded.
+const WHY_UNUSED: &str = "units no recent build used";
+/// The same, once a build has ended ([`Janitor::ended_pass`]).
+const WHY_REPLACED: &str = "units a newer build replaced";
 
 /// The free space the janitor keeps on a volume of `volume` bytes: `min`, or 5% of the volume
 /// if that is more.
@@ -1918,11 +2084,28 @@ struct Work {
     tidy: bool,
     /// A budget pass over the storage folder.
     budget: bool,
+    /// The target dirs of builds that ended ([`Janitor::ended_pass`]).
+    ended: bool,
+}
+
+/// A build running now ([`Janitor::build_seen`]).
+#[derive(Debug, Default)]
+struct RunningBuild {
+    /// [`tidy::command_id`].
+    command: u64,
+    /// The target dirs it compiled into.
+    dirs: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Work {
     fn any(self) -> bool {
-        self.reclaim || self.trash || self.sweep || self.orphans || self.tidy || self.budget
+        self.reclaim
+            || self.trash
+            || self.sweep
+            || self.orphans
+            || self.tidy
+            || self.budget
+            || self.ended
     }
 
     fn merge(&mut self, o: Work) {
@@ -1932,12 +2115,120 @@ impl Work {
         self.orphans |= o.orphans;
         self.tidy |= o.tidy;
         self.budget |= o.budget;
+        self.ended |= o.ended;
     }
 }
 
 /// A workspace's dead units as recorded, their paths (profile dir, path relative to it), and
 /// how many of them have files.
 type DeadUnits = (Vec<tidy::UnitId>, Vec<(PathBuf, PathBuf)>, u64);
+
+/// All that units `d` hold: blocks shared with the store keep its blobs.
+fn held(d: &DeadUnits) -> u64 {
+    (d.1.iter())
+        .map(|(p, rel)| budget::allocated_in(&p.join(rel)))
+        .sum()
+}
+
+/// What a budget pass looks after on one drive: the storage folder, if it is there, and the
+/// target dirs elsewhere that mmrc built into (a `--target-dir`, a project's own `target`).
+/// Those are its workspaces.
+struct Places {
+    /// A path on the drive.
+    at: PathBuf,
+    /// The storage folder as passes name it, its real path, and as configured
+    /// ([`real_folder`]).
+    folder: Option<[PathBuf; 3]>,
+    /// The target dirs elsewhere, as recorded, by each path that leads there; none in another.
+    outside: HashMap<PathBuf, PathBuf>,
+}
+
+impl Places {
+    /// Path `p` as the passes spell it, and the workspace it is in (or is).
+    fn find(&self, p: &Path) -> Option<(PathBuf, PathBuf)> {
+        if let Some(folder) = &self.folder
+            && let Some(rel) = folder.iter().find_map(|s| p.strip_prefix(s).ok())
+        {
+            let p = folder[0].join(rel);
+            let ws = budget::workspace_of(&folder[0], &p)?;
+            return Some((p, ws));
+        }
+        if self.outside.is_empty() {
+            return None;
+        }
+        let (at, dir) = p
+            .ancestors()
+            .find_map(|a| Some((a, self.outside.get(a)?)))?;
+        let rel = p.strip_prefix(at).ok()?;
+        Some((dir.join(rel), dir.clone()))
+    }
+
+    /// The target dirs elsewhere, as recorded.
+    fn dirs(&self) -> Vec<PathBuf> {
+        let all: std::collections::BTreeSet<&PathBuf> = self.outside.values().collect();
+        all.into_iter().cloned().collect()
+    }
+}
+
+/// `dir` is a pool's slot: its lease is beside it, which every run in it holds.
+fn is_pool_slot(dir: &Path) -> bool {
+    (dir.file_name().and_then(|n| n.to_str()))
+        .and_then(|n| n.strip_prefix("slot-"))
+        .is_some_and(|i| i.parse::<usize>().is_ok())
+        && dir.with_extension("lock").is_file()
+}
+
+/// The lease of pool slot `dir`, to hold while it is reclaimed; `None` while a run has it.
+fn slot_lease(dir: &Path) -> Option<fs::File> {
+    let f = crate::pool::open_lock(&dir.with_extension("lock")).ok()?;
+    crate::pool::flock(&f, LOCK_EX | LOCK_NB).then_some(f)
+}
+
+/// How idle a target dir must be to go from a drive short of space, until the drive has `until`
+/// bytes free ([`Janitor::reclaim_pass`]).
+struct Pressure {
+    /// Its worktree gone.
+    gone: Duration,
+    idle: Duration,
+    until: u64,
+    /// Only the storage folder's own build dirs and pool slots.
+    folder: bool,
+}
+
+/// `units` by the workspace of `places` they are in, as indexes into `cands`.
+fn by_workspace(
+    units: Vec<tidy::UnitId>,
+    cands: &[budget::Candidate],
+    places: &Places,
+) -> Vec<DeadUnits> {
+    let at: HashMap<&Path, usize> = (cands.iter().enumerate())
+        .map(|(i, c)| (c.dir.as_path(), i))
+        .collect();
+    let mut recorded: Vec<Vec<tidy::UnitId>> = vec![Vec::new(); cands.len()];
+    let mut respelled = recorded.clone();
+    for u in units {
+        let Some((p, ws)) = places.find(&u.profile_dir) else {
+            continue;
+        };
+        let Some(&i) = at.get(ws.as_path()) else {
+            continue;
+        };
+        respelled[i].push(tidy::UnitId {
+            profile_dir: p.into(),
+            ..u.clone()
+        });
+        recorded[i].push(u);
+    }
+    (recorded.into_iter().zip(respelled).zip(cands))
+        .map(|((units, there), c)| {
+            if units.is_empty() {
+                return DeadUnits::default();
+            }
+            let (paths, with_files) = tidy::unit_paths_counted(&c.dir, &there);
+            (units, paths, with_files)
+        })
+        .collect()
+}
 
 /// What tells, without a walk, whether anything a periodic pass measures has changed: a pass
 /// that finds it as the one before did has nothing to do.
@@ -1994,7 +2285,11 @@ struct TidySettings {
     /// The config's `tidy`.
     on: bool,
     unit_keep: Duration,
+    /// See [`crate::daemon::server::OLDER_KEEP`].
+    older_keep: Duration,
     gone_idle: Duration,
+    /// Between tidy passes: `gone_idle_days` if it is set, else as in the storage folder.
+    gone_outside: Duration,
     stale_idle: Duration,
     toolchain_keep: Duration,
 }
@@ -2057,6 +2352,13 @@ pub struct Janitor {
     /// The daemon is draining: no more work (the next daemon does it).
     stopped: AtomicBool,
     trash: TrashJournal,
+    /// Drives fill faster than the pass under way frees them: it ends early, and a reclaim pass
+    /// runs ([`Janitor::trigger`]).
+    pressed: Arc<AtomicBool>,
+    /// The builds running now, and the target dirs of those that ended since the last
+    /// [`Janitor::ended_pass`].
+    builds: Mutex<HashMap<u64, RunningBuild>>,
+    ended: Mutex<std::collections::BTreeSet<PathBuf>>,
     /// Held by a reclaim pass: they run one at a time.
     pass: Mutex<()>,
     queue: Mutex<Queue>,
@@ -2092,6 +2394,13 @@ pub struct Janitor {
     budget_keys: Mutex<(u64, Option<u64>)>,
     /// Over budget, a superseded unit unused this long may be pruned.
     pressure_keep: Duration,
+    /// See [`crate::daemon::server::UNUSED_KEEP`].
+    unused_keep: Duration,
+    /// See [`crate::daemon::server::WORKSPACE_IDLE`].
+    workspace_idle: budget::Idle,
+    /// The requests served when a budget pass was last asked for, and since when there were as
+    /// many ([`Janitor::ages_out`]).
+    served: Mutex<(u64, SystemTime)>,
     /// Over budget, how long a workspace must be idle to be reclaimed.
     budget_idle: budget::Idle,
     store_budget: OnceLock<StoreBudget>,
@@ -2151,11 +2460,14 @@ impl Janitor {
         let tidy_defaults = TidySettings {
             on: true,
             unit_keep: opts.unit_keep,
+            older_keep: opts.older_keep,
             gone_idle: opts.gone_idle,
+            gone_outside: opts.gone_idle.min(opts.workspace_idle.gone),
             stale_idle: opts.stale_idle,
             toolchain_keep: opts.toolchain_keep,
         };
         let drives = Drives::new(opts.drive_hung_after, opts.hooks.clone());
+        let pressed = Arc::<AtomicBool>::default();
         let mut trash = TrashJournal::open(&dir.join(TRASH_FILE));
         trash.drives = Some(drives.clone());
         Janitor {
@@ -2192,11 +2504,17 @@ impl Janitor {
             storage_budget: opts.storage_budget,
             budget_keys: Mutex::new((budget::SHARE_PERCENT, None)),
             pressure_keep: opts.pressure_keep,
+            unused_keep: opts.unused_keep,
+            workspace_idle: opts.workspace_idle,
+            served: Mutex::new((0, SystemTime::now())),
             budget_idle: opts.budget_idle,
             store_budget: OnceLock::new(),
             drives,
             usage: Mutex::new(None),
-            sizes: Mutex::new(budget::Sizes::default()),
+            sizes: Mutex::new(budget::Sizes::default().stop_on(pressed.clone())),
+            pressed,
+            builds: Mutex::default(),
+            ended: Mutex::default(),
             touched: Mutex::new(read_pruned(&dir.join(PRUNED_FILE))),
             touched_dirty: AtomicBool::new(false),
             records_handed_over: AtomicBool::new(false),
@@ -2221,6 +2539,7 @@ impl Janitor {
     /// daemon. The records are saved once now, then are the next daemon's to write.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.trash.stop.store(true, Ordering::Relaxed);
         self.targets.save_at_exit();
         self.save_at_exit();
         self.targets.hand_over();
@@ -2230,6 +2549,12 @@ impl Janitor {
 
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// A pass under way is to end: the daemon drains, or a drive needs space sooner than it
+    /// gives any.
+    fn cut_short(&self) -> bool {
+        self.stopped() || self.pressed.load(Ordering::Relaxed)
     }
 
     /// Report reclaimed dirs to `f` (the daemon's maintenance events).
@@ -2270,8 +2595,10 @@ impl Janitor {
         });
     }
 
-    /// Free space ran low (a put found less than `janitor_free`, or an emergency began):
-    /// reclaim on the worker now. Puts ask at most once per `floor_recheck`; `urgent` always.
+    /// Free space ran low (a put found less than `janitor_free`, an emergency began, or
+    /// [`crate::daemon::room`] saw it): reclaim on the worker now. Puts ask at most once per
+    /// `floor_recheck`; `urgent` always, and ends the pass under way: measuring and pruning take
+    /// minutes, whole idle dirs seconds.
     pub fn trigger(self: &Arc<Self>, urgent: bool) {
         {
             let mut last = lock(&self.last_trigger);
@@ -2279,6 +2606,9 @@ impl Janitor {
                 return;
             }
             *last = Some(Instant::now());
+        }
+        if urgent {
+            self.pressed.store(true, Ordering::Relaxed);
         }
         self.request(Work {
             reclaim: true,
@@ -2336,12 +2666,20 @@ impl Janitor {
                 w
             };
             if w.reclaim {
+                self.pressed.store(false, Ordering::Relaxed);
                 self.reclaim_pass(false);
+            }
+            if w.ended && !self.stopped() {
+                self.ended_pass();
             }
             if w.tidy && !self.stopped() {
                 self.tidy_pass();
             } else if w.budget && !self.stopped() && !self.within_budget_still() {
                 self.budget_pass();
+                if self.cut_short() {
+                    // The rest once what cut it short is done.
+                    lock(&self.queue).pending.budget = true;
+                }
             }
             if w.trash && !self.stopped() {
                 // Not while a reclaim pass runs: it would put back a dir being checked.
@@ -2416,6 +2754,9 @@ impl Janitor {
             .collect();
         lock(&self.swept).retain(|d, _| recorded.contains(d));
         for dir in recorded {
+            if self.cut_short() {
+                break;
+            }
             let recent = lock(&self.swept)
                 .get(&dir)
                 .is_some_and(|t| t.elapsed() < LEFTOVER_AGE);
@@ -2468,7 +2809,9 @@ impl Janitor {
         *lock(&self.tidy) = TidySettings {
             on: cfg.tidy(),
             unit_keep: cfg.tidy_unit_keep().unwrap_or(d.unit_keep),
+            older_keep: cfg.tidy_unit_keep().unwrap_or(d.older_keep),
             gone_idle: cfg.gone_idle().unwrap_or(d.gone_idle),
+            gone_outside: cfg.gone_idle().unwrap_or(d.gone_outside),
             stale_idle: cfg.stale_idle().unwrap_or(d.stale_idle),
             toolchain_keep: d.toolchain_keep,
         };
@@ -2481,8 +2824,13 @@ impl Janitor {
 
     /// `p` is on a drive that hangs: a pass that touched it would never end, nor do its work on
     /// other drives.
-    fn hung(&self, p: &Path) -> bool {
+    pub(crate) fn hung(&self, p: &Path) -> bool {
         self.drives.hung(p)
+    }
+
+    /// No drive but the storage's is of interest for now ([`Drives::rest`]).
+    pub(crate) fn rest_drives(&self) {
+        self.drives.rest();
     }
 
     /// The dir of record `r` is on a drive that hangs, or a checkout of it is, which judging it
@@ -2620,6 +2968,82 @@ impl Janitor {
         );
     }
 
+    /// Build `build`, of cargo `cargo_pid`, compiles into `target` now: its command
+    /// ([`tidy::command_id`], read once). When that cargo has exited, what the build took the
+    /// place of there goes ([`Janitor::ended_pass`]).
+    pub fn build_seen(self: &Arc<Self>, cargo_pid: u32, build: u64, target: &Path) -> u64 {
+        let target = resolve_parents(target);
+        if let Some(b) = lock(&self.builds).get_mut(&build) {
+            b.dirs.insert(target);
+            return b.command;
+        }
+        let argv = crate::farm::progress::argv_of(cargo_pid);
+        let command = match crate::farm::progress::cwd_of(cargo_pid) {
+            Some(cwd) if !argv.is_empty() => tidy::command_id(&cwd, &argv),
+            _ => tidy::COMMAND_UNKNOWN,
+        };
+        let first = {
+            let mut g = lock(&self.builds);
+            let first = !g.contains_key(&build);
+            let b = g.entry(build).or_default();
+            b.command = command;
+            b.dirs.insert(target);
+            first
+        };
+        if first {
+            let weak = Arc::downgrade(self);
+            let ended = move || {
+                if let Some(j) = weak.upgrade() {
+                    let b = lock(&j.builds).remove(&build).unwrap_or_default();
+                    lock(&j.ended).extend(b.dirs);
+                    j.request(Work {
+                        ended: true,
+                        ..Work::default()
+                    });
+                }
+            };
+            let pid = crate::sys::Pid::try_from(cargo_pid).unwrap_or(0);
+            let watch = crate::daemon::procwatch::ProcWatch::global();
+            if watch.on_exit_unless_lost(pid, Box::new(ended)).is_none() {
+                // The passes on the timer see to it.
+                lock(&self.builds).remove(&build);
+            }
+        }
+        command
+    }
+
+    /// Let go of the units that builds which ended took the place of, in their target dirs
+    /// ([`tidy::replaced_units`]): at once, not after a time, so that a target dir holds one
+    /// build of each thing. A dir another cargo builds in now is left to that one's end, or
+    /// to [`Janitor::older_pass`].
+    fn ended_pass(&self) {
+        let dirs = std::mem::take(&mut *lock(&self.ended));
+        let s = *lock(&self.tidy);
+        if !s.on || !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = SystemTime::now();
+        let replaced = |records: &[Arc<tidy::UnitRecord>]| {
+            let in_dirs = |r: &&Arc<tidy::UnitRecord>| {
+                (r.id.profile_dir.ancestors()).any(|a| dirs.contains(a) && !self.hung(a))
+            };
+            let mine: Vec<_> = records.iter().filter(in_dirs).cloned().collect();
+            tidy::replaced_units(&mine, now, s.older_keep, &tidy::was_made)
+        };
+        // Most builds take the place of nothing.
+        if replaced(&self.units.list()).is_empty() {
+            return;
+        }
+        let _one = lock(&self.pass);
+        let Ok(journal) = self.trash.lock() else {
+            return;
+        };
+        for p in self.places() {
+            let units = replaced(&self.units_in(&p));
+            self.prune_recorded(units, &p, &journal, WHY_REPLACED, 0, &|| false);
+        }
+    }
+
     /// A request, or a peer's job, ran on toolchain `tc`.
     pub fn toolchain_used(&self, tc: &crate::toolchain::Toolchain) {
         self.toolchains.used(tc);
@@ -2684,6 +3108,8 @@ impl Janitor {
     /// A pass that leaves a volume short of `janitor_free` runs the pressure order at once.
     fn tidy_pass(self: &Arc<Self>) {
         let s = *lock(&self.tidy);
+        // First: the steps below read every target dir, which takes minutes.
+        self.budget_part(true);
         if s.on && !self.stopped() {
             self.tidy_targets(&s);
             if !self.stopped() {
@@ -2750,7 +3176,7 @@ impl Janitor {
         let protect = self.protected_spellings();
         let mut live = Vec::new();
         for (r, at) in order {
-            if self.stopped() {
+            if self.cut_short() {
                 return;
             }
             // `janitor = false` keeps whole target dirs, tidying or not.
@@ -2802,7 +3228,7 @@ impl Janitor {
             }
         }
         for d in &live {
-            if self.stopped() {
+            if self.cut_short() {
                 return;
             }
             if fs::symlink_metadata(d).is_err() {
@@ -2926,10 +3352,17 @@ impl Janitor {
         budget::workspace_of(&storage, &p)
     }
 
-    /// The storage folder as a [`Look`] sees it now. `None` without one, or while it is missing
-    /// or its drive hangs.
+    /// The storage folder as a [`Look`] sees it now (without one, only the requests). `None`
+    /// while it is missing or its drive hangs.
     fn look(&self) -> Option<Look> {
-        let storage = self.storage.as_deref()?;
+        let Some(storage) = self.storage.as_deref() else {
+            return Some(Look {
+                requests: self.stats.requests.load(Ordering::Relaxed),
+                stored: 0,
+                free: Some(0),
+                at: SystemTime::now(),
+            });
+        };
         if self.hung(storage) || !crate::storage::is_ready(storage) {
             return None;
         }
@@ -2942,10 +3375,184 @@ impl Janitor {
     }
 
     /// The last budget pass found the folder within its budget, and nothing changed since
-    /// ([`Look::same`]): on an idle machine a pass would read every build dir again for nothing.
+    /// ([`Look::same`]), nor has anything grown old enough to go: on an idle machine a pass would
+    /// read every build dir again for nothing.
     fn within_budget_still(&self) -> bool {
         let then = *lock(&self.looked);
-        then.is_some_and(|then| self.look().is_some_and(|now| now.same(&then)))
+        then.is_some_and(|then| {
+            (self.look()).is_some_and(|now| now.same(&then) && !self.ages_out(then.at, now.at))
+        })
+    }
+
+    /// Something the last builds used may have come of the age at which it goes
+    /// ([`Janitor::older_pass`]) after `then`, up to `now`.
+    fn ages_out(&self, then: SystemTime, now: SystemTime) -> bool {
+        let requests = self.stats.requests.load(Ordering::Relaxed);
+        let since = {
+            let mut s = lock(&self.served);
+            if s.0 != requests {
+                *s = (requests, now);
+            }
+            s.1
+        };
+        let older = lock(&self.tidy).older_keep;
+        [older, older.max(self.unused_keep)]
+            .iter()
+            .any(|&k| !k.is_zero() && since + k > then && since + k <= now)
+    }
+
+    /// What passes look after, drive by drive ([`Places`]), that of the storage folder first.
+    /// Of the target dirs elsewhere those the janitor may touch at all: recorded, there, marked
+    /// by cargo, holding nothing of mmrc's; not the checkouts of other machines' commands, which
+    /// have rules of their own.
+    fn places(&self) -> Vec<Places> {
+        let ready = |s: &Path| !self.hung(s) && crate::storage::is_ready(s);
+        let folder = (self.storage.as_deref()).filter(|s| ready(s)).map(|c| {
+            let (storage, real) = real_folder(c);
+            [storage, real, c.to_path_buf()]
+        });
+        let mut theirs: Vec<PathBuf> = self.storage.iter().cloned().collect();
+        theirs.extend(folder.iter().flatten().cloned());
+        theirs.push(self.trees.clone());
+        let mut all: Vec<(Option<u64>, Places)> = Vec::new();
+        if let Some(f) = folder {
+            all.push((
+                crate::sys::fs::device(&f[0]).ok(),
+                Places {
+                    at: f[0].clone(),
+                    folder: Some(f),
+                    outside: HashMap::new(),
+                },
+            ));
+        }
+        let mut protect = self.protected_spellings();
+        protect.extend(theirs.iter().cloned());
+        let (present, _) = self.present();
+        let dirs: Vec<&(TargetRecord, PathBuf, u64)> = (present.iter())
+            .filter(|(r, at, _)| {
+                let both = [r.dir.as_path(), at.as_path()];
+                !(theirs.iter()).any(|t| both.iter().any(|d| d.starts_with(t)))
+                    && !(protect.iter()).any(|p| both.iter().any(|d| p.starts_with(d)))
+                    && unsafe_to_reclaim(r).is_none()
+            })
+            .collect();
+        // The outermost, by where they are: one dir may be recorded by several paths.
+        let real: HashMap<&Path, &Path> = (dirs.iter())
+            .map(|(r, at, _)| (at.as_path(), r.dir.as_path()))
+            .collect();
+        for (r, at, dev) in &dirs {
+            if at.ancestors().skip(1).any(|a| real.contains_key(a)) {
+                continue;
+            }
+            let i = match all.iter().position(|(d, _)| *d == Some(*dev)) {
+                Some(i) => i,
+                None => {
+                    let outside = HashMap::new();
+                    let (at, folder) = (r.dir.clone(), None);
+                    all.push((
+                        Some(*dev),
+                        Places {
+                            at,
+                            folder,
+                            outside,
+                        },
+                    ));
+                    all.len() - 1
+                }
+            };
+            let dir = real[at.as_path()];
+            for p in [at, &r.dir] {
+                all[i].1.outside.insert(p.clone(), dir.to_path_buf());
+            }
+        }
+        all.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// What a prune or a reclaim on the drive of `at` must free to be worth it.
+    fn worth(&self, at: &Path) -> u64 {
+        (self.storage_budget)
+            .or_else(|| store::volume_bytes(at))
+            .map_or(0, budget::prune_least)
+    }
+
+    /// Reclaim the target dirs of `places` outside the storage folder whose worktree is gone, or
+    /// that nobody built in for `stale_idle_days`. A tidy pass does so too, but once a day, and
+    /// thousands of throwaway dirs fill a drive in less. Dirs that hold next to nothing together
+    /// ([`budget::prune_least`]) are left to it: each reclaim looks at every process.
+    fn outside_pass(&self, places: &Places, journal: &JournalLock<'_>) {
+        let s = *lock(&self.tidy);
+        if !s.on || !self.enabled.load(Ordering::Relaxed) || places.outside.is_empty() {
+            return;
+        }
+        let worth = self.worth(&places.at);
+        let now = SystemTime::now();
+        let dirs: HashSet<PathBuf> = places.dirs().into_iter().collect();
+        let (all, _) = self.present();
+        let mut mine: Vec<TargetRecord> = (all.iter())
+            .filter(|(r, ..)| dirs.contains(&r.dir) && !is_pool_slot(&r.dir))
+            .map(|(r, at, _)| related(r, at, &all))
+            .collect();
+        mine.sort_by_key(|r| r.last_used);
+        let idle: Vec<(TargetRecord, &'static str)> = (mine.into_iter())
+            .filter_map(|r| {
+                let why = match self.judge(&r, now, s.gone_outside) {
+                    Verdict::Reclaim(w @ "worktree gone") => w,
+                    _ => match self.judge(&r, now, s.stale_idle) {
+                        Verdict::Reclaim(w) => w,
+                        Verdict::Keep => return None,
+                    },
+                };
+                Some((r, why))
+            })
+            .collect();
+        let mut held = 0;
+        let enough = (idle.iter()).any(|(r, _)| {
+            held += budget::allocated_in(&r.dir);
+            held >= worth
+        });
+        if !enough {
+            return;
+        }
+        for (r, why) in idle {
+            if self.cut_short() {
+                return;
+            }
+            match reclaim(&r, journal) {
+                Ok(Some(bytes)) => {
+                    self.reclaimed(&r, bytes, why, true);
+                    journal.empty();
+                }
+                Ok(None) => {
+                    self.stats
+                        .tidy_skipped_locked
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => self.refused(&r.dir, &e),
+            }
+        }
+    }
+
+    /// Let go, whatever the budget, of what has a newer build and what no build uses: in the
+    /// workspaces of `places`, the units whose place a newer build took (left there by
+    /// [`Janitor::ended_pass`]: another cargo was building) and units unused for
+    /// [`crate::daemon::server::UNUSED_KEEP`]. The records tell them: nothing is measured.
+    fn older_pass(&self, places: &Places, journal: &JournalLock<'_>) {
+        let s = *lock(&self.tidy);
+        if !s.on || self.cut_short() {
+            return;
+        }
+        let at = &places.at;
+        let drive = store::volume_bytes(at);
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let (records, now) = (self.units_in(places), SystemTime::now());
+        let units = tidy::replaced_units(&records, now, s.older_keep, &tidy::was_made);
+        self.prune_recorded(units, places, journal, WHY_REPLACED, 0, &|| false);
+        let unused = budget::unit_keep_on_drive(self.unused_keep, drive, self.free(at));
+        let unused = unused.max(s.older_keep);
+        let units = tidy::unused_units(&self.units_in(places), now, unused);
+        self.prune_recorded(units, places, journal, WHY_OLDER, self.worth(at), &|| false);
     }
 
     /// A budget pass over the storage folder ([`crate::daemon::budget`]): measure its store,
@@ -2956,27 +3563,34 @@ impl Janitor {
     /// or their inputs; see [`tidy::dead_units`]), least recently used workspace first, those
     /// that hold next to nothing left out ([`budget::prune_least`]); (3)
     /// the store's coldest entries, down to [`budget::store_share`]; (4) workspaces idle a
-    /// shorter while; (5) more of the store. The store's cap is held to what the rest leaves of
+    /// shorter while; (5) units of the workspaces left that no late build used
+    /// ([`tidy::unused_units`]); (6) more of the store. The store's cap is held to what the rest leaves of
     /// the budget (also under it), so it is lowered once, at the end. Prunes and reclaims
     /// are those of a tidy pass, under every lock and
     /// in-use check ([`tidy::prune_paths`], [`reclaim`]); a pool slot's is also under its
-    /// lease. With `janitor = false`, no workspace is reclaimed. Nothing outside the folder is
-    /// measured or touched.
+    /// lease. With `janitor = false`, no workspace is reclaimed.
+    ///
+    /// Target dirs elsewhere on the folder's drive are workspaces too, and count toward the
+    /// budget ([`Places`]), but step (4) takes them only from a nearly full drive
+    /// ([`budget::short_of_reserve`]). Those on other drives are in no budget: only what is old
+    /// goes there ([`Janitor::older_pass`], [`Janitor::outside_pass`]).
     fn budget_pass(&self) {
+        self.budget_part(false);
+    }
+
+    /// [`Janitor::budget_pass`], or only what it does before it measures (`unmeasured`).
+    fn budget_part(&self, unmeasured: bool) {
+        if self.stopped() {
+            return;
+        }
         // The last figures stay while its drive hangs.
         if self.storage.as_deref().is_some_and(|s| self.hung(s)) {
             return;
         }
-        let Some(configured) = self.storage.clone().filter(|s| crate::storage::is_ready(s)) else {
+        let ready = (self.storage.as_deref()).is_some_and(crate::storage::is_ready);
+        if !ready {
             *lock(&self.usage) = None;
-            return;
-        };
-        let Some(sb) = self.store_budget.get() else {
-            return;
-        };
-        // Asked for again once the first eviction pass, which waits for the index, is over
-        // ([`Janitor::after_eviction`]), and by the timer.
-        if !(sb.indexed)() {
+        } else if self.store_budget.get().is_none() {
             return;
         }
         let _one = lock(&self.pass);
@@ -3001,33 +3615,51 @@ impl Janitor {
             }
         };
         journal.empty();
-        let (storage, real) = real_folder(&configured);
-        let in_folder = |p: &Path| -> Option<PathBuf> {
-            [&storage, &real, &configured]
-                .iter()
-                .find_map(|s| p.strip_prefix(s).ok())
-                .map(|rel| storage.join(rel))
+        // Measuring takes minutes where many builds run: what a drive lacks does not wait.
+        let places = self.places();
+        for p in &places {
+            self.older_pass(p, &journal);
+            self.outside_pass(p, &journal);
+            self.prune_unmeasured(p, &journal);
+        }
+        let Some((places, [storage, ..])) =
+            (places.first()).and_then(|p| Some((p, p.folder.as_ref()?)))
+        else {
+            // No budget to keep, and nothing else to do before something is built again.
+            if !unmeasured && !self.cut_short() {
+                *lock(&self.looked) = looked;
+            }
+            return;
+        };
+        // Nor for the stores' indexes, which take as long after a restart. What follows does, and
+        // is asked for again once the first eviction pass, which waits for them, is over
+        // ([`Janitor::after_eviction`]), and by the timer.
+        let Some(sb) = (self.store_budget.get()).filter(|sb| !unmeasured && (sb.indexed)()) else {
+            return;
         };
         let now = SystemTime::now();
         let measuring = Instant::now();
-        let m = sizes.measure(&storage, now);
+        let m = sizes.measure_with(storage, &places.dirs(), now);
         let measuring = measuring.elapsed();
+        if self.cut_short() {
+            return;
+        }
         {
             let mut t = lock(&self.touched);
             let before = t.len();
-            t.retain(|d, _| !d.starts_with(&storage) || m.workspaces.iter().any(|w| &w.dir == d));
+            t.retain(|d, _| !d.starts_with(storage) || m.workspaces.iter().any(|w| &w.dir == d));
             if t.len() != before {
                 self.touched_dirty.store(true, Ordering::Relaxed);
             }
         }
         let mut su = (sb.usage)();
         let store = su.bytes;
-        let used = store + m.build + m.pools;
+        let used = store + m.build + m.pools + m.outside;
         let share = lock(&self.budget_keys).0;
-        let drive = store::volume_bytes(&storage);
+        let drive = store::volume_bytes(storage);
         let budget = match self.storage_budget {
             Some(b) => b,
-            None => match (drive, self.free(&storage)) {
+            None => match (drive, self.free(storage)) {
                 (Some(v), Some(f)) => budget::auto_budget(v, f, used, share),
                 // No budget can be told: the stores' own caps hold.
                 _ => return (sb.limit)(None),
@@ -3037,10 +3669,11 @@ impl Janitor {
         let over = used > budget;
         if over || measuring > Duration::from_secs(60) {
             tracing::info!(
-                "storage: {used} of {budget} bytes (store {store}, build dirs {}, pools {}), \
-                 measured in {:.1} s",
+                "storage: {used} of {budget} bytes (store {store}, build dirs {}, pools {}, \
+                 target dirs elsewhere {}), measured in {:.1} s",
                 m.build,
                 m.pools,
+                m.outside,
                 measuring.as_secs_f64()
             );
         }
@@ -3051,15 +3684,16 @@ impl Janitor {
         let mut cands: Vec<budget::Candidate> = Vec::new();
         let mut records: Vec<(Vec<PathBuf>, Option<TargetRecord>)> = Vec::new();
         let mut builds: Vec<Option<SystemTime>> = Vec::new();
+        let mut of_ws: HashMap<PathBuf, Vec<&TargetRecord>> = HashMap::new();
+        for (r, at, _) in &all {
+            let by = [at, &r.dir].map(|p| places.find(p).map(|(_, ws)| ws));
+            let [a, b] = by;
+            for ws in a.iter().chain(b.as_ref().filter(|b| a.as_ref() != Some(b))) {
+                of_ws.entry(ws.clone()).or_default().push(r);
+            }
+        }
         for w in &m.workspaces {
-            let mine: Vec<&TargetRecord> = (all.iter())
-                .filter(|(r, at, _)| {
-                    [at.as_path(), r.dir.as_path()]
-                        .iter()
-                        .any(|p| in_folder(p).is_some_and(|p| p.starts_with(&w.dir)))
-                })
-                .map(|(r, _, _)| r)
-                .collect();
+            let mine = of_ws.remove(&w.dir).unwrap_or_default();
             // Its last use: recorded, or cargo's last change to it (a build mmrc did not
             // serve, or a fresh one that ran no compile).
             let built = self.built(&w.dir, sizes.newest(&w.dir, budget::LAST_BUILT_DEPTH));
@@ -3093,64 +3727,66 @@ impl Janitor {
             records.push((mine.iter().map(|r| r.dir.clone()).collect(), merged));
         }
         let pool_slot = |i: usize| m.workspaces[i].pool_slot;
-        let (mut build, mut pools) = (m.build, m.pools);
-        let take = |i: usize, n: u64, build: &mut u64, pools: &mut u64| {
-            let part = if pool_slot(i) { pools } else { build };
+        let outside = |i: usize| m.workspaces[i].outside;
+        /// What all but the stores hold.
+        struct Left {
+            build: u64,
+            pools: u64,
+            outside: u64,
+        }
+        impl Left {
+            fn all(&self) -> u64 {
+                self.build + self.pools + self.outside
+            }
+        }
+        let mut left = Left {
+            build: m.build,
+            pools: m.pools,
+            outside: m.outside,
+        };
+        let take = |i: usize, n: u64, left: &mut Left| {
+            let part = match (pool_slot(i), outside(i)) {
+                (true, _) => &mut left.pools,
+                (_, true) => &mut left.outside,
+                _ => &mut left.build,
+            };
             *part = part.saturating_sub(n);
         };
-        // Superseded units of each workspace: (the units as recorded, their paths).
-        let mut dead: Vec<DeadUnits> = vec![(Vec::new(), Vec::new(), 0); cands.len()];
+        // Superseded units of each workspace.
+        let mut dead: Vec<DeadUnits> = vec![DeadUnits::default(); cands.len()];
         // Where a prune is not worth its walks and locks.
         let mut little: Vec<bool> = vec![false; cands.len()];
         let mut order = budget::Order::default();
+        let present = || self.units_in(places);
         if over {
-            let mut there: HashMap<Arc<Path>, bool> = HashMap::new();
-            let present: Vec<Arc<tidy::UnitRecord>> = (self.units.list().into_iter())
-                .filter(|u| {
-                    let p = &u.id.profile_dir;
-                    in_folder(p).is_some() && *there.entry(p.clone()).or_insert_with(|| p.is_dir())
-                })
-                .collect();
-            let mut respelled: Vec<Vec<tidy::UnitId>> = vec![Vec::new(); cands.len()];
-            for u in tidy::dead_units(&present, now, self.pressure_keep) {
-                let Some(p) = in_folder(&u.profile_dir) else {
-                    continue;
-                };
-                let Some(i) = budget::workspace_of(&storage, &p)
-                    .and_then(|w| cands.iter().position(|c| c.dir == w))
-                else {
-                    continue;
-                };
-                respelled[i].push(tidy::UnitId {
-                    profile_dir: p.into(),
-                    ..u.clone()
-                });
-                dead[i].0.push(u);
-            }
-            for (i, units) in respelled.iter().enumerate() {
-                if units.is_empty() {
-                    continue;
-                }
-                let (paths, with_files) = tidy::unit_paths_counted(&cands[i].dir, units);
-                cands[i].superseded = (paths.iter())
+            let units = tidy::dead_units(&present(), now, self.pressure_keep);
+            dead = by_workspace(units, &cands, places);
+            for (i, d) in dead.iter().enumerate().filter(|(_, d)| !d.0.is_empty()) {
+                cands[i].superseded = (d.1.iter())
                     .map(|(p, rel)| sizes.bytes_of(&p.join(rel), now))
                     .sum();
-                // By all they hold: blocks shared with the store keep its blobs.
-                let held = (paths.iter()).map(|(p, rel)| budget::allocated_in(&p.join(rel)));
-                little[i] = held.sum::<u64>() < budget::prune_least(budget);
-                dead[i].1 = paths;
-                dead[i].2 = with_files;
+                little[i] = held(d) < budget::prune_least(budget);
             }
-            let idle = self.budget_idle.on_drive(drive, self.free(&storage));
+            let free = self.free(storage);
+            let idle = self.budget_idle.on_drive(drive, free);
             order = budget::order(&cands, now, &idle);
+            // A project's own target dir holds the programs its user runs: over the budget it
+            // goes after a day, sooner only if the drive needs the space.
+            let short = drive.zip(free);
+            if !short.is_some_and(|(v, f)| budget::short_of_reserve(v, f).is_some()) {
+                order.last.retain(|&i| !outside(i));
+            }
+        } else if lock(&self.tidy).on {
+            order = budget::order(&cands, now, &self.workspace_idle);
+            // Elsewhere `stale_idle_days` says when ([`Janitor::outside_pass`]).
+            order.stale.retain(|&(i, _)| !outside(i));
         }
         let reclaim_some = |steps: &[(usize, &'static str)],
                             cands: &[budget::Candidate],
                             store_now: u64,
-                            build: &mut u64,
-                            pools: &mut u64| {
+                            left: &mut Left| {
             for &(i, why) in steps {
-                if *build + *pools + store_now <= goal || self.stopped() || !enabled {
+                if (over && left.all() + store_now <= goal) || self.cut_short() || !enabled {
                     return;
                 }
                 let (dirs, Some(rec)) = &records[i] else {
@@ -3165,10 +3801,10 @@ impl Janitor {
                     continue;
                 }
                 // A pool slot is reclaimed under its lease, which every run of it holds.
-                let lease = match pool_slot(i) {
-                    true => match crate::pool::open_lock(&rec.dir.with_extension("lock")) {
-                        Ok(f) if crate::pool::flock(&f, LOCK_EX | LOCK_NB) => Some(f),
-                        _ => {
+                let lease = match pool_slot(i) || is_pool_slot(&rec.dir) {
+                    true => match slot_lease(&rec.dir) {
+                        Some(f) => Some(f),
+                        None => {
                             self.stats
                                 .tidy_skipped_locked
                                 .fetch_add(1, Ordering::Relaxed);
@@ -3179,7 +3815,7 @@ impl Janitor {
                 };
                 match reclaim(rec, &journal) {
                     Ok(Some(bytes)) => {
-                        take(i, cands[i].bytes, build, pools);
+                        take(i, cands[i].bytes, left);
                         for d in dirs {
                             self.targets.forget(d);
                             self.units.forget_dir(d);
@@ -3197,57 +3833,108 @@ impl Janitor {
                 drop(lease);
             }
         };
-        if over {
-            reclaim_some(&order.stale, &cands, store, &mut build, &mut pools);
-        }
+        reclaim_some(&order.stale, &cands, store, &mut left);
+        // Prune units `d` of workspace `i`: whether they went.
+        let prune_in = |(i, d): (usize, &DeadUnits),
+                        what: &'static str,
+                        cands: &mut [budget::Candidate],
+                        sizes: &mut budget::Sizes,
+                        left: &mut Left|
+         -> bool {
+            let dir = cands[i].dir.clone();
+            match tidy::prune_paths(&dir, &d.1, &journal) {
+                Ok(Some(bytes)) => {
+                    self.budget_pruned(&dir, &d.0, d.2, bytes, what);
+                    journal.empty();
+                    // Measured again: a pruned file with another hard link left in the
+                    // workspace (cargo's uplifted output) freed nothing.
+                    let still = sizes.bytes_of(&dir, now).min(cands[i].bytes);
+                    take(i, cands[i].bytes - still, left);
+                    cands[i].bytes = still;
+                    self.touch(dir, builds[i]);
+                    return true;
+                }
+                Ok(None) => {
+                    self.stats
+                        .tidy_skipped_locked
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => self.refused(&dir, &e),
+            }
+            false
+        };
         if over {
             for &i in &order.prune {
-                if build + pools + store <= goal || self.stopped() {
+                if left.all() + store <= goal || self.cut_short() {
                     break;
                 }
-                if little[i] {
-                    continue;
-                }
-                let dir = cands[i].dir.clone();
-                match tidy::prune_paths(&dir, &dead[i].1, &journal) {
-                    Ok(Some(bytes)) => {
-                        self.budget_pruned(&dir, &dead[i].0, dead[i].2, bytes);
-                        journal.empty();
-                        // Measured again: a pruned file with another hard link left in the
-                        // workspace (cargo's uplifted output) freed nothing.
-                        let left = sizes.bytes_of(&dir, now).min(cands[i].bytes);
-                        take(i, cands[i].bytes - left, &mut build, &mut pools);
-                        cands[i].bytes = left;
-                        self.touch(dir, builds[i]);
-                    }
-                    Ok(None) => {
-                        self.stats
-                            .tidy_skipped_locked
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => self.refused(&dir, &e),
+                if !little[i] {
+                    let d = (i, &dead[i]);
+                    let (c, s) = (&mut cands, &mut sizes);
+                    prune_in(d, WHY_PRUNED, c, s, &mut left);
                 }
             }
         }
         // Blobs whose clones went are the store's alone now.
-        let mut counted = m.build + m.pools;
+        let mut counted = m.build + m.pools + m.outside;
         let mut recount = |su: &mut FolderStores, now: u64| {
             if now < std::mem::replace(&mut counted, now) {
                 *su = (sb.usage)();
             }
         };
-        if over && build + pools + store > goal && !order.last.is_empty() {
-            recount(&mut su, build + pools);
+        if over && left.all() + store > goal && !order.last.is_empty() {
+            recount(&mut su, left.all());
             // The store's coldest entries go first (the cap below), down to its share.
             let least = su.bytes.min(su.shared() + budget::store_share(su.own));
             let last: Vec<(usize, &'static str)> = (order.last.iter())
                 .map(|&i| (i, budget::WHY_LAST))
                 .collect();
-            reclaim_some(&last, &cands, least, &mut build, &mut pools);
+            reclaim_some(&last, &cands, least, &mut left);
         }
-        recount(&mut su, build + pools);
+        // What is left is in use, but most of what a workspace in use holds may not be.
+        let least = |su: &FolderStores| su.bytes.min(su.shared() + budget::store_share(su.own));
+        if over && !self.cut_short() {
+            recount(&mut su, left.all());
+        }
+        if over && enabled && left.all() + least(&su) > goal && !self.cut_short() {
+            let keep = budget::unit_keep_on_drive(self.pressure_keep, drive, self.free(storage));
+            let units = tidy::unused_units(&present(), now, keep);
+            let mut unused: Vec<(u64, usize, DeadUnits)> = (by_workspace(units, &cands, places)
+                .into_iter())
+            .enumerate()
+            .filter(|(_, d)| !d.0.is_empty())
+            .map(|(i, d)| (held(&d), i, d))
+            .filter(|(n, ..)| *n >= budget::prune_least(budget))
+            .collect();
+            // The most first: each takes the workspace's locks.
+            unused.sort_by_key(|(n, i, _)| (std::cmp::Reverse(*n), *i));
+            // Most of it is shared with the store, which has it to itself then: told by
+            // measuring that again, after each part of the budget worth it.
+            let mut unshared = 0;
+            for (n, i, d) in &unused {
+                if left.all() + least(&su) <= goal || self.cut_short() {
+                    break;
+                }
+                let (d, c, s) = ((*i, d), &mut cands, &mut sizes);
+                if prune_in(d, WHY_UNUSED, c, s, &mut left) {
+                    unshared += n;
+                }
+                if unshared >= budget / 50 {
+                    unshared = 0;
+                    su = (sb.usage)();
+                }
+            }
+            if unshared > 0 {
+                su = (sb.usage)();
+            }
+        }
+        if self.pressed.load(Ordering::Relaxed) {
+            // Cut short: what was measured since is worth nothing.
+            return;
+        }
+        recount(&mut su, left.all());
         let shared = su.shared();
-        let cap = budget::store_cap(goal, build + pools + shared, su.own, su.ceiling);
+        let cap = budget::store_cap(goal, left.all() + shared, su.own, su.ceiling);
         (sb.limit)(Some(cap));
         let store_now = su.bytes.min(cap + shared);
         self.report_stuck();
@@ -3263,9 +3950,11 @@ impl Janitor {
             drive: drive.unwrap_or(0),
             store: store_now,
             store_cap: Some(cap + shared),
-            pools,
-            build,
-            workspaces: cands.len() as u64,
+            pools: left.pools,
+            build: left.build,
+            workspaces: m.workspaces.iter().filter(|w| !w.outside).count() as u64,
+            outside: left.outside,
+            outside_dirs: m.workspaces.iter().filter(|w| w.outside).count() as u64,
             measured_unix_ms: now
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
@@ -3276,23 +3965,113 @@ impl Janitor {
         self.stats.budget_passes.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The units recorded in the workspaces of `places` whose profile dir is there.
+    fn units_in(&self, places: &Places) -> Vec<Arc<tidy::UnitRecord>> {
+        let mut there: HashMap<Arc<Path>, bool> = HashMap::new();
+        (self.units.list().into_iter())
+            .filter(|u| {
+                let p = &u.id.profile_dir;
+                *(there.entry(p.clone())).or_insert_with(|| places.find(p).is_some() && p.is_dir())
+            })
+            .collect()
+    }
+
+    /// On a nearly full drive ([`budget::short_of_reserve`]), prune the units no recent build
+    /// used ([`tidy::unused_units`]) from the workspaces of `places`, those with
+    /// most of them first, until the drive has its reserve again. The records tell them:
+    /// nothing is measured.
+    fn prune_unmeasured(&self, places: &Places, journal: &JournalLock<'_>) {
+        let at = &places.at;
+        let Some(drive) = store::volume_bytes(at) else {
+            return;
+        };
+        let reserve = budget::reserve(drive);
+        let free = self.free(at);
+        let short = free.is_some_and(|f| budget::short_of_reserve(drive, f).is_some());
+        if !short || !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let keep = budget::unit_keep_on_drive(self.pressure_keep, Some(drive), free);
+        let units = tidy::unused_units(&self.units_in(places), SystemTime::now(), keep);
+        self.prune_recorded(units, places, journal, WHY_UNUSED, self.worth(at), &|| {
+            self.free(at).is_none_or(|f| f >= reserve)
+        });
+    }
+
+    /// Prune `units` from the workspaces of `places` they are in, those with most
+    /// of them first, until `enough`. One where they hold less than `least` is left.
+    fn prune_recorded(
+        &self,
+        units: Vec<tidy::UnitId>,
+        places: &Places,
+        journal: &JournalLock<'_>,
+        what: &'static str,
+        least: u64,
+        enough: &dyn Fn() -> bool,
+    ) {
+        let mut in_ws: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        for u in &units {
+            if let Some((_, ws)) = places.find(&u.profile_dir) {
+                *in_ws.entry(ws).or_default() += 1;
+            }
+        }
+        let mut most: Vec<(usize, PathBuf)> = in_ws.into_iter().map(|(ws, n)| (n, ws)).collect();
+        most.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let cands: Vec<budget::Candidate> = (most.into_iter())
+            .map(|(_, dir)| budget::Candidate {
+                dir,
+                bytes: 0,
+                last_used: None,
+                gone: false,
+                superseded: 0,
+            })
+            .collect();
+        for (c, d) in cands.iter().zip(by_workspace(units, &cands, places)) {
+            if self.cut_short() || enough() {
+                return;
+            }
+            if d.0.is_empty() || held(&d) < least {
+                continue;
+            }
+            let built = self.built(&c.dir, budget::last_built(&c.dir));
+            match tidy::prune_paths(&c.dir, &d.1, journal) {
+                Ok(Some(bytes)) => {
+                    self.budget_pruned(&c.dir, &d.0, d.2, bytes, what);
+                    journal.empty();
+                    self.touch(c.dir.clone(), built);
+                }
+                Ok(None) => {
+                    self.stats
+                        .tidy_skipped_locked
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => self.refused(&c.dir, &e),
+            }
+        }
+    }
+
     /// Record units `units` of workspace `dir` pruned over budget (`bytes` freed, `n` of them
     /// with files): forget them; count, report and log the `n`.
-    fn budget_pruned(&self, dir: &Path, units: &[tidy::UnitId], n: u64, bytes: u64) {
+    fn budget_pruned(
+        &self,
+        dir: &Path,
+        units: &[tidy::UnitId],
+        n: u64,
+        bytes: u64,
+        what: &'static str,
+    ) {
         self.units.forget(units);
         self.stats
             .budget_units_pruned
             .fetch_add(n, Ordering::Relaxed);
         self.stats.budget_bytes.fetch_add(bytes, Ordering::Relaxed);
         tracing::info!(
-            "storage over budget: pruned {n} superseded units in {} ({bytes} bytes)",
+            "storage: pruned {n} {what} in {} ({bytes} bytes)",
             dir.display()
         );
-        self.maintenance.report(format!(
-            "over budget: pruned {n} superseded units in {}",
-            dir.display()
-        ));
-        self.event(dir, bytes, WHY_PRUNED, n);
+        self.maintenance
+            .report(format!("pruned {n} {what} in {}", dir.display()));
+        self.event(dir, bytes, what, n);
     }
 
     /// Record workspace `dir` reclaimed over budget (`bytes` freed), and why.
@@ -3302,7 +4081,7 @@ impl Janitor {
             .fetch_add(1, Ordering::Relaxed);
         self.stats.budget_bytes.fetch_add(bytes, Ordering::Relaxed);
         tracing::info!(
-            "storage over budget: reclaimed {} ({bytes} bytes, {why})",
+            "storage: reclaimed {} ({bytes} bytes, {why})",
             dir.display()
         );
         self.maintenance
@@ -3457,9 +4236,49 @@ impl Janitor {
             .unwrap_or_else(|| store::free_bytes(p))
     }
 
-    /// On each volume with less than `janitor_free` free: recorded target dirs, least recently
-    /// used first, judged (idle `target_idle`, or `gone_idle` if that is less and the worktree is
-    /// gone) and reclaimed until the volume has `janitor_free`. Each reclaimed dir
+    /// The steps of [`Janitor::reclaim_pass`] on a drive of `volume` bytes with `free` free.
+    fn pressure_steps(&self, volume: Option<u64>, free: u64, gone_idle: Duration) -> Vec<Pressure> {
+        let b = self.budget_idle;
+        let mut steps = Vec::new();
+        if let Some(v) = volume.filter(|v| budget::short_of_reserve(*v, free).is_some()) {
+            steps.push(Pressure {
+                gone: b.gone,
+                idle: b.stale,
+                until: budget::reserve(v),
+                folder: false,
+            });
+        }
+        steps.push(Pressure {
+            gone: self.target_idle.min(gone_idle),
+            idle: self.target_idle,
+            until: janitor_free(self.janitor_free, volume),
+            folder: false,
+        });
+        if let Some(v) = volume.filter(|v| free < janitor_free(0, Some(*v))) {
+            let short = b.on_drive(volume, Some(free));
+            for (idle, folder) in [(b.last, false), (short.last, true)] {
+                steps.push(Pressure {
+                    gone: b.gone.min(idle),
+                    idle,
+                    until: v / 100 * budget::LOW_PERCENT,
+                    folder,
+                });
+            }
+        }
+        steps
+    }
+
+    /// On each volume short of space, reclaim recorded target dirs, least recently used first,
+    /// by how idle they are ([`Janitor::judge`]), harder the less is free:
+    /// 1. with less than 10% of it free ([`budget::short_of_reserve`]), as a storage folder over
+    ///    its budget does: ten minutes with the worktree gone, else a day, until 15% is free;
+    /// 2. with less than `janitor_free` free: `target_idle`, or `gone_idle` if that is less and
+    ///    the worktree is gone, until that is free;
+    /// 3. with less than 5% free, where builds begin to be held back
+    ///    ([`budget::compiles_on`]): an hour, then ten minutes for the storage folder's own build
+    ///    dirs and pool slots, until 10% is free.
+    ///
+    /// Each reclaimed dir
     /// is deleted at once and the volume's free space read again: a dir frees
     /// less than its files' sizes when they share blocks with the store's (clones) or other
     /// links. A record's use is the latest of its own and those of recorded dirs nested in it or
@@ -3496,18 +4315,23 @@ impl Janitor {
             let Some(mut free) = self.free(&probe) else {
                 continue;
             };
-            let want = janitor_free(self.janitor_free, store::volume_bytes(&probe));
-            if free >= want {
-                continue;
-            }
+            let steps = self.pressure_steps(store::volume_bytes(&probe), free, gone_idle);
             records.sort_by_key(|(r, _)| r.last_used);
-            for (r, at) in records {
-                if free >= want || self.stopped() {
+            let mut went: HashSet<&Path> = HashSet::new();
+            let each = (steps.iter()).flat_map(|s| records.iter().map(move |r| (s, r)));
+            for (step, (r, at)) in each {
+                if self.stopped() {
                     break;
                 }
-                let why = match self.judge(&r, now, self.target_idle.min(gone_idle)) {
+                if free >= step.until
+                    || went.contains(r.dir.as_path())
+                    || step.folder && self.workspace_in_folder(&r.dir).is_none()
+                {
+                    continue;
+                }
+                let why = match self.judge(r, now, step.gone) {
                     Verdict::Reclaim(w @ "worktree gone") => w,
-                    _ => match self.judge(&r, now, self.target_idle) {
+                    _ => match self.judge(r, now, step.idle) {
                         Verdict::Reclaim(w) => w,
                         Verdict::Keep => continue,
                     },
@@ -3535,10 +4359,20 @@ impl Janitor {
                     lock(&self.refusals)
                         .insert(r.dir.clone(), (r.last_used, Instant::now() + after));
                 };
-                match reclaim(&r, &journal) {
+                // A run in a pool slot holds its lease between two builds too.
+                let slot = is_pool_slot(&r.dir);
+                let lease = slot.then(|| slot_lease(&r.dir)).flatten();
+                if slot && lease.is_none() {
+                    retry(BUSY_RETRY);
+                    continue;
+                }
+                let done = reclaim(r, &journal);
+                drop(lease);
+                match done {
                     Ok(Some(bytes)) => {
+                        went.insert(&r.dir);
                         lock(&self.refusals).remove(&r.dir);
-                        self.reclaimed(&r, bytes, why, false);
+                        self.reclaimed(r, bytes, why, false);
                         journal.empty();
                         self.report_stuck();
                         // Read beside it: the dir is gone.
@@ -3659,7 +4493,7 @@ fn owner_of<'a>(p: &Path, dirs: &'a [PathBuf]) -> Option<&'a PathBuf> {
 fn tidied_by(e: &JanitorEvent) -> Tidied {
     Tidied {
         bytes: e.bytes,
-        dirs: u64::from(e.why != WHY_PRUNED),
+        dirs: u64::from(e.units == 0),
         units: e.units,
     }
 }
@@ -4369,6 +5203,27 @@ mod tests {
         let mut shared = gone.clone();
         shared.checkouts.push(checkout(&co, 4 * DAY));
         assert_eq!(judge(&shared, now, idle), Verdict::Reclaim("idle"));
+    }
+
+    /// Told to stop, the janitor leaves the rest of its trash, journaled, to the next daemon.
+    #[test]
+    fn trash_is_left_to_the_next_daemon_at_once() {
+        let td = tempfile::tempdir().unwrap();
+        let t = trash_name(&td.path().join("target"));
+        fs::create_dir_all(t.join("debug/deps/a")).unwrap();
+        fs::write(t.join("debug/deps/a/f"), b"x").unwrap();
+        let old = TrashJournal::open(&td.path().join("trash"));
+        old.add(&t).unwrap();
+        old.ready(&t).unwrap();
+        old.stop.store(true, Ordering::Relaxed);
+        assert_eq!(old.empty(), 0);
+        assert!(old.lock().unwrap().delete(&t).is_err());
+        assert!(old.take_stuck().is_empty(), "cut short, not stuck");
+        assert!(t.join("debug/deps/a/f").exists());
+        let next = TrashJournal::open(&td.path().join("trash"));
+        assert_eq!(next.list(), std::slice::from_ref(&t));
+        assert_eq!(next.empty(), 1);
+        assert!(!t.exists());
     }
 
     #[test]
@@ -5152,30 +6007,77 @@ mod tests {
         assert_eq!(left, [true, false, false]);
     }
 
-    /// Under pressure a target dir whose worktree is gone goes after `gone_idle` (a day), one
-    /// whose worktree is there after `target_idle` (three).
+    /// On a drive with nothing free a target dir goes after an hour, one whose worktree is gone
+    /// after ten minutes; what was built in just now stays.
     #[cfg(feature = "test-hooks")]
     #[test]
-    fn under_pressure_a_gone_worktrees_dir_goes_after_a_day() {
+    fn on_a_full_drive_dirs_go_after_an_hour() {
         let td = tempfile::tempdir().unwrap();
         let co = td.path().join("co");
         fs::create_dir_all(&co).unwrap();
-        let (gone, live, used) = (
-            target(td.path(), "gone"),
-            target(td.path(), "live"),
-            target(td.path(), "used"),
-        );
-        let mut g = record(&gone, &co, 2 * DAY);
-        let mut u = record(&used, &co, DAY / 2);
-        for r in [&mut g, &mut u] {
-            r.checkouts[0].path = td.path().join("removed");
+        let minute = Duration::from_secs(60);
+        let (mut dirs, mut records) = (Vec::new(), Vec::new());
+        for (name, removed, ago, goes) in [
+            ("gone", true, 20 * minute, true),
+            ("gone-just-now", true, minute, false),
+            ("idle", false, 90 * minute, true),
+            ("used", false, 30 * minute, false),
+        ] {
+            let d = target(td.path(), name);
+            let mut r = record(&d, &co, ago);
+            if removed {
+                r.checkouts[0].path = td.path().join("removed");
+            }
+            records.push(r);
+            dirs.push((d, goes));
         }
-        let j = janitor_with(td.path(), vec![g, record(&live, &co, 2 * DAY), u], |_| {
-            Some(0)
-        });
+        let j = janitor_with(td.path(), records, |_| Some(0));
         j.reclaim_pass(false);
-        assert!(!gone.exists());
-        assert!(live.exists() && used.exists());
+        for (d, goes) in dirs {
+            assert_eq!(!d.exists(), goes, "{}", d.display());
+        }
+    }
+
+    /// A budget pass ends at once when a drive needs space now, so that what frees whole dirs
+    /// does not wait for it; the next pass does what it left.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_pass_makes_way_for_an_urgent_reclaim() {
+        let td = tempfile::tempdir().unwrap();
+        let co = td.path().join("co");
+        fs::create_dir_all(&co).unwrap();
+        let t = target(td.path(), "t");
+        let mut r = record(&t, &co, DAY / 2);
+        r.checkouts[0].path = td.path().join("removed");
+        let mut j = janitor_with(td.path(), vec![r], |_| Some(1 << 50));
+        Arc::get_mut(&mut j).unwrap().storage_budget = Some(1000);
+        j.pressed.store(true, Ordering::Relaxed);
+        j.budget_pass();
+        assert!(t.is_dir());
+        assert!(!j.within_budget_still(), "taken for done");
+        j.pressed.store(false, Ordering::Relaxed);
+        j.budget_pass();
+        assert!(!t.exists());
+        assert!(j.within_budget_still());
+    }
+
+    /// The less of a drive is free, the less idle the dirs that go; none go from one with room.
+    #[test]
+    fn a_fuller_drive_is_cleaned_harder() {
+        const GB: u64 = 1_000_000_000;
+        let td = tempfile::tempdir().unwrap();
+        let j = bare_janitor(td.path());
+        // Minutes idle with the worktree gone, and else; until so much is free.
+        let steps = |free: u64| -> Vec<(u64, u64, u64)> {
+            (j.pressure_steps(Some(1000 * GB), free, DAY).iter())
+                .filter(|s| free < s.until)
+                .map(|s| (s.gone.as_secs() / 60, s.idle.as_secs() / 60, s.until / GB))
+                .collect()
+        };
+        assert!(steps(500 * GB).is_empty() && steps(110 * GB).is_empty());
+        assert_eq!(steps(90 * GB), [(10, 1440, 150)]);
+        let hard = steps(40 * GB);
+        assert_eq!(hard[2..], [(10, 60, 100), (10, 10, 100)]);
     }
 
     /// A volume mounted under another device number (after a restart) is the same volume: the
@@ -5420,14 +6322,15 @@ mod tests {
         let (c, d) = (target(td.path(), "c"), target(td.path(), "d"));
         let records = vec![record(&c, &co, 5 * DAY), record(&d, &co, 4 * DAY)];
         let gone = c.clone();
+        let half = store::volume_bytes(td.path()).unwrap() / 2;
         let j = janitor_with(td.path(), records, move |_| {
-            Some(if gone.exists() { want - 1 } else { want })
+            Some(if gone.exists() { want - 1 } else { half })
         });
         j.reclaim_pass(false);
         assert!(!c.exists(), "the oldest idle dir kept");
         assert!(
             d.join("debug/deps/libx.rlib").is_file(),
-            "reclaimed past janitor_free"
+            "reclaimed with room enough"
         );
     }
 
@@ -6040,6 +6943,53 @@ mod tests {
         assert!(uses(&dirs, &outs, vec![from_target], never));
     }
 
+    /// Hundreds of files are looked for among thousands of paths that running
+    /// compiles name, and the one use there is, is found: by the file, by a file in it, and
+    /// through a link.
+    #[cfg(unix)]
+    #[test]
+    fn many_files_among_many_named_paths() {
+        let td = tempfile::tempdir().unwrap();
+        let t = td.path().join("target");
+        let unit = |n: usize| t.join(format!("debug/build/p{n}"));
+        for n in 0..1000 {
+            fs::create_dir_all(unit(n)).unwrap();
+        }
+        let link = td.path().join("link");
+        crate::sys::fs::symlink(&t, &link).unwrap();
+        let compile = |pid, more: Option<PathBuf>| {
+            let mut argv = vec![OsString::from("mmrc")];
+            for n in 0..500 {
+                let mut a = OsString::from("-Ldependency=");
+                a.push(unit(n));
+                argv.push(a);
+            }
+            argv.extend(more.map(PathBuf::into_os_string));
+            Proc {
+                pid,
+                mine: true,
+                exe: Some("/usr/bin/mmrc".into()),
+                cwd: Some("/nowhere".into()),
+                args: Some((argv, Vec::new())),
+                ..Proc::default()
+            }
+        };
+        let looked_for: Vec<PathBuf> = (500..1000).map(unit).collect();
+        let below = Below::new(&t, &looked_for);
+        let none = Roots::new([]);
+        let used = |more: Option<PathBuf>| {
+            let mut all: Vec<Proc> = (1..20).map(|pid| compile(pid, None)).collect();
+            all.push(compile(99, more));
+            uses_any(&below.roots, &none, all, |_| Proc::default())
+        };
+        assert!(!used(None));
+        assert!(used(Some(unit(750))));
+        assert!(used(Some(unit(750).join("out/lib.rlib"))));
+        assert!(used(Some(link.join("debug/build/p750"))));
+        // Only a target dir named so is used by what names a dir around them.
+        assert!(!used(Some(t.join("debug"))));
+    }
+
     /// The process list sees this test's own child (exe and cwd).
     #[test]
     fn processes_lists_exe_and_cwd() {
@@ -6157,7 +7107,9 @@ mod tests {
         TidySettings {
             on: true,
             unit_keep: 7 * DAY,
+            older_keep: Duration::ZERO,
             gone_idle: DAY,
+            gone_outside: DAY,
             stale_idle: 30 * DAY,
             toolchain_keep: 30 * DAY,
         }

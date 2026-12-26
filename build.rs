@@ -1,8 +1,8 @@
 //! Sets `BUILD_IDENTITY`, this build's identity: `$MMRC_BUILD` if set, else
 //! `git describe --always --dirty --abbrev=12 --long` in a git checkout, else (or if git fails) the
 //! package version. Sets `BUILD_TARGET_TRIPLE`, the target triple the binary is built for.
-//! Sets `BUILD_WIRE`, a hash of every source file that defines what goes over a socket or to
-//! disk (serde derives and big-endian codecs), comments and test modules left out. Sets
+//! Sets `BUILD_WIRE`, a hash of what in the sources defines what goes over a socket or to disk
+//! (`src/wire.rs`). Sets
 //! `BUILD_TIME`, seconds since the epoch: `$MMRC_BUILD_TIME` if set, else the commit's time
 //! in a clean git checkout, else (a published package) when its version was released
 //! (`Cargo.toml`'s `package.metadata.released`: every machine that compiles it says the same),
@@ -11,6 +11,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "src/wire.rs"]
+mod wire;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -21,7 +24,10 @@ fn main() {
     delay_frameworks();
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     println!("cargo:rerun-if-changed={}", dir.join("src").display());
-    println!("cargo:rustc-env=BUILD_WIRE={:016x}", wire(&dir.join("src")));
+    println!(
+        "cargo:rustc-env=BUILD_WIRE={:016x}",
+        wire::wire(&dir.join("src"))
+    );
     println!("cargo:rerun-if-env-changed=MMRC_BUILD_TIME");
     let time = std::env::var("MMRC_BUILD_TIME")
         .ok()
@@ -160,62 +166,6 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-/// FNV-1a over the wire-defining files under `src`, in path order: each file's path (with `/`
-/// between its parts on every OS) and its lines, without comment lines and from its test module
-/// (`#[cfg(test)]` or `#[cfg(all(test, unix))]`) on.
-fn wire(src: &Path) -> u64 {
-    let mut files = Vec::new();
-    rust_files(src, &mut files);
-    files.sort();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |b: &[u8]| {
-        for &x in b {
-            h ^= u64::from(x);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    for f in files {
-        let Ok(text) = std::fs::read_to_string(&f) else {
-            continue;
-        };
-        let wire = ["Serialize", "Deserialize", "to_be_bytes", "from_be_bytes"];
-        if !wire.iter().any(|w| text.contains(w)) {
-            continue;
-        }
-        let rel: Vec<String> = (f.strip_prefix(src).unwrap_or(&f).components())
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        eat(rel.join("/").as_bytes());
-        let mut lines = text.lines().map(str::trim).peekable();
-        while let Some(l) = lines.next() {
-            let test_cfg = l == "#[cfg(test)]" || l == "#[cfg(all(test, unix))]";
-            if test_cfg && lines.peek().is_some_and(|n| n.starts_with("mod tests")) {
-                break;
-            }
-            if l.is_empty() || l.starts_with("//") {
-                continue;
-            }
-            eat(l.as_bytes());
-            eat(b"\n");
-        }
-    }
-    h
-}
-
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            rust_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            out.push(p);
-        }
-    }
 }
 
 /// `git <args>` in `dir`: its trimmed stdout, if it succeeded and printed something.

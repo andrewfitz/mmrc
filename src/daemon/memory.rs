@@ -81,9 +81,10 @@ pub struct MemInputs {
     /// Pages swapped out since boot (`vm_statistics64.swapouts`; Linux `/proc/vmstat`
     /// `pswpout`, in 16 KiB pages): its rate is the pressure signal ([`MemSampler`]).
     pub swapouts: u64,
-    /// Linux: pages that came back from swap since boot (`pswpin`, in 16 KiB pages). Idle
-    /// memory going out is what swap is for: only pages that go out while others come back are
-    /// pressure there.
+    /// Pages that came back from swap since boot (`vm_statistics64.swapins`; Linux `pswpin`, in
+    /// 16 KiB pages). Idle memory going out is what swap is for: only pages that go out while
+    /// others come back are pressure. (macOS writes them out in bursts, over a GiB in seconds
+    /// and then nothing for a minute.)
     pub swapins: Option<u64>,
     /// Linux: the idle memory swap can take.
     pub idle: Option<Idle>,
@@ -145,7 +146,7 @@ impl MemInputs {
     /// `min(inactive, file_backed)`.
     ///
     /// Pressure is the kernel's, raised to `Warn` while pages are being swapped out faster than
-    /// `warn_rate` (Linux: out and back in, the lower rate of the two). Swap occupancy plays no
+    /// `warn_rate` (out and back in, the lower rate of the two). Swap occupancy plays no
     /// part: macOS keeps it at 80–90% long after pressure ends. Nor does macOS's own `Warn`: it
     /// says that much of RAM is compressed, which a machine with many idle programs stays at for
     /// hours with memory to spare (measured on a 48 GiB machine: 10 GiB available, nothing
@@ -179,18 +180,18 @@ impl MemInputs {
     ///
     /// Only while the kernel says normal, and less of them the less RAM is uncompressed: all at
     /// [`COMPRESS_ALL_PCT`] percent, none at [`COMPRESS_NONE_PCT`], in proportion between (no
-    /// step to flap across). What sits in swap is taken off: its owners want it back in RAM
-    /// (measured on a 64 GiB laptop: 18 GiB by free + inactive with swap 91% full and the
-    /// kernel saying normal).
+    /// step to flap across), and none for [`SWAPOUT_HOLD`] after a page went to swap. What sits
+    /// in swap already takes nothing off: it is in no RAM, and macOS leaves the memory of idle
+    /// programs there for days (measured on a 64 GiB machine: 21 GiB in swap, nothing going
+    /// out, 78 build scripts and tests waiting at 4 of 18 slots with 8 GiB to have).
     fn compressible(&self) -> u64 {
         if pressure_of_level(self.level) != Pressure::Normal {
             return 0;
         }
         let anonymous = self.inactive.saturating_sub(self.file_backed);
-        let swapped = self.swap_used / self.page.max(1);
         let over = self.uncompressed_pct.saturating_sub(COMPRESS_NONE_PCT);
         let span = COMPRESS_ALL_PCT - COMPRESS_NONE_PCT;
-        (anonymous / 2).saturating_sub(swapped) * u64::from(over.min(span)) / u64::from(span)
+        anonymous / 2 * u64::from(over.min(span)) / u64::from(span)
     }
 }
 
@@ -411,7 +412,7 @@ fn platform_inputs() -> io::Result<MemInputs> {
         swap_total: swap.xsu_total,
         swap_used: swap.xsu_used,
         swapouts: stats.swapouts,
-        swapins: None,
+        swapins: Some(stats.swapins),
         idle: None,
     })
 }
@@ -1967,9 +1968,9 @@ pub(crate) mod tests {
         for level in [2, 4] {
             assert_eq!(at(MemInputs { level, ..i }), strict, "level {level}");
         }
-        // What is in swap comes off it.
-        let swap_used = 100_000 * 16384;
-        assert_eq!(at(MemInputs { swap_used, ..i }), strict + idle - 100_000);
+        // What is in swap already is in no RAM: it takes nothing off.
+        let swap_used = 21 * GIB;
+        assert_eq!(at(MemInputs { swap_used, ..i }), strict + idle);
     }
 
     /// A page swapped out takes the idle memory off for a minute, and no reading in that
@@ -1996,20 +1997,15 @@ pub(crate) mod tests {
     #[test]
     fn available_excludes_anonymous_inactive_and_compressor() {
         let i = laptop_64gib_sample();
-        let s = i.sample(0.0, 256, false);
+        let s = i.sample(0.0, 256, true);
         assert_eq!(s.available, (81_549 + 320_588 + 2_782) * 16384);
-        let roomy = MemInputs {
-            uncompressed_pct: 100,
-            ..i
-        };
-        assert_eq!(roomy.sample(0.0, 256, false), s, "more is in swap");
         // File-backed pages beyond the inactive ones are active: never more than inactive.
         let all_file = MemInputs {
             file_backed: 5_000_000,
             ..i
         };
         assert_eq!(
-            all_file.sample(0.0, 256, false).available,
+            all_file.sample(0.0, 256, true).available,
             (81_549 + 1_093_866 + 2_782) * 16384
         );
         // Swapping never lowers the kernel's level.
@@ -2177,6 +2173,9 @@ pub(crate) mod tests {
     #[test]
     fn sample_reads_this_machine() {
         let i = inputs().unwrap();
+        // Else idle memory going out would hold compiles back.
+        #[cfg(target_os = "macos")]
+        assert!(i.swapins.is_some());
         let s = i.sample(0.0, 256, false);
         eprintln!("memory inputs: {i:?}");
         eprintln!(

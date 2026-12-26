@@ -583,6 +583,7 @@ fn holds_no_files(dir: &Path) -> io::Result<bool> {
                 crate::store::STORE_MARKER,
                 crate::store::BOOT_FILE,
                 crate::store::SCRUB_CURSOR,
+                crate::store::INDEX_FILE,
                 ".DS_Store",
             ]
             .iter()

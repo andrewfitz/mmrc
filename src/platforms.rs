@@ -12,16 +12,20 @@ pub enum Work {
     Builds,
     /// It runs them too.
     Runs,
+    /// It only checks the source. Its build scripts compile C for the target all the same, which
+    /// a machine of that platform has a compiler for.
+    Checks,
 }
 
 /// What `subcommand` does with the target's programs; `None` for one that stays here: it writes
-/// nothing a program runs (`check`, `clippy`, `doc`, whose units spread over the farm anyway).
+/// nothing a program runs, nor does it end with what it says (`doc`).
 /// `no_run`: it was given `--no-run`.
 pub fn work(subcommand: &str, no_run: bool) -> Option<Work> {
     match subcommand {
         "build" | "b" => Some(Work::Builds),
         "test" | "t" | "bench" | "nextest" if no_run => Some(Work::Builds),
         "test" | "t" | "bench" | "nextest" | "run" | "r" => Some(Work::Runs),
+        "check" | "c" | "clippy" => Some(Work::Checks),
         _ => None,
     }
 }
@@ -54,9 +58,20 @@ pub struct Machine {
     pub runs: Vec<String>,
     /// It is connected and takes whole commands of other machines.
     pub takes: bool,
+    /// Why it is away for a short while only: `is being upgraded`.
+    #[serde(default)]
+    pub coming: Option<String>,
     /// Compiles waiting there for a slot, and its slots.
     pub queued: u32,
     pub slots: u32,
+}
+
+impl Machine {
+    /// It gets no command, and none waits for it.
+    pub fn rule_out(&mut self) {
+        self.takes = false;
+        self.coming = None;
+    }
 }
 
 /// What it takes to build for a target.
@@ -162,6 +177,26 @@ pub fn place(
     }
 }
 
+/// The machine to wait for rather than have the command at `place`: one that is away for a short
+/// while only and runs what else would not run, or builds what else would not be built, or only
+/// with a cross linker, whose every link stays here.
+pub fn awaited<'a>(
+    place: &Place,
+    target: &str,
+    work: Work,
+    farm: &'a [Machine],
+) -> Option<&'a Machine> {
+    let fits = |m: &Machine| match place {
+        Place::Cross if work == Work::Runs => {
+            runs_natively(&m.host, target) || m.runs.iter().any(|r| runs_natively(r, target))
+        }
+        Place::Cross => runs_natively(&m.host, target),
+        Place::NeedsMac => m.host.ends_with("-apple-darwin"),
+        _ => false,
+    };
+    farm.iter().find(|m| m.coming.is_some() && fits(m))
+}
+
 /// The line that says why a command for `target` is not on a machine of that platform, and what
 /// would change it; `None` when it is.
 pub fn notice(place: &Place, target: &str, work: Work, farm: &[Machine]) -> Option<String> {
@@ -181,7 +216,7 @@ pub fn notice(place: &Place, target: &str, work: Work, farm: &[Machine]) -> Opti
         )),
         Place::Cross => {
             let not_run = match work {
-                Work::Builds => "",
+                Work::Builds | Work::Checks => "",
                 Work::Runs => "; NOT RUN: nothing here runs its programs",
             };
             Some(format!(
@@ -205,6 +240,7 @@ mod tests {
             host: host.into(),
             runs: runs.iter().map(|r| r.to_string()).collect(),
             takes: true,
+            coming: None,
             queued,
             slots: 16,
         }
@@ -261,6 +297,35 @@ mod tests {
         let line = notice(&p, LINUX, Work::Builds, &[]).unwrap();
         assert!(line.contains("mmrc farm invite"), "{line}");
         assert_eq!(notice(&native("box"), LINUX, Work::Runs, &farm), None);
+    }
+
+    /// What another machine does best waits for it while it is upgraded, and nothing does for one
+    /// that is just off, or that would only emulate a build.
+    #[test]
+    fn tests_wait_for_a_machine_that_is_coming_back() {
+        let mut farm = [
+            machine("mac", MAC, &["x86_64-apple-darwin"], 0),
+            machine("box", LINUX, &[ARM_LINUX], 0),
+        ];
+        farm.iter_mut().for_each(|m| m.takes = false);
+        let on = |t: &str, here: &str, work, farm: &[Machine]| {
+            let p = place(t, here, &[], false, farm);
+            awaited(&p, t, work, farm).map(|m| m.name.clone())
+        };
+        assert_eq!(on(LINUX, MAC, Work::Runs, &farm), None);
+        farm.iter_mut()
+            .for_each(|m| m.coming = Some("is being upgraded".into()));
+        let boxed = Some("box".to_string());
+        assert_eq!(on(LINUX, MAC, Work::Runs, &farm), boxed);
+        assert_eq!(on(ARM_LINUX, MAC, Work::Runs, &farm), boxed, "emulated");
+        assert_eq!(on(LINUX, MAC, Work::Builds, &farm), boxed);
+        assert_eq!(on(LINUX, MAC, Work::Checks, &farm), boxed);
+        assert_eq!(on(ARM_LINUX, MAC, Work::Builds, &farm), None);
+        assert_eq!(on(MAC, MAC, Work::Runs, &farm), None);
+        let mac = Some("mac".to_string());
+        assert_eq!(on(MAC, LINUX, Work::Builds, &farm), mac);
+        let riscv = "riscv64gc-unknown-linux-gnu";
+        assert_eq!(on(riscv, MAC, Work::Runs, &farm), None);
     }
 
     #[test]
@@ -346,6 +411,7 @@ mod tests {
         assert_eq!(work("test", false), Some(Work::Runs));
         assert_eq!(work("test", true), Some(Work::Builds));
         assert_eq!(work("b", false), Some(Work::Builds));
-        assert_eq!(work("clippy", false), None);
+        assert_eq!(work("clippy", false), Some(Work::Checks));
+        assert_eq!(work("doc", false), None);
     }
 }

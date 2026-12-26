@@ -619,7 +619,8 @@ fn watch(state: Weak<State>) {
 
 /// Open a listener for each direct interface with an address that has none, and close those
 /// of the interfaces that are gone or have no address; then write [`DIRECT_PORTS_FILE`] (removed
-/// while none is open). With no farm listener (or a drain), every direct listener closes.
+/// while none is open). With no farm listener (or a drain), every direct listener closes, and
+/// the connections it took stay: the jobs on them end first.
 pub fn refresh_direct(state: &Arc<State>) {
     let listening = state.farm_port.load(Ordering::Relaxed) != 0 && !state.conns.draining();
     let ifs = if listening {
@@ -648,7 +649,9 @@ pub fn refresh_direct(state: &Arc<State>) {
             *o.nets.lock().unwrap_or_else(|p| p.into_inner()) = nets_of(&o.name);
         } else {
             o.run.store(false, Ordering::Relaxed);
-            ls.cut(o.index);
+            if listening {
+                ls.cut(o.index);
+            }
         }
         keep
     });

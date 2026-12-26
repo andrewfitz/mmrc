@@ -392,7 +392,7 @@ const CLASS_NOTES_CAP: usize = 10_000;
 pub const CLASS_NOTES_FILE: &str = "class-notes";
 const CLASS_NOTES_KIND: crate::daemon::keep::Kind = crate::daemon::keep::Kind {
     tag: 11,
-    format: 5,
+    format: 6,
     max_age: Duration::from_secs(365 * 86_400),
 };
 
@@ -431,7 +431,7 @@ struct ClassNotesInner {
     /// Pre-keys whose output here named its own roots, with when.
     bound_prekeys: HashMap<crate::Digest, SystemTime>,
     /// Classes a peer could not compile with this machine's own paths in their variables
-    /// ([`job_client::own_env`]), with when (not saved). Of a build script, its pre-key alone.
+    /// ([`job_client::own_env`]), with when. Of a build script, its pre-key alone.
     own_env_failed: HashMap<(UnitClass, Option<crate::Digest>), SystemTime>,
     /// Jobs whose errors on a peer were taken as the result (not saved).
     errors_taken: HashSet<crate::Digest>,
@@ -449,8 +449,12 @@ type SavedNotes = (
     Vec<(crate::Digest, u64)>,
 );
 
-/// What [`ClassNotes`] saves beside [`SavedNotes`]: the classes bound here, with when.
-type SavedBoundHere = Vec<(UnitClass, u64)>;
+/// What [`ClassNotes`] saves beside [`SavedNotes`]: the classes bound here, and those no peer
+/// compiles with this machine's own paths in their variables, with when.
+type SavedBound = (
+    Vec<(UnitClass, u64)>,
+    Vec<((UnitClass, Option<crate::Digest>), u64)>,
+);
 
 /// Whether class `c` names the compiles of one package's crate: not a build script's
 /// (`build_script_build`, the class of every package's build script).
@@ -495,9 +499,10 @@ fn note<V>(map: &mut HashMap<UnitClass, V>, c: &UnitClass, v: V) {
 impl ClassNotes {
     /// The notes saved at `path`; empty if there are none or they can't be read.
     pub fn open(path: &Path) -> ClassNotes {
-        let saved: (SavedNotes, SavedBoundHere) =
+        let saved: (SavedNotes, SavedBound) =
             crate::daemon::keep::load(path, CLASS_NOTES_KIND).unwrap_or_default();
-        let ((manifests, unshipped, bound, prekeys, link_failed, bound_prekeys), here) = saved;
+        let ((manifests, unshipped, bound, prekeys, link_failed, bound_prekeys), saved) = saved;
+        let (here, own_env_failed) = saved;
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         let inner = ClassNotesInner {
             manifests: manifests.into_iter().take(CLASS_NOTES_CAP).collect(),
@@ -519,7 +524,9 @@ impl ClassNotes {
             bound_prekeys: (bound_prekeys.into_iter().take(CLASS_NOTES_CAP))
                 .map(|(k, s)| (k, at(s)))
                 .collect(),
-            own_env_failed: HashMap::new(),
+            own_env_failed: (own_env_failed.into_iter().take(CLASS_NOTES_CAP))
+                .map(|(c, s)| (c, at(s)))
+                .collect(),
             errors_taken: Default::default(),
         };
         ClassNotes {
@@ -536,15 +543,20 @@ impl ClassNotes {
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return;
         }
-        let saved: (SavedNotes, SavedBoundHere) = {
+        let saved: (SavedNotes, SavedBound) = {
             let g = self.lock();
             let secs = |t: &SystemTime| {
                 t.duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs())
             };
-            let bound_here = (g.bound_here.iter())
-                .map(|(c, t)| (c.clone(), secs(t)))
-                .collect();
+            let bound = (
+                (g.bound_here.iter())
+                    .map(|(c, t)| (c.clone(), secs(t)))
+                    .collect(),
+                (g.own_env_failed.iter())
+                    .map(|(c, t)| (c.clone(), secs(t)))
+                    .collect(),
+            );
             let notes = (
                 g.manifests
                     .iter()
@@ -566,7 +578,7 @@ impl ClassNotes {
                     .map(|(k, t)| (*k, secs(t)))
                     .collect(),
             );
-            (notes, bound_here)
+            (notes, bound)
         };
         static WRITING: Mutex<()> = Mutex::new(());
         let _one = WRITING.lock().unwrap_or_else(|p| p.into_inner());
@@ -684,6 +696,7 @@ impl ClassNotes {
     pub fn own_env_failed(&self, c: &UnitClass, k: &crate::Digest, now: SystemTime) {
         let of = (c.clone(), (!one_package(c)).then_some(*k));
         note_key(&mut self.lock().own_env_failed, &of, now);
+        self.changed();
     }
 
     /// Whether no peer failed at `now` to compile class `c`, pre-key `k`, with this machine's own
@@ -1927,6 +1940,13 @@ impl Handler<'_> {
     /// links alike, if the unit is worth sending there.
     fn pick_peer(&self, route: &Route, overdue: bool) -> Option<(PeerHandle, Reservation, Want)> {
         self.ask_toolchains(&route.wants);
+        if !self.has_room_back() {
+            self.conn.kept(Some(kept(
+                "disk low",
+                "its results come back to a drive that is nearly full",
+            )));
+            return None;
+        }
         // Only a unit without a local token looks here: one queued, or about to be. A peer
         // with room gets a probe now and then whatever the planner says, so its overhead is
         // measured again. Judged before the peer's slot is reserved.
@@ -2040,7 +2060,7 @@ impl Handler<'_> {
     /// room could take it now, and how much sooner it would finish there.
     fn pick_speculative(&self, route: &Route, id: u64) -> Option<(PeerHandle, Reservation, Want)> {
         let st = self.state;
-        if self.admit.rules.local.cap().is_some() {
+        if self.admit.rules.local.cap().is_some() || !self.has_room_back() {
             return None;
         }
         // A copy takes a slot that is free, or none.
@@ -2087,7 +2107,7 @@ impl Handler<'_> {
     fn pick_faster_peer(&self, route: &Route) -> Option<(PeerHandle, Reservation, Want)> {
         let expected = self.expected()?;
         let starts_now = self.starts_now();
-        if critical_stays(self.critical(), starts_now) {
+        if critical_stays(self.critical(), starts_now) || !self.has_room_back() {
             return None;
         }
         let waits = std::cell::Cell::new(false);
@@ -2120,7 +2140,19 @@ impl Handler<'_> {
     /// Whether this request's unit could start here now: a token free, none queued ahead, and
     /// the memory gate open for its prediction.
     fn starts_now(&self) -> bool {
-        (self.state.admission).can_start_now(self.admit.predicted, self.admit.used)
+        (self.state.admission).build_can_start(
+            &self.admit.build,
+            self.admit.predicted,
+            self.admit.used,
+        )
+    }
+
+    /// Whether the unit may go to a peer for all that the drive its results come back to has
+    /// free ([`slots::Admission::may_send`]).
+    fn has_room_back(&self) -> bool {
+        let rules = &self.admit.rules;
+        let only_there = rules.wait || rules.local.cap().is_some();
+        (self.state.admission).may_send(&self.admit.build, only_there)
     }
 
     /// [`worth_sending`] this request's unit to peer `h`, queued here (always, with
@@ -2501,6 +2533,7 @@ impl Handler<'_> {
                         // Notices say what holds it back, as last sampled.
                         let state = match on {
                             WaitOn::Memory { need, headroom } => memory_state(need, headroom),
+                            WaitOn::Drive { free, running } => slots::drive_state(free, running),
                             WaitOn::Tokens => return,
                         };
                         self.conn
@@ -2720,7 +2753,14 @@ impl Handler<'_> {
         let flight = lease.flight().clone();
         let mut slot = self.run_slot(slot);
         // rustc's codegen threads draw on the FIFO the slot's token came from.
-        let jobserver = slot.jobserver_auth();
+        let mut jobserver = slot.jobserver_auth();
+        // This daemon's own next mmrc is one large crate, and until it is in, the farm may not
+        // have this machine: it keeps its priority and its cargo's codegen threads, instead of
+        // the ones the pool has left (one, on a busy machine: 12 minutes in place of 3).
+        let ours = crate::farm::upgrade_exchange::builds_us(self.admit.build.cargo_pid);
+        if ours {
+            jobserver = None;
+        }
         // Floor for the compile's start: inputs changed at or after it may differ from what
         // rustc read. Taken right before `RunLocal`, in the unit's target dir.
         let stamp = self.stamp(unit);
@@ -2729,7 +2769,7 @@ impl Handler<'_> {
         // twice.
         let rmeta_published = flight.rmeta().is_some();
         // Off its build's critical path: the compiles on it come first.
-        if let Some(p) = &self.peer {
+        if let Some(p) = self.peer.as_ref().filter(|_| !ours) {
             let slack = self.slack().is_some() && !self.critical();
             lower_priority(p, if slack { SLACK_NICE } else { COMPILE_NICE });
         }
@@ -2984,6 +3024,7 @@ impl Handler<'_> {
     ) -> anyhow::Result<()> {
         let speculative = queued.is_some();
         let st = self.state;
+        let _away = st.admission.sending(&self.admit.build);
         let flight = lease.flight().clone();
         self.conn.send(&ServerMsg::Remote {
             host: peer.host().to_string(),
@@ -3339,6 +3380,10 @@ impl Handler<'_> {
                     && let Some(c) = &self.admit.class
                 {
                     st.class_notes.named_scratch(c, SystemTime::now());
+                    // So it does with this machine's own paths in its variables too.
+                    if own_env {
+                        (st.class_notes).own_env_failed(c, &unit.prekey, SystemTime::now());
+                    }
                 }
                 st.stats.remote_fallback(reason);
                 peer.record(PeerEvent::Fallback);
@@ -4148,10 +4193,12 @@ impl RemoteLead<'_> {
             None => true,
             Some(hinted) => hinted && !self.hint_left_out,
         };
-        // With its own paths it may have looked for a file by them.
+        // A library with its own paths may have looked for a file by them. A program's macros see
+        // the peer's ([`crate::remote::alias`]).
+        let own_paths = self.own_env && !crate::remote::alias::takes(&self.unit.args);
         (self.failed == Some(COMPILE_ERROR)
             && known
-            && !self.own_env
+            && !own_paths
             && job_client::compile_errors_only(&self.stderr, &self.unit.args.cwd, &self.unit.env))
         .then_some(COMPILE_ERROR)
     }
@@ -5190,8 +5237,11 @@ mod tests {
         notes.keep_prekey(&[7; 32], now);
         notes.link_failed_there(&c, [1; 16], now);
         notes.roots_bound(&[9; 32], now);
+        notes.own_env_failed(&d, &[1; 32], now);
         notes.save();
         let again = ClassNotes::open(&path);
+        assert!(!again.takes_own_env(&d, &[2; 32], now));
+        assert!(again.takes_own_env(&c, &[2; 32], now));
         assert_eq!(again.hint(&c), Some(hint));
         assert!(again.failed_unshipped(&c, now));
         assert!(again.scratch_bound(&d, now));

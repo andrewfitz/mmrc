@@ -517,6 +517,7 @@ pub struct Status {
     pub config_file: PathBuf,
     /// Why the config file could not be used (the daemon runs on the last good config).
     pub config_error: Option<String>,
+    /// What the config gives this machine, whatever runs.
     pub slots_total: u32,
     pub slots_in_use: u32,
     /// Compiles queued for a slot.
@@ -558,6 +559,9 @@ pub struct Status {
     /// Slots held by a rustc stopped for `stopped_for` (Ctrl-Z): apart from `slots_in_use`,
     /// their tokens back in the pool.
     pub slots_stopped: u32,
+    /// Those of `slots_in_use` that compiles outside mmrc take.
+    #[serde(default)]
+    pub slots_outside: u32,
     /// Why the machine-wide jobserver is off (`None`: on): each rustc then gets its cargo's
     /// jobserver, so concurrent builds' codegen threads are not bounded together.
     pub jobserver_off: Option<String>,
@@ -805,6 +809,10 @@ pub struct StorageStatus {
     /// bytes as of now); `None` without a folder, or before the first pass.
     #[serde(default)]
     pub usage: Option<FolderUsage>,
+    /// A drive builds write to runs low, and fewer compiles run there at once for it
+    /// ([`crate::daemon::room`]).
+    #[serde(default)]
+    pub drive_low: Option<String>,
 }
 
 /// The storage folder's parts and their one budget
@@ -832,19 +840,25 @@ pub struct FolderUsage {
     pub build: u64,
     /// Build dirs and pool slots.
     pub workspaces: u64,
+    /// Bytes in the target dirs elsewhere on the folder's drive, and how many those are.
+    #[serde(default)]
+    pub outside: u64,
+    #[serde(default)]
+    pub outside_dirs: u64,
     /// When the pools and build dirs were measured, in milliseconds since the epoch.
     pub measured_unix_ms: u64,
 }
 
 impl FolderUsage {
-    /// The bytes of the three parts together.
+    /// The bytes of the parts together.
     pub fn total(&self) -> u64 {
-        self.store + self.pools + self.build
+        self.store + self.pools + self.build + self.outside
     }
 
-    /// The bytes of the three parts once the store is down to the cap the budget holds it to.
+    /// The bytes of the parts once the store is down to the cap the budget holds it to.
     pub fn held(&self) -> u64 {
-        self.store_cap.map_or(self.store, |c| self.store.min(c)) + self.pools + self.build
+        let store = self.store_cap.map_or(self.store, |c| self.store.min(c));
+        store + self.pools + self.build + self.outside
     }
 
     /// How the budget is sized: `70% of drive`; `70% of drive, 15% kept free` when keeping
@@ -871,14 +885,20 @@ impl FolderUsage {
     }
 
     /// In a line: `412/466 GiB (50% of drive): store 94 GiB (held to 40 GiB), pools 91 GiB, build
-    /// 227 GiB in 44 workspaces`.
+    /// 227 GiB in 44 workspaces`, and `, 60 GiB in 12 target dirs elsewhere` if there are any.
     pub fn line(&self) -> String {
         let gb = |b: u64| b >> 30;
+        let outside = match self.outside_dirs {
+            0 => String::new(),
+            1 => format!(", {} GiB in 1 target dir elsewhere", gb(self.outside)),
+            n => format!(", {} GiB in {n} target dirs elsewhere", gb(self.outside)),
+        };
         let held = self
             .store_cap
             .map_or(String::new(), |c| format!(" (held to {} GiB)", gb(c)));
         format!(
-            "{}/{} GiB ({}): store {} GiB{held}, pools {} GiB, build {} GiB in {} workspaces",
+            "{}/{} GiB ({}): store {} GiB{held}, pools {} GiB, build {} GiB in {} \
+             workspaces{outside}",
             gb(self.total()),
             gb(self.budget),
             self.sizing(),
@@ -1005,8 +1025,8 @@ pub enum ClientMsg {
     /// or `ScriptMiss`.
     ScriptLookup {
         run: ScriptRun,
-        /// Asked before, and the run still waits for a slot: this machine's store alone is
-        /// looked at, and nothing is counted but a hit.
+        /// Asked before, and the run still waits (for a slot, or for others of the same
+        /// script): this machine's store alone is looked at, and nothing is counted but a hit.
         again: bool,
     },
     /// A build script ran and exited 0, having printed `stdout` in `ms` milliseconds; `fresh`:
@@ -1135,9 +1155,11 @@ pub enum ServerMsg {
         stdout: Vec<u8>,
     },
     /// The answer to `ScriptLookup`: no stored run. `store`: send the run's `ScriptStore` when
-    /// it exits 0.
+    /// it exits 0. `wait`: enough others run the same script now for its result to be stored;
+    /// ask again in a while instead of running it too.
     ScriptMiss {
         store: bool,
+        wait: bool,
     },
     /// The command of a `Run` is over.
     RunEnd(crate::remote::run::RunEnd),
@@ -1791,10 +1813,14 @@ mod tests {
                     pools: 12,
                     build: 13,
                     workspaces: 14,
+                    outside: 16,
+                    outside_dirs: 17,
                     measured_unix_ms: 15,
                 }),
+                drive_low: Some("9 GB free".into()),
             },
             slots_stopped: 1,
+            slots_outside: 0,
             jobserver_off: Some("no tokens".into()),
             liveness_off: true,
             placement: Some("local 0".into()),

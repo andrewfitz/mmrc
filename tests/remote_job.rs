@@ -825,6 +825,55 @@ fn a_job_cut_while_it_runs_is_taken_up_again() {
     }
 }
 
+/// A session that ended is dialled again before the job is given up for a slot that is free
+/// here, or for its time: the peer has the work, and answers at once.
+#[test]
+fn a_job_cut_while_it_runs_is_not_given_up_for_a_free_slot_at_once() {
+    let (r, proxy) = Rig::proxied(|_| {});
+    let mut p = r.prepare(&r.lib_args(), None);
+    p.spec.job = [10; 16];
+    let mut sink = Sink {
+        on_rmeta: Some(Box::new(move || proxy.cut_all())),
+        ..Sink::default()
+    };
+    let (res, redialed, lost) = resumable(
+        &r,
+        &mut r.session(),
+        &p,
+        PATIENCE,
+        None,
+        &mut || true,
+        &mut sink,
+    );
+    outputs(res);
+    assert!(redialed == 1 && !lost, "{redialed} {lost}");
+    assert_eq!(r.peer.stats.served_jobs.load(Ordering::Relaxed), 1);
+}
+
+/// A client busy with its own disk says nothing for a while between a job's results and the
+/// pull of its outputs: the peer still has them for it.
+#[test]
+fn a_client_slow_to_take_a_jobs_outputs_gets_them() {
+    // One that can be taken up again, and one that can't.
+    for job in [[0; 16], [12; 16]] {
+        let r = Rig::with(Config::default(), |o| {
+            o.remote_silence = Duration::from_secs(1);
+            o.detach_grace = Duration::from_millis(100);
+        });
+        let mut p = r.prepare(&r.lib_args(), None);
+        p.spec = unpushed(&p.spec);
+        p.spec.job = job;
+        // The rmeta comes last before the outputs.
+        let mut sink = Sink {
+            on_rmeta: Some(Box::new(|| std::thread::sleep(Duration::from_secs(5)))),
+            ..Sink::default()
+        };
+        for o in outputs(r.run(&p, &mut sink)) {
+            assert!(r.store.has_blob_sized(&o.digest, o.size), "{}", o.path);
+        }
+    }
+}
+
 /// A job the peer can't go on with after `Ready` (its scratch dir is gone, so its rustc can't
 /// start) is told to the client at once: on its own session, and on the next one when that
 /// one broke before it could be told.
@@ -2627,11 +2676,21 @@ fn offers_only_named_are_asked_for_as_if_lacked() {
     part([3; 16]);
     let mark = mmrc::remote::basis::marks_of(&[whole], &|_| std::fs::File::open(&file))[&whole];
     let proof = mmrc::remote::basis::Prover::new(&me, &peer).proof(&mark);
-    let offer = |list: Vec<([u8; 32], u64)>, proofs| {
+    let offer = |list: Vec<([u8; 32], u64)>, proofs: Vec<([u8; 32], [u8; 16])>| {
+        let ask = || PeerMsg::Offer {
+            list: list.clone(),
+            proofs: proofs.clone(),
+        };
         let mut s = r.fwd.connect(Purpose::Push, me, PATIENCE).unwrap().0;
-        s.send(&PeerMsg::Offer { list, proofs }).unwrap();
+        s.send(&ask()).unwrap();
+        let deadline = Instant::now() + PATIENCE;
         loop {
             match s.recv(PATIENCE).unwrap() {
+                // The session before is not seen to have ended yet: it would bring them.
+                PeerReply::Need(list) if list.is_empty() && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    s.send(&ask()).unwrap();
+                }
                 PeerReply::Need(mut list) => {
                     list.sort_unstable();
                     return list;

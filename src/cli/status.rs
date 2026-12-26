@@ -364,9 +364,14 @@ fn status_report_at(socket: &Path, s: &Status, now_ms: u64, elsewhere: bool) -> 
         s.build
     ));
     r.push_str(&format!(
-        "slots      {} of {} in use{}{}\n",
+        "slots      {} of {} in use{}{}{}\n",
         s.slots_in_use,
         s.slots_total,
+        if s.slots_outside > 0 {
+            format!(" ({} outside mmrc)", s.slots_outside)
+        } else {
+            String::new()
+        },
         // Stopped (Ctrl-Z): apart, their tokens back in the pool.
         if s.slots_stopped > 0 {
             format!(", {} stopped", s.slots_stopped)
@@ -1047,6 +1052,7 @@ mod tests {
             plain_copy_mounts: Vec::new(),
             last_unknown_flag: None,
             slots_stopped: 0,
+            slots_outside: 0,
             builds: Vec::new(),
             storage: Default::default(),
             jobserver_off: None,
@@ -1099,6 +1105,12 @@ mod tests {
             status_report(sock, &s).contains("slots      1 of 4 in use, 2 stopped, 3 waiting\n")
         );
         s.slots_stopped = 0;
+        s.slots_outside = 1;
+        assert!(
+            status_report(sock, &s)
+                .contains("slots      1 of 4 in use (1 outside mmrc), 3 waiting\n")
+        );
+        s.slots_outside = 0;
         s.wrapper_drift = Some("/x/mmrc vs /y/mmrc".into());
         s.started_by_service = false;
         let r = status_report_at(sock, &s, 0, false);
@@ -1307,6 +1319,7 @@ mod tests {
             plain_copy_mounts: Vec::new(),
             last_unknown_flag: None,
             slots_stopped: 0,
+            slots_outside: 0,
             builds: Vec::new(),
             storage: Default::default(),
             jobserver_off: None,
@@ -1435,6 +1448,7 @@ mod tests {
             days: Vec::new(),
             build_scripts: Default::default(),
             slots_stopped: 0,
+            slots_outside: 0,
         };
         let r = status_report_at(Path::new("/rf/d.sock"), &s, 0, false);
         let lines: Vec<&str> = r.lines().collect();
@@ -1642,6 +1656,7 @@ mod tests {
                 build: 227 * gib,
                 workspaces: 44,
                 measured_unix_ms: 1,
+                ..Default::default()
             }),
             ..StorageStatus::default()
         };
@@ -1669,6 +1684,14 @@ mod tests {
         u.auto = false;
         u.share = 0;
         assert!(storage_notes(&st, &[])[0].starts_with("budget 412/700 GiB (set):"));
+        // Target dirs elsewhere on the drive count too.
+        let u = st.usage.as_mut().unwrap();
+        u.outside = 60 * gib;
+        u.outside_dirs = 12;
+        let line = &storage_notes(&st, &[])[0];
+        assert!(line.starts_with("budget 472/700 GiB"), "{line}");
+        let end = "in 44 workspaces, 60 GiB in 12 target dirs elsewhere";
+        assert!(line.ends_with(end), "{line}");
     }
 
     /// The storage line.

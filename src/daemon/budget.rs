@@ -22,6 +22,10 @@
 //! counts the bytes of the store's blobs no build dir shares; the blocks it shares with build
 //! dirs count once, as the store's.
 //!
+//! Target dirs elsewhere on the folder's drive that mmrc built into (`--target-dir`, a project's
+//! own `target`) count toward the budget too, and are workspaces of their own
+//! ([`Workspace::outside`]): only those the daemon has a record of.
+//!
 //! The build dirs and pools are measured by what deleting them frees ([`count`]), and a pass
 //! reads again only the dirs that changed since the last and those holding files whose blocks
 //! other files share ([`Sizes`]).
@@ -30,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// The folder takes at most this share of its drive, in percent, unless `storage_share` says
@@ -89,6 +93,11 @@ pub fn short_of_reserve(volume: u64, free: u64) -> Option<u64> {
     (free < pct(LOW_PERCENT)).then(|| pct(RESERVE_PERCENT) - free)
 }
 
+/// The free bytes a drive of `volume` bytes has once nothing is short ([`RESERVE_PERCENT`]).
+pub fn reserve(volume: u64) -> u64 {
+    volume / 100 * RESERVE_PERCENT
+}
+
 /// What a drive of `volume` bytes with `free` bytes free is short of [`LOW_PERCENT`] free.
 pub fn short_of_low(volume: u64, free: u64) -> u64 {
     (volume / 100 * LOW_PERCENT).saturating_sub(free)
@@ -98,6 +107,33 @@ pub fn short_of_low(volume: u64, free: u64) -> u64 {
 /// bytes: never less than `own / STORE_FLOOR_DIVISOR`.
 pub fn cap_making_room(charged: u64, short: u64, own: u64) -> u64 {
     charged.saturating_sub(short).max(own / STORE_FLOOR_DIVISOR)
+}
+
+/// The free bytes below which a drive has room for one compile at a time ([`compiles_on`]).
+const ONE_AT_A_TIME: u64 = 4 << 30;
+
+/// The free bytes each further compile at a time needs ([`compiles_on`]): what a large link and
+/// its incremental state write.
+const PER_COMPILE: u64 = 2 << 30;
+
+/// With this share of a drive free, in percent, it holds no compile back ([`compiles_on`]).
+const ALL_AT_PERCENT: u64 = 5;
+
+/// How many compiles that write to a drive of `volume` bytes with `free` bytes free may run at
+/// once on a machine of `cores` slots: one more for each [`PER_COMPILE`] above
+/// [`ONE_AT_A_TIME`], and always one, so that work goes on, if slowly, when nothing more can be
+/// freed. `None`: as many as there are slots. On a small drive both figures are less, so that no
+/// drive with 5% of it free holds a compile back.
+pub fn compiles_on(volume: u64, free: u64, cores: u32) -> Option<u32> {
+    if volume == 0 {
+        return None;
+    }
+    let cores = u64::from(cores.max(1));
+    let all = volume / 100 * ALL_AT_PERCENT;
+    let one = ONE_AT_A_TIME.min(all / 2);
+    let each = PER_COMPILE.min((all - one) / cores).max(1);
+    let n = 1 + free.saturating_sub(one) / each;
+    (n < cores).then(|| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// Superseded units holding less than this of a folder's budget `budget` in a workspace, and a
@@ -194,6 +230,8 @@ pub struct Workspace {
     pub dir: PathBuf,
     /// A pool slot (else a build dir).
     pub pool_slot: bool,
+    /// Not in the storage folder: a target dir elsewhere that mmrc built into.
+    pub outside: bool,
     pub bytes: u64,
 }
 
@@ -204,6 +242,8 @@ pub struct Measured {
     pub workspaces: Vec<Workspace>,
     pub build: u64,
     pub pools: u64,
+    /// The target dirs outside the folder.
+    pub outside: u64,
 }
 
 /// What a walk counts for a file.
@@ -268,6 +308,66 @@ fn still(r: &Read, mtime: SystemTime, now: SystemTime) -> bool {
         && now.duration_since(r.at).is_ok_and(|a| a < REWALK_EVERY)
 }
 
+/// One entry of a dir, as a measure reads it.
+pub struct Listed {
+    pub name: OsString,
+    pub is_dir: bool,
+    /// What a walk counts for it (nothing for a dir).
+    pub count: Count,
+}
+
+/// The entries of dir `d` with what [`count`] says of each, by one system call for all where
+/// there is one: two for each file take minutes on a busy drive with a million files. `None`
+/// where there is none, or it fails.
+fn list(d: &Path) -> Option<Vec<Listed>> {
+    let all = crate::sys::fs::list_counts(d)?;
+    let of = |e: crate::sys::fs::ListedFile| {
+        let links = u64::from(e.links).max(1);
+        Listed {
+            count: if e.is_dir {
+                Count::default()
+            } else {
+                Count {
+                    bytes: e.unshared.unwrap_or(e.allocated) / links,
+                    shared: links > 1 || e.unshared.is_some_and(|u| u < e.allocated),
+                }
+            },
+            name: e.name,
+            is_dir: e.is_dir,
+        }
+    };
+    Some(all.into_iter().map(of).collect())
+}
+
+/// The entries of dir `d`, each file counted by `sizer`.
+fn list_by(sizer: Sizer, d: &Path) -> Vec<Listed> {
+    // Tests count by other means.
+    if std::ptr::fn_addr_eq(sizer, count as Sizer)
+        && let Some(all) = list(d)
+    {
+        return all;
+    }
+    let mut all = Vec::new();
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        let count = if t.is_dir() {
+            Count::default()
+        } else {
+            // `DirEntry::metadata` does not follow a symlink.
+            match e.metadata() {
+                Ok(m) => sizer(&e.path(), &m),
+                Err(_) => continue,
+            }
+        };
+        all.push(Listed {
+            name: e.file_name(),
+            is_dir: t.is_dir(),
+            count,
+        });
+    }
+    all
+}
+
 /// The most threads a measure reads dirs on.
 const WALKERS: usize = 6;
 
@@ -284,15 +384,18 @@ struct Walk<'a> {
     sizer: Sizer,
     known: &'a HashMap<PathBuf, Read>,
     now: SystemTime,
+    /// See [`Sizes::stop_on`].
+    stop: &'a AtomicBool,
     found: Found,
 }
 
 impl<'a> Walk<'a> {
-    fn new(sizer: Sizer, known: &'a HashMap<PathBuf, Read>, now: SystemTime) -> Walk<'a> {
+    fn new(sizes: &'a Sizes, now: SystemTime) -> Walk<'a> {
         Walk {
-            sizer,
-            known,
+            sizer: sizes.sizer,
+            known: &sizes.dirs,
             now,
+            stop: &sizes.stop,
             found: Found::default(),
         }
     }
@@ -306,6 +409,9 @@ impl<'a> Walk<'a> {
     }
 
     fn dir(&mut self, d: &Path, m: &std::fs::Metadata) -> u64 {
+        if self.stop.load(Ordering::Relaxed) {
+            return 0;
+        }
         let now = self.now;
         self.found.seen.insert(d.to_path_buf());
         let mtime = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -316,18 +422,12 @@ impl<'a> Walk<'a> {
             None => {
                 self.found.read += 1;
                 let (mut files, mut shared, mut subdirs) = (0, false, Vec::new());
-                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-                    match e.file_type() {
-                        Ok(t) if t.is_dir() => subdirs.push(e.file_name()),
-                        // `DirEntry::metadata` does not follow a symlink.
-                        Ok(_) => {
-                            if let Ok(fm) = e.metadata() {
-                                let c = (self.sizer)(&e.path(), &fm);
-                                files += c.bytes;
-                                shared |= c.shared;
-                            }
-                        }
-                        Err(_) => {}
+                for e in list_by(self.sizer, d) {
+                    if e.is_dir {
+                        subdirs.push(e.name);
+                    } else {
+                        files += e.count.bytes;
+                        shared |= e.count.shared;
                     }
                 }
                 let subdirs: Arc<[OsString]> = subdirs.into();
@@ -368,6 +468,7 @@ pub struct Sizes {
     dirs: HashMap<PathBuf, Read>,
     seen: HashSet<PathBuf>,
     read: u64,
+    stop: Arc<AtomicBool>,
 }
 
 impl Default for Sizes {
@@ -384,7 +485,15 @@ impl Sizes {
             dirs: HashMap::new(),
             seen: HashSet::new(),
             read: 0,
+            stop: Arc::default(),
         }
+    }
+
+    /// A measure ends early, its figures worth nothing, once `stop` says so: a drive that fills
+    /// can't wait minutes for it. The dirs read until then hold for the next.
+    pub fn stop_on(mut self, stop: Arc<AtomicBool>) -> Sizes {
+        self.stop = stop;
+        self
     }
 
     /// Dirs read (not taken as last read) since the last [`Sizes::measure`] began.
@@ -394,7 +503,7 @@ impl Sizes {
 
     /// The bytes of `p` at `now`: a file's, or a dir's files' (following no link).
     pub fn bytes_of(&mut self, p: &Path, now: SystemTime) -> u64 {
-        let mut w = Walk::new(self.sizer, &self.dirs, now);
+        let mut w = Walk::new(self, now);
         let n = w.bytes_of(p);
         let found = w.found;
         self.take(found);
@@ -413,9 +522,9 @@ impl Sizes {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let threads = (cores / 2).clamp(1, WALKERS).min(ps.len().max(1));
         let next = AtomicUsize::new(0);
-        let (sizer, dirs) = (self.sizer, &self.dirs);
+        let sizes = &*self;
         let walk = || {
-            let mut w = Walk::new(sizer, dirs, now);
+            let mut w = Walk::new(sizes, now);
             let mut out = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -476,6 +585,16 @@ impl Sizes {
 
     /// Measure the build dirs and pools of storage folder `storage` at `now`, each file once.
     pub fn measure(&mut self, storage: &Path, now: SystemTime) -> Measured {
+        self.measure_with(storage, &[], now)
+    }
+
+    /// [`Sizes::measure`], and the target dirs `outside` it, none of them in another.
+    pub fn measure_with(
+        &mut self,
+        storage: &Path,
+        outside: &[PathBuf],
+        now: SystemTime,
+    ) -> Measured {
         self.seen.clear();
         self.read = 0;
         let mut m = Measured::default();
@@ -490,8 +609,20 @@ impl Sizes {
                 }
             }
         }
-        let paths: Vec<PathBuf> = all.iter().map(|(p, ..)| p.clone()).collect();
+        let paths: Vec<PathBuf> = (all.iter().map(|(p, ..)| p))
+            .chain(outside)
+            .cloned()
+            .collect();
         let bytes = self.bytes_of_all(&paths, now);
+        for (d, n) in outside.iter().zip(&bytes[all.len()..]) {
+            m.outside += n;
+            m.workspaces.push(Workspace {
+                dir: d.clone(),
+                pool_slot: false,
+                outside: true,
+                bytes: *n,
+            });
+        }
         for ((p, pool, below), n) in all.into_iter().zip(bytes) {
             *(if pool { &mut m.pools } else { &mut m.build }) += n;
             let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|md| md.is_dir());
@@ -499,9 +630,13 @@ impl Sizes {
                 m.workspaces.push(Workspace {
                     dir: p,
                     pool_slot: pool,
+                    outside: false,
                     bytes: n,
                 });
             }
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            return m;
         }
         let seen = std::mem::take(&mut self.seen);
         self.dirs.retain(|d, _| seen.contains(d));
@@ -597,6 +732,19 @@ impl Idle {
 /// See [`Idle::on_drive`].
 const SHORT_IDLE_DIVISOR: u32 = 6;
 
+/// How long a unit must be unused to go over budget, `keep` else, on a drive of `volume` bytes
+/// with `free` free: once it is nearly full ([`short_of_reserve`]), a quarter of that.
+pub fn unit_keep_on_drive(keep: Duration, volume: Option<u64>, free: Option<u64>) -> Duration {
+    let short = volume.zip(free).and_then(|(v, f)| short_of_reserve(v, f));
+    match short {
+        Some(_) => keep / SHORT_KEEP_DIVISOR,
+        None => keep,
+    }
+}
+
+/// See [`unit_keep_on_drive`].
+const SHORT_KEEP_DIVISOR: u32 = 4;
+
 /// The order of a pass over budget, as indexes into its candidates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Order {
@@ -611,9 +759,9 @@ pub struct Order {
 }
 
 /// Why a workspace whose checkout is gone is reclaimed.
-pub const WHY_GONE: &str = "over budget, worktree gone";
+pub const WHY_GONE: &str = "worktree gone";
 /// Why a workspace not built for long is reclaimed.
-pub const WHY_STALE: &str = "over budget, idle";
+pub const WHY_STALE: &str = "idle";
 /// Why a workspace is reclaimed as the last resort.
 pub const WHY_LAST: &str = "over budget";
 
@@ -791,6 +939,33 @@ mod tests {
         assert_eq!(cap_making_room(50, 290, 400), 100);
     }
 
+    /// A drive that fills takes ever fewer compiles at once, down to one, never none; one with
+    /// 5% of it free takes all the machine can run, however small it is.
+    #[test]
+    fn a_filling_drive_takes_fewer_compiles_at_once() {
+        let tb = 1000 * GIB;
+        assert_eq!(compiles_on(tb, 100 * GIB, 16), None);
+        assert_eq!(compiles_on(tb, 34 * GIB, 16), None);
+        assert_eq!(compiles_on(tb, 33 * GIB, 16), Some(15));
+        assert_eq!(compiles_on(tb, 10 * GIB, 16), Some(4));
+        assert_eq!(compiles_on(tb, 4 * GIB, 16), Some(1));
+        assert_eq!(compiles_on(tb, 0, 16), Some(1));
+        for volume in [20 * GIB, 250 * GIB, tb, 8 * tb] {
+            for cores in [1, 2, 8, 64, 200] {
+                let mut last = 1;
+                assert_eq!(compiles_on(volume, volume / 20 + cores, cores as u32), None);
+                for free in (0..volume / 10).step_by((volume / 500) as usize) {
+                    let n = compiles_on(volume, free, cores as u32).unwrap_or(cores as u32);
+                    assert!((last..=cores as u32).contains(&n), "{volume} {free} {n}");
+                    last = n;
+                }
+            }
+        }
+        // A machine of one core compiles one at a time anyway; a drive of unknown size.
+        assert_eq!(compiles_on(tb, 0, 1), None);
+        assert_eq!(compiles_on(0, 0, 8), None);
+    }
+
     #[test]
     fn store_cap_is_what_the_rest_leaves() {
         // Above its own cap when the rest leaves more.
@@ -852,8 +1027,14 @@ mod tests {
         file("pools/9e/slot-0.lock", 0);
         file("store/blobs/z", 1000);
         let mut sizes = Sizes::with(by_len);
+        // A target dir elsewhere counts apart, as a workspace of its own.
+        let elsewhere = s.join("elsewhere/target");
+        file("elsewhere/target/debug/z", 30);
+        let m = sizes.measure_with(s, std::slice::from_ref(&elsewhere), SystemTime::now());
+        assert_eq!((m.build, m.pools, m.outside), (123, 20, 30));
+        assert!((m.workspaces.iter()).any(|w| w.outside && w.dir == elsewhere && w.bytes == 30));
         let m = sizes.measure(s, SystemTime::now());
-        assert_eq!((m.build, m.pools), (123, 20));
+        assert_eq!((m.build, m.pools, m.outside), (123, 20, 0));
         // Its last build: the newest dir down to a package's.
         let pkg = s.join("build/ab/0123/debug/build/a");
         let t = std::fs::symlink_metadata(&pkg).unwrap().modified().unwrap();
@@ -964,6 +1145,42 @@ mod tests {
             "the clock went back"
         );
         assert!(!still(&r(read, true), t, read + s(60)), "shared blocks");
+    }
+
+    /// A dir listed by one call has the entries and counts it has file by file: files of
+    /// several sizes, a clone, a hard link, a symlink, a dir, a name that is not ASCII, and more
+    /// of them than one reply holds.
+    #[test]
+    fn a_dir_listed_at_once_counts_as_file_by_file() {
+        let td = tempfile::tempdir().unwrap();
+        let d = td.path().join("d");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for n in 0..3000 {
+            let name = format!("a-file-with-a-long-enough-name-{n}-\u{e9}.rlib");
+            std::fs::write(d.join(name), vec![1u8; n * 7]).unwrap();
+        }
+        std::fs::write(d.join("empty"), "").unwrap();
+        std::fs::write(d.join("big"), vec![1u8; 1 << 20]).unwrap();
+        let _ = crate::fsutil::clone_file_raw(&d.join("big"), &d.join("clone"));
+        std::fs::hard_link(d.join("empty"), d.join("linked")).unwrap();
+        std::fs::write(td.path().join("outside"), vec![1u8; 9000]).unwrap();
+        std::fs::hard_link(td.path().join("outside"), d.join("also-outside")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("big", d.join("link")).unwrap();
+        let at_once = list(&d);
+        assert_eq!(at_once.is_some(), cfg!(target_os = "macos"));
+        let Some(at_once) = at_once else {
+            return;
+        };
+        let by_file: Sizer = |p, m| count(p, m);
+        let sorted = |v: Vec<Listed>| {
+            let mut v: Vec<(OsString, bool, Count)> =
+                v.into_iter().map(|e| (e.name, e.is_dir, e.count)).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        assert_eq!(sorted(at_once), sorted(list_by(by_file, &d)));
+        assert!(list(&td.path().join("none")).is_none());
     }
 
     /// A build dir's clone of a store blob counts nothing while the blob lives; once the blob

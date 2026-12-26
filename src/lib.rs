@@ -10,6 +10,7 @@ pub mod args;
 pub mod away;
 pub mod bitscan;
 pub mod bounded;
+pub mod buildtools;
 pub mod cachekey;
 pub mod cargo_config;
 pub mod choices;
@@ -59,6 +60,8 @@ pub mod toolchain;
 pub mod trampoline;
 pub mod uninstall;
 pub mod variants;
+#[cfg(test)]
+mod wire;
 pub mod wrapper;
 
 /// A BLAKE3 digest.
@@ -111,7 +114,7 @@ pub fn build_checkout() -> Option<&'static std::path::Path> {
     BUILD_INFO.get().map(|b| std::path::Path::new(b.checkout))
 }
 
-/// A hash of the sources that define what this build sends and stores (`build.rs`): two
+/// A hash of what in the sources defines what this build sends and stores (`src/wire.rs`): two
 /// builds with the same protocols and a different wire can't talk. Sent in every hello.
 pub const WIRE: &str = env!("BUILD_WIRE");
 

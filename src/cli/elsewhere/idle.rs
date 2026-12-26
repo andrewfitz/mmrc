@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::choices::{Choice, Choices};
-use crate::offload::{Kind, Known, Mode, Notes, Outcome, Wish};
+use crate::offload::{Kind, Known, Mode, Notes, Outcome, There, Wish};
 use crate::remote::proto::Back;
 
 /// How long the daemon may take to say where: it only looks at what it knows.
@@ -38,6 +38,15 @@ const STAY: &[&str] = &[
     "--debugger",
     "--tracer",
 ];
+
+/// Whether a command with cargo's arguments `own` has a result for this machine ([`STAY`]).
+pub(super) fn stays_here(own: &[OsString]) -> bool {
+    let is = |a: &OsString, n: &str| {
+        let rest = a.to_str().and_then(|a| a.strip_prefix(n));
+        rest.is_some_and(|r| r.is_empty() || r.starts_with('='))
+    };
+    own.iter().any(|a| STAY.iter().any(|n| is(a, n)))
+}
 
 /// What a test run is told that is for this machine's files.
 fn for_files_here(name: &str) -> bool {
@@ -316,6 +325,7 @@ pub(super) fn run(args: &[OsString], plain: bool) -> Option<i32> {
         copy: idle.copy.clone(),
         host: idle.job.host.clone(),
         dirs: vec![idle.job.dir.clone(), idle.root.clone()],
+        not: Notes::load(&idle.state).kept_off(&idle.known, crate::offload::now()),
     };
     let socket = crate::config::paths().socket;
     let to = match crate::protocol::control(&socket, Control::Room(wish), ASK) {
@@ -329,7 +339,7 @@ pub(super) fn run(args: &[OsString], plain: bool) -> Option<i32> {
                 Stays::All(why) => (Outcome::Unfit, why),
                 Stays::Now(why) => (Outcome::Stayed, why),
             };
-            Notes::note(&idle.state, &idle.known, what, &why);
+            Notes::note(&idle.state, &idle.known, what, There::default(), &why);
             let _ = crate::protocol::control(&socket, Control::Unroom(to), ASK);
             return None;
         }
@@ -364,11 +374,7 @@ impl Idle {
             _ => return None,
         };
         let own = crate::fetch::own(&args);
-        let is = |a: &OsString, n: &str| {
-            let rest = a.to_str().and_then(|a| a.strip_prefix(n));
-            rest.is_some_and(|r| r.is_empty() || r.starts_with('='))
-        };
-        if own.iter().any(|a| STAY.iter().any(|n| is(a, n))) {
+        if stays_here(own) {
             return None;
         }
         if kind == Kind::Tests
@@ -565,8 +571,12 @@ impl Idle {
         let to = &r.to;
         eprintln!("mmrc: on {to}: no slot is free here");
         let mut said = Said::default();
-        let end = ask(r, false, &mut |b| said.look(b));
-        let note = |what, why: &str| Notes::note(&self.state, &self.known, what, why);
+        let end = ask(r, false, &mut |b, err| said.look(b, err));
+        let there = There {
+            machine: to,
+            ..There::default()
+        };
+        let note = |what, why: &str| Notes::note(&self.state, &self.known, what, there, why);
         match end {
             RunEnd::Exit(0) => {
                 note(Outcome::Fine, "");
@@ -576,17 +586,22 @@ impl Idle {
             RunEnd::Exit(CLOSED) => Some(CLOSED),
             RunEnd::Exit(code) => {
                 let no_compile = said.no_compile;
-                if no_compile && Notes::load(&self.state).trusts(&self.known) {
+                let missing = Missing::on(to, &said.end());
+                // A library to link that is only here is no error of the sources.
+                if no_compile && !missing.sure && Notes::load(&self.state).trusts(&self.known) {
                     return Some(code);
                 }
                 eprintln!("mmrc: it failed on {to}: running it here to be sure");
                 let here = self.job.run_here();
                 if here == 0 {
-                    eprintln!("mmrc: it works here and not on {to}: it stays here for a day");
-                    note(
-                        Outcome::OnlyThere,
-                        &format!("it failed on {to} and not here"),
-                    );
+                    eprintln!("mmrc: it works here and not on {to}: {}", missing.said(to));
+                    let there = There {
+                        machine: to,
+                        lacks: &missing.what,
+                        sure: missing.sure,
+                    };
+                    let why = format!("it failed on {to} and not here");
+                    Notes::note(&self.state, &self.known, Outcome::OnlyThere, there, &why);
                 } else if no_compile {
                     note(Outcome::SameError, "");
                 }
@@ -610,6 +625,11 @@ impl Idle {
                 note(Outcome::OnlyThere, &format!("{to}: {why}"));
                 None
             }
+            // It says nothing about the command.
+            RunEnd::Unread(why) => {
+                eprintln!("mmrc: not there ({why}): running it here");
+                None
+            }
             RunEnd::Lost(why) => {
                 eprintln!("mmrc: lost {why}: running it here");
                 None
@@ -618,6 +638,71 @@ impl Idle {
     }
 }
 
+/// What the machine a command failed on lacks of the tools and libraries builds need.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Missing {
+    what: Vec<&'static str>,
+    /// The command itself said so. Else it is what this machine has and that one has not.
+    sure: bool,
+}
+
+impl Missing {
+    /// Compare machine `to` with this one, for a command that ended with `output` there and
+    /// works here.
+    fn on(to: &str, output: &str) -> Missing {
+        use crate::farm::{FarmControl, FarmControlReply, book::Link};
+        let socket = crate::config::paths().socket;
+        let asked = crate::protocol::control(&socket, Control::Farm(FarmControl::View), ASK);
+        let Ok(ControlReply::Farm(FarmControlReply::View(v))) = asked else {
+            return Missing::default();
+        };
+        let of = |r: &crate::farm::book::Row| r.summary.tools.as_deref().cloned();
+        let mine = (v.rows.iter()).find(|r| r.link == Link::Me).and_then(of);
+        let theirs = (v.rows.iter())
+            .find(|r| r.link != Link::Me && r.name == to)
+            .and_then(of);
+        match (mine, theirs) {
+            (Some(mine), Some(theirs)) => Missing::between(&mine, &theirs, output),
+            _ => Missing::default(),
+        }
+    }
+
+    fn between(
+        mine: &crate::buildtools::Tools,
+        theirs: &crate::buildtools::Tools,
+        output: &str,
+    ) -> Missing {
+        let mut what = crate::buildtools::named(output);
+        what.retain(|n| !theirs.has(n));
+        if !what.is_empty() {
+            return Missing { what, sure: true };
+        }
+        Missing {
+            what: crate::buildtools::lacking(mine, theirs),
+            sure: false,
+        }
+    }
+
+    /// What it means for the command, machine `to` being the one.
+    fn said(&self, to: &str) -> String {
+        let what = self.what.join(", ");
+        match (self.sure, what.is_empty()) {
+            (_, true) => "it stays off that machine for a day".into(),
+            (true, _) => format!(
+                "{to} is missing {what}: it stays off that machine until that is there (`mmrc \
+                 farm status` says how)"
+            ),
+            (false, _) => format!(
+                "it stays off that machine for a day, or until something it is missing is there: \
+                 {what}"
+            ),
+        }
+    }
+}
+
+/// The most that is kept of what a command said, from its end: what broke a build comes last.
+const SAID_MOST: usize = 256 << 10;
+
 /// What the command said there.
 #[derive(Default)]
 struct Said {
@@ -625,18 +710,33 @@ struct Said {
     no_compile: bool,
     /// The end of what came last: a word may come in two pieces.
     tail: Vec<u8>,
+    /// The end of its stdout and of its stderr: a test's own words are on the first.
+    all: [Vec<u8>; 2],
 }
 
 impl Said {
-    fn look(&mut self, piece: &[u8]) {
+    fn look(&mut self, piece: &[u8], stderr: bool) {
         const WORDS: &[u8] = b"could not compile";
-        if self.no_compile {
+        let all = &mut self.all[usize::from(stderr)];
+        all.extend_from_slice(piece);
+        if all.len() > 2 * SAID_MOST {
+            all.drain(..all.len() - SAID_MOST);
+        }
+        if self.no_compile || !stderr {
             return;
         }
         self.tail.extend_from_slice(piece);
         self.no_compile = self.tail.windows(WORDS.len()).any(|w| w == WORDS);
         let keep = self.tail.len().saturating_sub(WORDS.len());
         self.tail.drain(..keep);
+    }
+
+    /// The end of what it said.
+    fn end(&self) -> String {
+        let of = |all: &Vec<u8>| {
+            String::from_utf8_lossy(&all[all.len().saturating_sub(SAID_MOST)..]).into_owned()
+        };
+        format!("{}\n{}", of(&self.all[0]), of(&self.all[1]))
     }
 }
 
@@ -756,15 +856,46 @@ mod tests {
     }
 
     #[test]
+    fn what_a_failed_command_lacked_is_named() {
+        let tools = |have: &[&str]| crate::buildtools::Tools {
+            have: have.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        let mine = tools(&["cmake", "pkg-config", "ffmpeg"]);
+        let mut s = Said::default();
+        s.look(b"The system library `libavcodec` required by crate ", true);
+        s.look(b"`ffmpeg-sys-next` was not found.\n", true);
+        let of = |theirs: &[&str]| Missing::between(&mine, &tools(theirs), &s.end());
+        let m = of(&["cmake"]);
+        assert_eq!((m.what.as_slice(), m.sure), (&["ffmpeg"][..], true));
+        assert!(m.said("mini").contains("mini is missing ffmpeg: "));
+        // It has what the command names: what else it lacks may be why.
+        let m = of(&["ffmpeg"]);
+        assert_eq!((m.what.len(), m.sure), (2, false));
+        assert!(m.said("mini").contains("cmake, pkg-config"), "{m:?}");
+        let m = of(&["ffmpeg", "cmake", "pkg-config"]);
+        assert_eq!(m, Missing::default());
+        assert!(m.said("mini").ends_with("for a day"));
+
+        let mut s = Said::default();
+        for _ in 0..9 {
+            s.look(&vec![b'x'; SAID_MOST / 2], false);
+        }
+        s.look(b"the end", false);
+        assert!(s.end().len() == SAID_MOST + 1 && s.end().trim_end().ends_with("the end"));
+    }
+
+    #[test]
     fn a_compile_error_is_seen_in_pieces() {
         let mut s = Said::default();
         for p in ["error: could no", "t comp", "ile `app` (lib)"] {
             assert!(!s.no_compile);
-            s.look(p.as_bytes());
+            s.look(p.as_bytes(), true);
         }
         assert!(s.no_compile);
         let mut s = Said::default();
-        s.look(b"test a ... FAILED\nerror: test failed\n");
+        s.look(b"test a ... FAILED\nerror: test failed\n", true);
+        s.look(b"it says: could not compile\n", false);
         assert!(!s.no_compile);
     }
 }

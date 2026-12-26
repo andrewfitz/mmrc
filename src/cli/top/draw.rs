@@ -420,7 +420,7 @@ fn machine_cells(
         },
         figure(!stub, &|| {
             let text = s.slots_text();
-            let st = if s.slots_in_use == 0 && s.moving_files() == 0 {
+            let st = if s.slots_in_use == 0 {
                 DIM
             } else {
                 Style::new()
@@ -1633,6 +1633,11 @@ fn mark(p: &crate::farm::Problem) -> (&'static str, Option<Color>) {
     }
 }
 
+/// Whether `p` is the notice on what a machine is missing ([`crate::buildtools`]).
+fn asks(p: &crate::farm::Problem) -> bool {
+    p.code == crate::buildtools::MISSING
+}
+
 /// The problems of `rows` as they are now, those that stop a machine's work first, else in the
 /// table's order: the machine, the problem and its fix on one line when they fit, else both
 /// wrapped, the fix on lines of its own. A machine that several can't reach is said once.
@@ -1640,8 +1645,9 @@ fn problem_lines(rows: &[&Row], names: &Names, pal: Pal, w: usize) -> Vec<Vec<Li
     let mut all: Vec<(String, &crate::farm::Problem)> = Vec::new();
     let mut away: Vec<&str> = Vec::new();
     for r in rows {
-        // What is only worth knowing is in the machine's detail.
-        for p in r.summary.problems.iter().filter(|p| !p.is_notice()) {
+        // What is only worth knowing is in the machine's detail, but for what waits for a yes.
+        let shown = |p: &&crate::farm::Problem| !p.is_notice() || asks(p);
+        for p in r.summary.problems.iter().filter(shown) {
             if p.code == crate::farm::book::UNREACHABLE
                 && let Some((peer, _)) = p.text.split_once(": ")
                 && peer.starts_with("peer ")
@@ -1654,7 +1660,7 @@ fn problem_lines(rows: &[&Row], names: &Names, pal: Pal, w: usize) -> Vec<Vec<Li
             all.push((names.row(r), p));
         }
     }
-    all.sort_by_key(|(_, p)| !severe(&p.code));
+    all.sort_by_key(|(_, p)| (p.is_notice(), !severe(&p.code)));
     let mw = 20.min(w / 5);
     let lead = 4 + mw + 1;
     let tw = w.saturating_sub(lead).max(8);
@@ -1662,7 +1668,10 @@ fn problem_lines(rows: &[&Row], names: &Names, pal: Pal, w: usize) -> Vec<Vec<Li
     for (m, p) in all {
         let (sym, col) = mark(p);
         let text = names.text(&p.text);
-        let fix = clean(&p.fix);
+        let fix = match crate::buildtools::offered(p).is_empty() {
+            true => clean(&p.fix),
+            false => "Install? Press i".to_string(),
+        };
         let mut first = vec![
             Span::raw("  "),
             Span::styled(sym, pal.fg_opt(col)),
@@ -1987,6 +1996,7 @@ fn help_lines(words: bool, pal: Pal) -> Vec<Line<'static>> {
             "pick a job it runs for another machine, cancel it*",
         ),
         key("t  r", "clean up its storage now, read its config again"),
+        key("i", "install what it is missing for your commands*"),
         key(
             "R  C  u",
             "restart its daemon*, clear its cache*, upgrade it*",
@@ -2175,6 +2185,13 @@ pub(super) fn draw(app: &App, f: &mut Frame) {
     // The problems: whole ones, as many as fit (of the first, what fits).
     if prob_h > 0 {
         let n = problems.len();
+        let own = selected.map(super::row_key).filter(|_| detail);
+        // The notices come last, and are no problems.
+        let notes = (app.ordered(false).iter())
+            .filter(|r| Some(super::row_key(r)) != own)
+            .flat_map(|r| &r.summary.problems)
+            .filter(|p| asks(p))
+            .count();
         let mut room = prob_h - 1;
         let mut shown: Vec<Line<'static>> = Vec::new();
         let mut count = 0;
@@ -2187,13 +2204,19 @@ pub(super) fn draw(app: &App, f: &mut Frame) {
             shown.extend(p.into_iter().take(take));
             count += 1;
         }
-        let mut t = vec![
-            Span::styled(
-                "Problems",
-                pal.fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" {n}"), DIM),
-        ];
+        let mut t = match n.saturating_sub(notes) {
+            0 => vec![
+                Span::styled("Missing", Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" {n}"), DIM),
+            ],
+            real => vec![
+                Span::styled(
+                    "Problems",
+                    pal.fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {real}"), DIM),
+            ],
+        };
         if detail {
             t.push(Span::styled(" on other machines", DIM));
         }

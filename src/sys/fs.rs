@@ -517,6 +517,119 @@ pub fn stat_of(path: &Path, m: &std::fs::Metadata) -> io::Result<Stat> {
     }
 }
 
+/// An entry of a dir as [`list_counts`] tells it.
+#[derive(Debug)]
+pub struct ListedFile {
+    pub name: std::ffi::OsString,
+    pub is_dir: bool,
+    pub links: u32,
+    pub allocated: u64,
+    /// The bytes of its blocks no clone shares (a regular file's, on a file system that knows).
+    pub unshared: Option<u64>,
+}
+
+/// The entries of dir `d` with their sizes, read together (`getattrlistbulk`). `None` where
+/// that can't be done.
+#[cfg(target_os = "macos")]
+pub fn list_counts(d: &Path) -> Option<Vec<ListedFile>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    const RETURNED_ATTRS: u32 = 0x8000_0000;
+    const NAME: u32 = 0x1;
+    const OBJTYPE: u32 = 0x8;
+    const FILE_LINKCOUNT: u32 = 0x1;
+    const FILE_ALLOCSIZE: u32 = 0x4;
+    const PRIVATESIZE: u32 = 0x8;
+    const ATTR_CMN_EXTENDED: u64 = 0x20;
+    const VREG: u32 = 1;
+    const VDIR: u32 = 2;
+    let dir = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(d)
+        .ok()?;
+    let mut req = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: RETURNED_ATTRS | NAME | OBJTYPE,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: FILE_LINKCOUNT | FILE_ALLOCSIZE,
+        forkattr: PRIVATESIZE,
+    };
+    let u32_at = |b: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    };
+    let u64_at = |b: &[u8], at: usize| -> Option<u64> {
+        let n = i64::from_ne_bytes(b.get(at..at + 8)?.try_into().ok()?);
+        u64::try_from(n).ok()
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut out = Vec::new();
+    loop {
+        // SAFETY: the descriptor is open; the call writes at most `buf.len()` bytes to `buf`.
+        let n = unsafe {
+            libc::getattrlistbulk(
+                dir.as_raw_fd(),
+                (&mut req as *mut libc::attrlist).cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                ATTR_CMN_EXTENDED,
+            )
+        };
+        if n < 0 {
+            return None;
+        }
+        if n == 0 {
+            return Some(out);
+        }
+        let mut rest = &buf[..];
+        for _ in 0..n {
+            // An entry: its length, the attributes returned (five sets of bits), then those, in
+            // the order of their bits; the name where its reference points.
+            let len = u32_at(rest, 0)? as usize;
+            let (e, more) = rest.split_at_checked(len)?;
+            rest = more;
+            let common = u32_at(e, 4)?;
+            let (file, fork) = (u32_at(e, 16)?, u32_at(e, 20)?);
+            if common & (NAME | OBJTYPE) != NAME | OBJTYPE {
+                return None;
+            }
+            let start = 24 + usize::try_from(u32_at(e, 24)?).ok()?;
+            let long = usize::try_from(u32_at(e, 28)?).ok()?;
+            let name = e.get(start..start + long.checked_sub(1)?)?.to_vec();
+            let kind = u32_at(e, 32)?;
+            let mut at = 36;
+            let (mut links, mut allocated, mut unshared) = (1, 0, None);
+            if file & FILE_LINKCOUNT != 0 {
+                links = u32_at(e, at)?;
+                at += 4;
+            }
+            if file & FILE_ALLOCSIZE != 0 {
+                allocated = u64_at(e, at)?;
+                at += 8;
+            }
+            if fork & PRIVATESIZE != 0 && kind == VREG {
+                unshared = u64_at(e, at);
+            }
+            out.push(ListedFile {
+                name: std::ffi::OsString::from_vec(name),
+                is_dir: kind == VDIR,
+                links,
+                allocated,
+                unshared,
+            });
+        }
+    }
+}
+
+/// The entries of dir `d` with their sizes, read together: macOS alone can.
+#[cfg(not(target_os = "macos"))]
+pub fn list_counts(_: &Path) -> Option<Vec<ListedFile>> {
+    None
+}
+
 /// [`Stat`] of an open file.
 pub fn fstat(f: &std::fs::File) -> io::Result<Stat> {
     #[cfg(unix)]

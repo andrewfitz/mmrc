@@ -354,12 +354,84 @@ pub enum Looked {
     Miss { store: bool },
 }
 
-/// `ScriptLookup`: [`lookup`], answered `ScriptHit` or `ScriptMiss`.
-pub(crate) fn lookup_run(st: &State, conn: Conn, r: ScriptRun, again: bool) -> anyhow::Result<()> {
+/// How many runs of a script at once are enough: a run is served once two agree ([`ingest`]).
+const ENOUGH: usize = 2;
+
+/// Once this many runs of a script ended and none can be served, more don't help: every
+/// other one runs.
+const NO_HELP: usize = 4;
+
+/// How long what is known of a script's runs is kept after it was last asked for.
+const TURNS_KEPT: Duration = Duration::from_secs(600);
+
+/// A process: its pid and when it started.
+type Who = (crate::sys::Pid, Option<u64>);
+
+/// Who runs the scripts that have no stored run yet: of many builds that start the same script
+/// at once (after its result was dropped, or in a row of new checkouts) [`ENOUGH`] run it, and
+/// the others are served what those give.
+#[derive(Debug, Default)]
+pub struct Turns(Mutex<HashMap<Digest, Turn>>);
+
+#[derive(Debug)]
+struct Turn {
+    /// The processes that run it, or wait for a slot to.
+    runs: Vec<Who>,
+    /// How many of them ended so far.
+    ended: usize,
+    asked: Instant,
+}
+
+impl Turns {
+    /// Whether `who` is to run the script keyed `key`: else enough others do now. `alive`
+    /// tells whether a process still runs.
+    fn take(&self, key: &Digest, who: Who, alive: &dyn Fn(Who) -> bool) -> bool {
+        let now = Instant::now();
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|k, t| k == key || now.saturating_duration_since(t.asked) < TURNS_KEPT);
+        let t = g.entry(*key).or_insert_with(|| Turn {
+            runs: Vec::new(),
+            ended: 0,
+            asked: now,
+        });
+        t.asked = now;
+        let before = t.runs.len();
+        t.runs.retain(|&w| w == who || alive(w));
+        t.ended += before - t.runs.len();
+        if t.runs.contains(&who) {
+            return true;
+        }
+        let run = t.runs.len() < ENOUGH || t.ended >= NO_HELP;
+        if run {
+            t.runs.push(who);
+        }
+        run
+    }
+}
+
+/// `ScriptLookup` from `peer`: [`lookup`], answered `ScriptHit` or `ScriptMiss`.
+pub(crate) fn lookup_run(
+    st: &State,
+    conn: Conn,
+    peer: Option<crate::daemon::procwatch::Peer>,
+    r: ScriptRun,
+    again: bool,
+) -> anyhow::Result<()> {
     let progress = || conn.progress();
-    let reply = match look(st, &r, again, &progress) {
+    let (looked, key) = look(st, &r, again, &progress);
+    let reply = match looked {
         Looked::Hit { stdout, .. } => ServerMsg::ScriptHit { stdout },
-        Looked::Miss { store } => ServerMsg::ScriptMiss { store },
+        Looked::Miss { store } => {
+            let who = peer
+                .filter(|p| store && p.pid > 1)
+                .map(|p| (p.pid, p.start));
+            let runs = |(pid, start)| {
+                let now = crate::daemon::procwatch::start_time(pid);
+                now.is_some() && now == start
+            };
+            let wait = (who.zip(key)).is_some_and(|(w, k)| !st.script_turns.take(&k, w, &runs));
+            ServerMsg::ScriptMiss { store, wait }
+        }
     };
     conn.send_final(&reply)?;
     Ok(())
@@ -368,16 +440,23 @@ pub(crate) fn lookup_run(st: &State, conn: Conn, r: ScriptRun, again: bool) -> a
 /// Restore a stored run of `r` into its `OUT_DIR` (from this machine's store, else a peer's),
 /// calling `progress` as it goes.
 pub fn lookup(st: &State, r: &ScriptRun, progress: &dyn Fn()) -> Looked {
-    look(st, r, false, progress)
+    look(st, r, false, progress).0
 }
 
 /// [`lookup`]; `again`: a run asked for before, which another's result may answer by now, as
-/// [`ClientMsg::ScriptLookup`](crate::protocol::ClientMsg::ScriptLookup) says.
-fn look(st: &State, r: &ScriptRun, again: bool, progress: &dyn Fn()) -> Looked {
+/// [`ClientMsg::ScriptLookup`](crate::protocol::ClientMsg::ScriptLookup) says. With the run's
+/// pre-key, if it has one.
+fn look(st: &State, r: &ScriptRun, again: bool, progress: &dyn Fn()) -> (Looked, Option<Digest>) {
     let since = Instant::now();
     let Some(run) = keyed(st, r, false) else {
-        return Looked::Miss { store: false };
+        return (Looked::Miss { store: false }, None);
     };
+    let looked = look_for(st, &run, since, again, progress);
+    (looked, Some(run.prekey))
+}
+
+/// [`look`] for the keyed `run`, asked for at `since`.
+fn look_for(st: &State, run: &Run<'_>, since: Instant, again: bool, progress: &dyn Fn()) -> Looked {
     progress();
     let miss = |store: bool| {
         if !again {
@@ -385,7 +464,7 @@ fn look(st: &State, r: &ScriptRun, again: bool, progress: &dyn Fn()) -> Looked {
         }
         Looked::Miss { store }
     };
-    let (entry, remote) = match find(st, &run, !again) {
+    let (entry, remote) = match find(st, run, !again) {
         Found::Entry(e, remote) => (*e, remote),
         Found::Refused => return miss(false),
         Found::None => return miss(true),
@@ -394,7 +473,7 @@ fn look(st: &State, r: &ScriptRun, again: bool, progress: &dyn Fn()) -> Looked {
     let Some(meta) = scripts::decode_meta(&entry.stderr) else {
         return miss(true);
     };
-    if let Err(e) = restore(st, &run, &entry, &meta, progress) {
+    if let Err(e) = restore(st, run, &entry, &meta, progress) {
         crate::log::limited("script_restore", |n| {
             tracing::warn!(
                 "restoring the build script run of {}: {e}{}",
@@ -1007,6 +1086,30 @@ mod tests {
 
     /// A stored text whose bytes are not what they were (a power cut leaves the size alone) is
     /// not restored.
+    /// Of many that start one script at once two run it; once one of them ends unserved another
+    /// goes, and after a few that gave nothing to serve nobody waits.
+    #[test]
+    fn two_runs_of_a_script_are_enough() {
+        let turns = Turns::default();
+        let (a, b) = ([1; 32], [2; 32]);
+        let who = |n: i32| (n as crate::sys::Pid, Some(7));
+        let gone = std::cell::RefCell::new(Vec::new());
+        let alive = |w: Who| !gone.borrow().contains(&w);
+        let take = |k: &Digest, n: i32| turns.take(k, who(n), &alive);
+        assert!(take(&a, 10) && take(&a, 11));
+        assert!(!take(&a, 12));
+        assert!(take(&b, 12), "another script");
+        assert!(take(&a, 10), "it has its turn");
+        gone.borrow_mut().push(who(10));
+        assert!(take(&a, 12));
+        assert!(!take(&a, 13));
+        gone.borrow_mut().extend([who(11), who(12)]);
+        assert!(take(&a, 13) && take(&a, 14));
+        assert!(!take(&a, 15));
+        gone.borrow_mut().push(who(13));
+        assert!((15..30).all(|n| take(&a, n)), "they give nothing to serve");
+    }
+
     #[test]
     fn a_corrupt_text_output_is_not_restored() {
         let td = tempfile::tempdir().unwrap();

@@ -187,7 +187,8 @@ leaves (see [Uninstall](#uninstall)).
     [cache-first](#fast-edits-with-cache-first)).
   - an `include` of `mmrc-include.toml` beside it, which includes `<state dir>/cargo-jobs.toml`,
     where the daemon keeps `build.jobs` at this machine's slots plus the serve slots of the
-    peers it sends to and a third more of those, so one build can keep the farm full. A `jobs`
+    peers it sends to and a third more of those, so one build can keep the farm full. While
+    several builds run, one that starts gets fewer, down to half this machine's slots. A `jobs`
     you set yourself wins. Cargo reads includes from 1.94 on; an older one (a pinned toolchain)
     ignores them and runs as many jobs as this machine has cores.
 - **The cargo shim**: `~/.mmrc/bin/cargo`, a link to mmrc, put first on `PATH` by a marked
@@ -487,7 +488,9 @@ mmrc offload off                          # every command runs here
 MMRC_OFFLOAD=off cargo check              # one command
 ```
 
-A command that fails there runs here as well, and the result here counts. Choose `tests` only for
+A command that fails there runs here as well, and the result here counts. If the other machine
+lacks a tool or library the build needs, mmrc says which and offers to
+[install it there](docs/manual.md#missing-on-another-machine). Choose `tests` only for
 tests that need nothing of this machine, such as a local database or files outside the checkout.
 [The manual](docs/manual.md#mmrc-offload) lists what always stays.
 
@@ -572,19 +575,27 @@ mmrc setup --storage /mnt/big-disk --build-dir   # and cargo's intermediate file
 - **The store** keeps the most recently used entries within `cache_size_gb`, by default
   `min(max(10% of the volume, 50 GiB), 25% of the volume)`. Below `min_free_bytes` (10 GiB)
   free it shrinks and stores nothing new.
-- **With a storage folder**, its store, pools and build dirs share one budget:
+- **Older builds go by themselves** from the storage folder and from every target dir mmrc built
+  in, wherever it is: a cached result or a unit as soon as a newer build takes its place, a
+  unit no build used for a day, a build dir
+  not built for a week, a target dir an hour after its worktree was deleted. On a nearly full
+  drive, sooner. Building again compiles nothing it would have found done.
+- **With a storage folder**, its store, pools and build dirs, and the target dirs mmrc built in
+  elsewhere on its drive, share one budget:
   `min(storage_share of the drive, what they hold + free - 15% of the drive)`, at least 5% of
   the drive; `storage_share` is 50% unless set (5 to 95). The store's part never goes above
   `cache_size_gb` when that is set.
   Over it, mmrc frees the cheapest bytes first: build dirs of deleted worktrees, then those not
-  built for a day, then superseded units, then the store's coldest entries, and last build dirs
-  idle an hour. A running build is never touched.
+  built for a day, then superseded units, then the store's coldest entries, then build dirs
+  idle an hour, and last units no recent build used. A running build is never touched.
 - **The daily tidy pass** removes target dirs whose worktree is gone (after a day idle), any
-  target dir idle 30 days, superseded units unused for 7 days, and toolchains mmrc installed
+  target dir idle 30 days, superseded units unused for a day, and toolchains mmrc installed
   itself after 30 days unused (yours never). A build mmrc had no part in counts as use, and a
   dir that held your own files before cargo built in it is never removed.
-- **Under disk pressure** (free space below max(20 GiB, 5%)), the janitor reclaims target dirs
-  mmrc has built in that have been idle 3 days, or a day if their worktree is gone.
+- **Builds don't fill the drive**: with less than 10% of it free, mmrc reclaims target dirs it has
+  built in that have been idle a day, with less than 5% those idle an hour. While that is not
+  enough, fewer compiles that write there run at once, down to one: builds go on, only slower,
+  and `mmrc status` says so.
 - **A storage drive that is unplugged or hangs** holds up no build: compiles that need it run
   uncached until it answers again.
 
@@ -674,7 +685,8 @@ cargo install --locked mmrc        # on any machine; the daemon picks it up by i
   it to its own. By hand: `u` on a machine in `mmrc top`, `mmrc farm upgrade <machine>`, or the
   menu's **Upgrade** command. The same OS and CPU get the binary copied; another gets `cargo
   install mmrc --version <yours> --locked` run there (or, for a development build, the source
-  of its commit). Only admins upgrade others, never to an older version, and a machine with
+  of its commit). It takes compiles meanwhile, unless the two versions' messages differ. Only
+  admins upgrade others, never to an older version, and a machine with
   `remote_admin = false` is left alone.
 - `mmrc setup` again only when a release's notes say so; `mmrc service refresh` reinstalls the
   service definition after an upgrade that changes it.
@@ -771,7 +783,9 @@ its farm can tell apart: nothing in it names the machine, its user or its farm.
   from crates.io for a command of theirs (not with `auto_install = false`). Admins, unless
   `remote_admin = false`, may switch serving and sending, cancel jobs, edit slots, turn one of
   its peers on or off, reload its config, tidy, install the
-  [missing tools](docs/manual.md#mmrc-install) that need no root,
+  [missing tools](docs/manual.md#mmrc-install) that need no root and, by name from a fixed list,
+  [libraries builds need](docs/manual.md#missing-on-another-machine) with its package manager
+  (never where the system asks for a password),
   clear the cache, restart and upgrade this machine's mmrc, never to an older version. Every
   action is logged on the target machine with the machine that asked.
 - **What other machines can read here.** Any member, admin or not and whatever `remote_admin`
@@ -859,7 +873,7 @@ incremental = "off"         # workspace crates: "off" (all cached) or "cache-fir
 incremental_populate = false  # cache-first: a crate's first miss is compiled cached and stored
 cache_build_scripts = true  # restore registry and git packages' build-script runs
 memory_reserve_mb = 2048    # memory no compile is admitted into (default: 12.5% of RAM, at most 4096)
-swapout_warn_pages_per_s = 256  # the swap-out rate that holds admission (Linux: 16 KiB pages, out and back in)
+swapout_warn_pages_per_s = 256  # the rate of pages (16 KiB) going out to swap and back in that holds admission
 notices = "auto"            # "off": no `mmrc:` lines on cargo's stderr
 log = "info"                # the daemon's log filter (MMRC_LOG wins)
 
@@ -872,7 +886,7 @@ per_volume_stores = false   # a store per volume for target dirs on other volume
 encrypt_cache = false       # encrypt the store on disk
 janitor = true              # reclaim idle target dirs (under disk pressure and in the tidy pass)
 tidy = true                 # the daily tidy pass
-tidy_unit_days = 7          # superseded units unused this long are pruned (at least 1)
+tidy_unit_days = 1          # replaced units in target dirs stay this long (at least 1; unset: they go at once)
 gone_idle_days = 1          # target dirs of removed worktrees (at least 1)
 stale_idle_days = 30        # any target dir (at least 1)
 hash_cache_entries = 1000000  # files whose content hash the daemon remembers

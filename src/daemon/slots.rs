@@ -18,9 +18,17 @@
 //! most [`TRIFLE`] waits on no memory unless pressure is critical. Borrowed slots (work on a
 //! grant) take no token but pass the same gate, and count as admitted for both rules.
 //!
+//! Drives: while the drive a compile writes to runs low ([`LowDrive`]), only so many of them run
+//! at once, fewer the less is free, and always one: work goes on, and the clean-up keeps up with
+//! it. A compile held back so lets those for other drives pass. Only compiles count and wait:
+//! a build script or a test may itself wait for compiles, and holding it back, or counting it,
+//! could stop them all. Compiles on a grant count and wait like any; those sent to a peer write
+//! their results here, and are held back by [`Admission::may_send`].
+//!
 //! Fairness: waiting compiles queue as [`Ticket`]s per build (cargo pid, target dir).
 //! Every fourth admission goes to the oldest ticket queued for [`AGED`] (120 s) or more, if
-//! any (none starves, and overload never turns this into FIFO). Of the
+//! any (none starves, and overload never turns this into FIFO); if there is no memory for it
+//! then, it stays the head until it goes in, and what comes free is saved for it. Of the
 //! others, those of the folder the user puts first ([`Ticket::prefer`], `mmrc priority`) go
 //! next, the one with the most work after it first: three of four admissions, so that other
 //! builds keep every fourth. Any other admission goes to the boosted ticket queued first; else the oldest ticket of a build
@@ -47,7 +55,10 @@
 //!
 //! Slots follow the rustc: a slot bound to its rustc ([`SlotGuard::bind_rustc`]) can be
 //! held until that pid exits ([`SlotGuard::hold_until_exit`]), whatever happens to the
-//! wrapper. A cargo that dies takes its queued tickets with it, and its running rustc get
+//! wrapper. A test program holds its slots for its first minute ([`LONG_TEST`]); from then on,
+//! while compiles or build scripts wait for one, it runs beside the slots, up to half as many
+//! programs as there are cores: a few that run for an hour, most of it waiting themselves,
+//! would keep every build behind them. A cargo that dies takes its queued tickets with it, and its running rustc get
 //! SIGTERM, then SIGKILL after `kill_grace` ([`Admission::cargo`]).
 
 use crate::daemon::jobserver::Waitable;
@@ -84,7 +95,20 @@ pub enum Use {
     Compile,
     /// Admitted work: a build script, a test or bench binary, rustdoc.
     Work,
+    /// Admitted work that no build waits for: a test or bench binary.
+    Test,
 }
+
+impl Use {
+    /// Admitted work, not a compile.
+    fn is_work(self) -> bool {
+        self != Use::Compile
+    }
+}
+
+/// How long a test program holds its slots while others wait for one
+/// ([`Admission::pass_long_tests`]).
+pub const LONG_TEST: Duration = Duration::from_secs(60);
 
 /// A build: one cargo invocation (its pid) in one target dir.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -116,6 +140,14 @@ pub fn memory_state(need: u64, headroom: u64) -> crate::notice::WaitState {
     }
 }
 
+/// A wait for room on a drive as a notice says it: MB free there, compiles running.
+pub fn drive_state(free: u64, running: u32) -> crate::notice::WaitState {
+    crate::notice::WaitState::DriveFull {
+        free_mb: u32::try_from(free >> 20).unwrap_or(u32::MAX),
+        running,
+    }
+}
+
 /// What a queued ticket waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitOn {
@@ -125,20 +157,40 @@ pub enum WaitOn {
     /// its prediction, `headroom` what is free beyond the reserve and what admitted compiles
     /// are predicted to take yet.
     Memory { need: u64, headroom: u64 },
+    /// Room on the drive it writes to, which has `free` bytes: `running` compiles run there,
+    /// all that may at once ([`LowDrive`]).
+    Drive { free: u64, running: u32 },
+}
+
+/// A drive that runs low, and how many compiles that write to it may run at once, however many
+/// slots there are ([`crate::daemon::budget::compiles_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LowDrive {
+    /// Its device number.
+    pub dev: u64,
+    pub free: u64,
+    /// At least 1.
+    pub compiles: u32,
 }
 
 /// The pool at a glance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionSummary {
-    /// The pool now: the configured cores less [`AdmissionSummary::external`].
+    /// The configured cores.
+    pub cores: u32,
+    /// The pool now: the cores less [`AdmissionSummary::external`], at least 1.
     pub total: u32,
-    /// Slots taken by compiles that run outside mmrc.
+    /// Slots taken by compiles that run outside mmrc, and by those of a daemon that drains.
     pub external: u32,
+    /// Those of them outside mmrc.
+    pub outside: u32,
     pub local_in_use: u32,
     pub remote_in_use: u32,
     pub remote_cap: u32,
     /// Slots whose rustc has been stopped for `stopped_for`: in neither `in_use`.
     pub stopped: u32,
+    /// Builds with compiles queued or admitted.
+    pub builds: u32,
 }
 
 /// One queued ticket as `status` shows it.
@@ -150,6 +202,9 @@ pub struct QueuedTicket {
     /// Its place in the admission order (1 = next), if within the first 10,000.
     pub position: Option<u32>,
 }
+
+/// Target dirs whose drive is remembered while one runs low.
+const DIRS_KEPT: usize = 4096;
 
 /// Samples this machine's memory (default [`memory::sample`]).
 pub type MemProbe = Arc<dyn Fn() -> io::Result<MemSample> + Send + Sync>;
@@ -178,6 +233,11 @@ const POSITION_STEPS: u32 = 10_000;
 /// that what the reserve keeps free has room for it. Held back with a large compile it would
 /// hold back its whole build, whose other units may have a peer to go to.
 pub const TRIFLE: u64 = 32 << 20;
+/// A rustc that has run this long counts for no more than it may soon take
+/// ([`Inner::outstanding`]), whatever it is predicted to need in the end.
+pub const SETTLED: Duration = Duration::from_secs(60);
+/// The least such a rustc counts for beyond what it holds, up to its prediction.
+const SETTLED_LEAST: u64 = 1 << 30;
 /// How many queued tickets are looked at for one small enough to pass a head that waits on
 /// memory.
 const PASS_LOOKS: usize = 4096;
@@ -296,6 +356,8 @@ pub struct Admission {
     codegen_loans: AtomicBool,
     /// It only drains, and another daemon runs beside it ([`Admission::give_way`]).
     giving_way: AtomicBool,
+    /// A drive runs low ([`Inner::low`]), read without the lock.
+    any_low: AtomicBool,
 }
 
 /// What admission reads the time from ([`Instant::now`]; tests inject one).
@@ -370,6 +432,14 @@ struct Inner {
     /// When a queued ticket was last admitted, and how long after that the queue is stuck.
     last_admit: Option<Instant>,
     stuck_after: Duration,
+    /// The drives that run low ([`Admission::set_low_drives`]).
+    low: Vec<LowDrive>,
+    /// While there are any: the drive of each target dir compiled into, and of what peers'
+    /// compiles write here.
+    dirs: HashMap<PathBuf, u64>,
+    peers_dir: Option<u64>,
+    /// Compiles of this machine on peers now, by target dir ([`Admission::sending`]).
+    sent: HashMap<PathBuf, u32>,
 }
 
 struct Waiter {
@@ -400,6 +470,8 @@ struct Held {
     /// Its rustc ([`SlotGuard::bind_rustc`]) and that rustc's start time.
     pid: Option<crate::sys::Pid>,
     start: Option<u64>,
+    /// When it had its slot, or was bound to its rustc.
+    since: Instant,
     /// Its rustc exited ([`SlotGuard::rustc_exited`]).
     exited: bool,
     /// Its rustc leads a flight and is stalled ([`Admission::rustc_stalled`]): it
@@ -411,6 +483,11 @@ struct Held {
     /// the progress floor, only in the memory gate. Set from the three below, an extra
     /// token's from its owner's.
     stopped: bool,
+    /// A test program that runs beside the slots now ([`Admission::pass_long_tests`]): it counts
+    /// as a stopped one does, until it ends.
+    beside: bool,
+    /// It runs a test program, since then.
+    test_since: Option<Instant>,
     /// Its rustc is stopped, or gone though no `Exit` came.
     rustc_stopped: bool,
     rustc_gone: bool,
@@ -455,7 +532,9 @@ impl Held {
     /// Whether what it waits for is stopped: its rustc while that runs, else its wrapper. Not
     /// once the wrapper sent `Exit`: the rest is the daemon's.
     fn waits_on_stopped(&self) -> bool {
-        if self.exited {
+        if self.beside {
+            true
+        } else if self.exited {
             false
         } else if self.pid.is_some() && !self.rustc_gone {
             self.rustc_stopped
@@ -542,6 +621,8 @@ struct Queues {
     rr: BTreeSet<(bool, u64, u64)>,
     /// Admissions so far (orders `last_admit`).
     admits: u64,
+    /// The aged ticket the memory that comes free is saved for ([`Queues::save_for`]).
+    saved: Option<u64>,
     /// Queued tickets with when they were queued, oldest first, local and remote apart (so the
     /// oldest admissible one is a front); entries no longer queued are skipped lazily.
     fifo_local: VecDeque<(u64, Instant)>,
@@ -605,7 +686,7 @@ impl Queues {
     fn push(&mut self, t: u64, b: u64, kind: Kind, at: Instant, used: Use, rank: u64) {
         self.step();
         self.live.insert(t, (b, kind));
-        if used == Use::Work {
+        if used.is_work() {
             self.work.insert(t);
         }
         match kind {
@@ -632,6 +713,7 @@ impl Queues {
         let (b, kind) = self.live.remove(&t)?;
         self.boosted.remove(&t);
         self.unprefer(t);
+        self.saved = self.saved.filter(|s| *s != t);
         self.work.remove(&t);
         let fifo = match kind {
             Kind::Local => &mut self.fifo_local,
@@ -743,19 +825,12 @@ impl Queues {
             self.step();
             remote_ok || self.live[t].1 == Kind::Local
         };
-        // Every AGED_SHARE-th admission: the oldest aged ticket, if any (each fifo's front is
-        // queued: see `unqueue`).
+        if let Some(t) = self.saved.filter(|t| ok(t)) {
+            return Some(t);
+        }
         if self.admits % AGED_SHARE == AGED_SHARE - 1 {
-            let aged = |f: &VecDeque<(u64, Instant)>| {
-                f.front()
-                    .filter(|(_, at)| now.saturating_duration_since(*at) >= AGED)
-                    .copied()
-            };
-            let remote = aged(&self.fifo_remote).filter(|_| remote_ok);
-            match (aged(&self.fifo_local), remote) {
-                (Some((l, la)), Some((r, ra))) => return Some(if ra < la { r } else { l }),
-                (Some((t, _)), None) | (None, Some((t, _))) => return Some(t),
-                (None, None) => {}
+            if let Some(t) = self.aged_turn(remote_ok, now) {
+                return Some(t);
             }
         } else if let Some(&(_, t)) = self.preferred.iter().find(|(_, t)| ok(t)) {
             return Some(t);
@@ -775,6 +850,34 @@ impl Queues {
         })
     }
 
+    /// The oldest aged ticket, if it is its turn: every [`AGED_SHARE`]-th admission (each fifo's
+    /// front is queued: see `unqueue`).
+    fn aged_turn(&self, remote_ok: bool, now: Instant) -> Option<u64> {
+        if self.admits % AGED_SHARE != AGED_SHARE - 1 {
+            return None;
+        }
+        let aged = |f: &VecDeque<(u64, Instant)>| {
+            f.front()
+                .filter(|(_, at)| now.saturating_duration_since(*at) >= AGED)
+                .copied()
+        };
+        let remote = aged(&self.fifo_remote).filter(|_| remote_ok);
+        match (aged(&self.fifo_local), remote) {
+            (Some((l, la)), Some((r, ra))) => Some(if ra < la { r } else { l }),
+            (l, r) => l.or(r).map(|(t, _)| t),
+        }
+    }
+
+    /// Queued ticket `t` had its turn as the oldest and there was no memory for it: it stays the
+    /// head until it goes in. Its turn would else go to a small one that passes it, and the
+    /// memory and the place that come free next to whichever ticket is the head then, again and
+    /// again (seen: over half an hour, for a compile no peer could take).
+    fn save_for(&mut self, t: u64) {
+        if self.live.contains_key(&t) && self.saved.replace(t) != Some(t) {
+            self.generation += 1;
+        }
+    }
+
     /// How many tickets go before the next one of build `id`, the builds taking turns.
     fn before_next(&self, id: &BuildId) -> usize {
         let b = self.by_id.get(id);
@@ -790,7 +893,7 @@ impl Queues {
     /// `remote_ok`): what goes in on that use's floor while the head waits on memory.
     fn first_of(&self, used: Use, remote_ok: bool) -> Option<u64> {
         match used {
-            Use::Work => self.work.first().copied(),
+            Use::Work | Use::Test => self.work.first().copied(),
             Use::Compile => {
                 let local = self.fifo_local.iter().map(|&(t, _)| t).find(|t| {
                     self.step();
@@ -925,24 +1028,43 @@ impl Inner {
 
     /// What a token admits now: the head, unless (`gated`) it must wait on memory; then the
     /// first ticket of the other use, if the gate lets that one in (its own floor has room),
-    /// else one small enough to pass the head ([`Inner::passing`]).
+    /// else one small enough to pass the head ([`Inner::passing`]). A head that waits for its
+    /// drive ([`Inner::drive_gate`]) is passed by the first ticket that waits for neither.
     fn next(&self, gated: bool) -> Next {
         let Some(id) = self.head() else {
             return Next::default();
         };
         let w = &self.waiters[&id];
+        let full = self.full_drives();
         let Some(wait) = gated
             .then(|| self.memory_gate(w.predicted, w.used))
             .flatten()
         else {
+            let Some(wait) = self.ticket_waits(&full, id) else {
+                return Next {
+                    admit: Some(id),
+                    ..Next::default()
+                };
+            };
+            // The first that waits for no drive, then: looking at the memory of each would read
+            // that of every compile running each time.
+            let admit = (self.q)
+                .fitting(self.remote < self.remote_cap, |t| {
+                    self.ticket_waits(&full, t).is_none()
+                })
+                .filter(|t| {
+                    let o = &self.waiters[t];
+                    !gated || self.memory_gate(o.predicted, o.used).is_none()
+                });
             return Next {
-                admit: Some(id),
-                ..Next::default()
+                admit,
+                passes: false,
+                held: Some((id, wait)),
             };
         };
         let other = match w.used {
             Use::Compile => Use::Work,
-            Use::Work => Use::Compile,
+            Use::Work | Use::Test => Use::Compile,
         };
         let admit = (self.moving_for(other) < self.floor())
             .then(|| self.q.first_of(other, self.remote < self.remote_cap))
@@ -950,9 +1072,10 @@ impl Inner {
             .filter(|t| {
                 let o = &self.waiters[t];
                 self.memory_gate(o.predicted, o.used).is_none()
+                    && self.ticket_waits(&full, *t).is_none()
             });
         let passer = match admit {
-            None => self.passing(wait),
+            None => self.passing(wait, &full),
             Some(_) => None,
         };
         Next {
@@ -967,12 +1090,13 @@ impl Inner {
     ///
     /// It can't starve the head: once the head would fit but for the compiles that passed it,
     /// no more pass, so it waits for those running then at most; and they fill no progress
-    /// floor, so one that never fits still goes in as the others end.
-    fn passing(&self, wait: WaitOn) -> Option<u64> {
+    /// floor, so one that never fits still goes in as the others end. That holds for a ticket
+    /// that stays the head, as the oldest does ([`Queues::save_for`]).
+    fn passing(&self, wait: WaitOn, full: &[(LowDrive, u32)]) -> Option<u64> {
         let room = self.room_to_pass(wait).unwrap_or(0).max(TRIFLE);
         self.q
             .fitting(self.remote < self.remote_cap, |t| {
-                self.waiters[&t].predicted <= room
+                self.waiters[&t].predicted <= room && self.ticket_waits(full, t).is_none()
             })
             .filter(|t| {
                 let w = &self.waiters[t];
@@ -993,20 +1117,33 @@ impl Inner {
         (headroom.saturating_add(passed) < need).then_some(headroom)
     }
 
-    /// Whether a request for `used`, predicted to need `predicted` bytes, goes in now by count
-    /// and memory (`gated`: memory may hold it back), no ticket before it: none could take the
-    /// token, or all wait on memory and it is small enough to pass them. `Some(true)`: it passes
-    /// the head.
-    fn enters(&self, predicted: u64, used: Use, gated: bool) -> Option<bool> {
+    /// Whether a request of `build` (`None`: of any drive) for `used`, predicted to need
+    /// `predicted` bytes, goes in now by count, memory (`gated`: memory may hold it back) and its drive, no ticket before it:
+    /// none could take the token, or all wait on memory and it is small enough to pass them, or
+    /// for their drives. `Some(true)`: it passes a head that waits on memory.
+    fn enters(
+        &self,
+        build: Option<&BuildId>,
+        predicted: u64,
+        used: Use,
+        gated: bool,
+    ) -> Option<bool> {
+        if build.is_some_and(|b| self.build_waits(b, used).is_some()) {
+            return None;
+        }
         let passes = if self.head().is_none() {
             false
         } else {
             let next = self.next(gated);
             let (_, wait) = next.held.filter(|_| next.admit.is_none())?;
-            if predicted > self.room_to_pass(wait).unwrap_or(0).max(TRIFLE) {
+            let on_drive = matches!(wait, WaitOn::Drive { .. });
+            if on_drive && build.is_none() {
                 return None;
             }
-            true
+            if !on_drive && predicted > self.room_to_pass(wait).unwrap_or(0).max(TRIFLE) {
+                return None;
+            }
+            !on_drive
         };
         let fits = !gated || self.memory_gate(predicted, used).is_none();
         fits.then_some(passes)
@@ -1058,6 +1195,7 @@ impl Inner {
         borrowed: bool,
         used: Use,
     ) {
+        let since = (self.clock)();
         self.held.insert(
             id,
             Held {
@@ -1066,9 +1204,12 @@ impl Inner {
                 predicted,
                 pid: None,
                 start: None,
+                since,
                 exited: false,
                 stalled: false,
                 stopped: false,
+                beside: false,
+                test_since: (used == Use::Test).then(|| (self.clock)()),
                 rustc_stopped: false,
                 rustc_gone: false,
                 client: None,
@@ -1076,7 +1217,7 @@ impl Inner {
                 session,
                 borrowed,
                 grant: false,
-                work: used == Use::Work,
+                work: used.is_work(),
                 extra: None,
                 borrows_waiting: 0,
                 killed: false,
@@ -1108,17 +1249,32 @@ impl Inner {
     }
 
     /// What admitted compiles are predicted to need beyond what they hold: Σ max(0,
-    /// predicted − rss) over those bound to a running rustc; an unbound one counts at its
-    /// prediction, one whose rustc exited at nothing.
+    /// predicted − the most their rustc held) over those bound to a running one; an unbound one
+    /// counts at its prediction, one whose rustc exited at nothing.
+    ///
+    /// One that ran for [`SETTLED`] counts for at most as much again as it held: the most memory
+    /// is taken at the end, which for a large optimized program is many minutes away. What
+    /// starts now has mostly ended by then, and as it grows so does what it counts for.
+    /// (Seen: two that held 2 GiB together counted for 23 more over ten minutes, and 80
+    /// compiles waited at 4 of 18 slots.) What the kernel compressed or swapped out of it left
+    /// its resident size, but is no growth still to come: so the most it held, not what it holds.
     fn outstanding(&self) -> u64 {
+        let now = (self.clock)();
         let (mut left, mut held) = (0, 0);
         for h in self.held.values().filter(|h| !h.exited) {
-            let rss = h.pid.map(|pid| procwatch::rss(pid).unwrap_or(0));
-            if let Some(rss) = rss {
-                h.rss_seen.fetch_max(rss, Ordering::Relaxed);
-                held += rss;
-            }
-            left += h.predicted.saturating_sub(rss.unwrap_or(0));
+            let Some(pid) = h.pid else {
+                left += h.predicted;
+                continue;
+            };
+            let rss = procwatch::rss(pid).unwrap_or(0);
+            let most = h.rss_seen.fetch_max(rss, Ordering::Relaxed).max(rss);
+            held += rss;
+            let more = h.predicted.saturating_sub(most);
+            let settled = now.saturating_duration_since(h.since) >= SETTLED;
+            left += match settled {
+                true => more.min(most.max(SETTLED_LEAST)),
+                false => more,
+            };
         }
         self.sampler.set_compiles(held);
         left
@@ -1159,7 +1315,7 @@ impl Inner {
     fn moving_for(&self, used: Use) -> u32 {
         let moving = match used {
             Use::Compile => self.moving().saturating_sub(self.moving_work_slots()),
-            Use::Work => self.moving_work(),
+            Use::Work | Use::Test => self.moving_work(),
         };
         moving
             .saturating_sub(self.waiting_on_borrows(used))
@@ -1170,7 +1326,7 @@ impl Inner {
     /// on memory: were they to fill the floor, that head could wait behind a stream of them.
     fn passers_moving(&self, used: Use) -> u32 {
         let n = (self.held.values())
-            .filter(|h| h.passed && h.work == (used == Use::Work))
+            .filter(|h| h.passed && h.work == used.is_work())
             .filter(|h| !h.stopped && !h.stalled && h.borrows_waiting == 0)
             .count();
         u32::try_from(n).unwrap_or(u32::MAX)
@@ -1182,7 +1338,7 @@ impl Inner {
         let n = self
             .held
             .values()
-            .filter(|h| h.borrows_waiting > 0 && h.work == (used == Use::Work))
+            .filter(|h| h.borrows_waiting > 0 && h.work == used.is_work())
             .filter(|h| h.extra.is_none() && !h.stopped && !h.stalled)
             .filter(|h| !(h.borrowed && h.exited))
             .count();
@@ -1262,6 +1418,67 @@ impl Inner {
         })
     }
 
+    /// The drive that build `id` (`remote`: a peer's) writes to, if it runs low.
+    fn drive_of(&self, id: &BuildId, remote: bool) -> Option<LowDrive> {
+        if self.low.is_empty() {
+            return None;
+        }
+        let dev = match remote {
+            true => self.peers_dir?,
+            false => *self.dirs.get(&id.target_dir)?,
+        };
+        self.low.iter().find(|l| l.dev == dev).copied()
+    }
+
+    /// The low drives that take no more compiles now, each with those running there. One that is
+    /// stopped or stalled counts for none, as for the progress floor: it may never end.
+    fn full_drives(&self) -> Vec<(LowDrive, u32)> {
+        if self.low.is_empty() {
+            return Vec::new();
+        }
+        let on: Vec<u64> = (self.held.values())
+            .filter(|h| !h.work && !h.stopped && !h.stalled && !(h.borrowed && h.exited))
+            .filter_map(|h| self.q.builds.get(&h.build))
+            .filter_map(|b| self.drive_of(&b.id, b.remote))
+            .map(|d| d.dev)
+            .collect();
+        let running = |l: &LowDrive| on.iter().filter(|d| **d == l.dev).count();
+        (self.low.iter())
+            .map(|l| (*l, u32::try_from(running(l)).unwrap_or(u32::MAX)))
+            .filter(|(l, n)| *n >= l.compiles.max(1))
+            .collect()
+    }
+
+    /// Whether a slot for `used` on `drive` ([`Inner::drive_of`]) must wait for room there,
+    /// the drives in `full` ([`Inner::full_drives`]) having none.
+    fn drive_gate(full: &[(LowDrive, u32)], drive: Option<LowDrive>, used: Use) -> Option<WaitOn> {
+        let low = drive.filter(|_| used == Use::Compile)?;
+        (full.iter())
+            .find(|(l, _)| l.dev == low.dev)
+            .map(|&(l, running)| WaitOn::Drive {
+                free: l.free,
+                running,
+            })
+    }
+
+    /// [`Inner::drive_gate`] of a compile of local build `id`.
+    fn build_waits(&self, id: &BuildId, used: Use) -> Option<WaitOn> {
+        Inner::drive_gate(&self.full_drives(), self.drive_of(id, false), used)
+    }
+
+    /// [`Inner::drive_gate`] of queued ticket `t`.
+    fn ticket_waits(&self, full: &[(LowDrive, u32)], t: u64) -> Option<WaitOn> {
+        if full.is_empty() {
+            return None;
+        }
+        let b = self.q.builds.get(&self.q.live.get(&t)?.0)?;
+        Inner::drive_gate(
+            full,
+            self.drive_of(&b.id, b.remote),
+            self.waiters.get(&t)?.used,
+        )
+    }
+
     /// Ticket `id`'s (k, n, eta): see [`Ticket::position`].
     fn position(&mut self, id: u64) -> (u32, u32, Option<u32>) {
         let n = u32::try_from(self.q.live.len()).unwrap_or(u32::MAX);
@@ -1324,7 +1541,12 @@ impl Inner {
             return Err(stuck);
         }
         self.overdue.insert((predicted, id));
-        let spacing = self.mem_resample;
+        // Outside admission nothing counts what it writes: on a drive that runs low no more
+        // than one leaves in the time after which the queue is stuck.
+        let spacing = match self.ticket_waits(&self.full_drives(), id) {
+            Some(_) => self.stuck_after.max(self.mem_resample),
+            None => self.mem_resample,
+        };
         let due = self.last_release.map_or(now, |t| t + spacing);
         if now < due {
             return Err(due);
@@ -1447,6 +1669,10 @@ impl Admission {
                 last_release: None,
                 last_admit: None,
                 stuck_after: STUCK_AFTER,
+                low: Vec::new(),
+                dirs: HashMap::new(),
+                peers_dir: None,
+                sent: HashMap::new(),
             }),
             js,
             nudge,
@@ -1461,6 +1687,7 @@ impl Admission {
             lend_wake: (Mutex::new(false), Condvar::new()),
             codegen_loans: AtomicBool::new(true),
             giving_way: AtomicBool::new(false),
+            any_low: AtomicBool::new(false),
         })
     }
 
@@ -1485,6 +1712,94 @@ impl Admission {
         let mut g = self.lock();
         g.reserve = bytes;
         self.dispatch(&mut g);
+    }
+
+    /// The drives that run low now (none: each compile may write where it does), with the
+    /// drives of the target dirs asked for ([`Admission::target_dirs`]) and of what peers'
+    /// compiles write here. Nothing running is stopped.
+    pub fn set_low_drives(
+        &self,
+        low: Vec<LowDrive>,
+        dirs: HashMap<PathBuf, u64>,
+        peers_dir: Option<u64>,
+    ) {
+        let mut g = self.lock();
+        if low.is_empty() && g.low.is_empty() {
+            return;
+        }
+        self.any_low.store(!low.is_empty(), Ordering::Relaxed);
+        g.dirs = if low.is_empty() { HashMap::new() } else { dirs };
+        g.peers_dir = peers_dir;
+        if g.low != low {
+            g.low = low;
+            g.wake_parked(true);
+            self.wake_borrows(&mut g);
+            self.dispatch(&mut g);
+        }
+    }
+
+    /// The low drive with the fewest compiles at once.
+    pub fn lowest_drive(&self) -> Option<LowDrive> {
+        let g = self.lock();
+        g.low.iter().min_by_key(|l| (l.compiles, l.free)).copied()
+    }
+
+    /// The target dirs of the builds with compiles queued, running here or on a peer.
+    pub fn target_dirs(&self) -> Vec<PathBuf> {
+        let g = self.lock();
+        let builds = (g.q.builds.values())
+            .filter(|b| !b.remote)
+            .map(|b| &b.id.target_dir);
+        let all: BTreeSet<&PathBuf> = builds.chain(g.sent.keys()).collect();
+        all.into_iter().cloned().collect()
+    }
+
+    /// While a drive runs low: note the drive of `build`'s target dir, asked outside the lock.
+    fn learn(&self, build: &BuildId) {
+        if !self.any_low.load(Ordering::Relaxed)
+            || build.target_dir.as_os_str().is_empty()
+            || self.lock().dirs.contains_key(&build.target_dir)
+        {
+            return;
+        }
+        let dev = (build.target_dir.ancestors()).find_map(|d| crate::sys::fs::device(d).ok());
+        if let Some(dev) = dev {
+            let mut g = self.lock();
+            // They come again with the next look at the drives.
+            if g.dirs.len() < DIRS_KEPT {
+                g.dirs.insert(build.target_dir.clone(), dev);
+            }
+        }
+    }
+
+    /// Whether a compile of `build` may go to a peer now, its results coming back here: always
+    /// but while its drive runs low ([`LowDrive`]). Then fewer may be away at once than run here
+    /// at once, none with one at a time here. `only_there`: it may not run here, so one may
+    /// always be away.
+    pub fn may_send(&self, build: &BuildId, only_there: bool) -> bool {
+        if !self.any_low.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.learn(build);
+        let g = self.lock();
+        let Some(low) = g.drive_of(build, false) else {
+            return true;
+        };
+        let away: u32 = (g.sent.iter())
+            .filter(|(d, _)| g.dirs.get(*d) == Some(&low.dev))
+            .map(|(_, n)| n)
+            .sum();
+        away < low.compiles.max(1) - u32::from(!only_there)
+    }
+
+    /// A compile of `build` is on a peer until this is dropped ([`Admission::may_send`]).
+    pub fn sending(self: &Arc<Self>, build: &BuildId) -> Sent {
+        let dir = build.target_dir.clone();
+        *self.lock().sent.entry(dir.clone()).or_default() += 1;
+        Sent {
+            adm: self.clone(),
+            dir,
+        }
     }
 
     /// Swap-outs per second (over the last 10 s) above which memory is under pressure
@@ -1571,11 +1886,17 @@ impl Admission {
         loop {
             // Without a pump nothing could wait on memory: never hold a compile back then.
             let next = g.next(self.nudge.is_some());
-            if let Some((id, _)) = next.held
+            if let Some((id, WaitOn::Memory { .. })) = next.held
                 && let Some(w) = g.waiters.get_mut(&id)
                 && !std::mem::replace(&mut w.waited_on_memory, true)
             {
                 self.memory_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some((id, WaitOn::Memory { .. })) = next.held
+                && g.q.saved.is_none()
+                && g.q.aged_turn(g.remote < g.remote_cap, (g.clock)()) == Some(id)
+            {
+                g.q.save_for(id);
             }
             g.mem_wait = next.held;
             g.token_wait = false;
@@ -1713,6 +2034,7 @@ impl Admission {
         used: Use,
         rank: u64,
     ) -> Ticket {
+        self.learn(&build);
         let mut g = self.lock();
         let id = g.next;
         g.next += 1;
@@ -1799,11 +2121,12 @@ impl Admission {
         predicted: u64,
         used: Use,
     ) -> Option<SlotGuard> {
+        self.learn(build);
         let mut g = self.lock();
         if !g.admissible(kind) || g.cargos.get(&build.cargo_pid).is_some_and(|c| c.dead) {
             return None;
         }
-        let passes = g.enters(predicted, used, self.nudge.is_some())?;
+        let passes = g.enters(Some(build), predicted, used, self.nudge.is_some())?;
         let session = self.take_token()?;
         let id = g.next;
         g.next += 1;
@@ -2072,7 +2395,8 @@ impl Admission {
     /// A slot for a compile (or admitted work) that runs under admitted work's grant: no core
     /// token and not counted in use, so it never queues behind the slots its own ancestor
     /// holds. The memory gate still applies: while it says wait, memory is sampled again every
-    /// `mem_resample` (as for the head) until it lets this in or `give_up()`, and `on_wait`
+    /// `mem_resample` (as for the head) until it lets this in or `give_up()`, as while its drive
+    /// takes no more compiles ([`LowDrive`]), and `on_wait`
     /// hears what holds it back each time that changes (its notices tell the latest figures).
     /// While it waits, the slot `lender` whose grant it is on counts toward no progress floor:
     /// it waits on this. `None`: given up, or its cargo died.
@@ -2087,6 +2411,7 @@ impl Admission {
         deadline: Option<Instant>,
         on_wait: &dyn Fn(WaitOn),
     ) -> Result<SlotGuard, Gone> {
+        self.learn(build);
         let mut told: Option<WaitOn> = None;
         // Its place among the overdue, should it wait past `deadline`.
         let turn = {
@@ -2104,7 +2429,8 @@ impl Admission {
                 let gate = self
                     .nudge
                     .as_ref()
-                    .and_then(|_| g.memory_gate(predicted, used));
+                    .and_then(|_| g.memory_gate(predicted, used))
+                    .or_else(|| g.build_waits(build, used));
                 if gate.is_none() {
                     let id = g.next;
                     g.next += 1;
@@ -2203,8 +2529,12 @@ impl Admission {
         predicted: u64,
         cap: u32,
     ) -> Option<SlotGuard> {
+        self.learn(build);
         let mut g = self.lock();
         if g.local_compiles() >= cap || !g.admissible(Kind::Local) {
+            return None;
+        }
+        if g.build_waits(build, Use::Compile).is_some() {
             return None;
         }
         if g.cargos.get(&build.cargo_pid).is_some_and(|c| c.dead) {
@@ -2284,15 +2614,18 @@ impl Admission {
     pub fn summary(&self) -> AdmissionSummary {
         let g = self.lock();
         AdmissionSummary {
+            builds: g.builds_active(),
+            cores: g.cores.max(1),
             total: g.total,
             external: g.external + g.predecessor,
+            outside: g.external,
             local_in_use: g.local,
             remote_in_use: g.remote,
             remote_cap: g.remote_cap,
             stopped: u32::try_from(
                 g.held
                     .values()
-                    .filter(|h| h.stopped && h.extra.is_none())
+                    .filter(|h| h.stopped && !h.beside && h.extra.is_none())
                     .count(),
             )
             .unwrap_or(u32::MAX),
@@ -2316,6 +2649,9 @@ impl Admission {
             && head == id
         {
             return Some(memory_state(need, headroom));
+        }
+        if let Some(WaitOn::Drive { free, running }) = g.ticket_waits(&g.full_drives(), id) {
+            return Some(drive_state(free, running));
         }
         let (position, of, eta_secs) = g.position(id);
         Some(WaitState::Queued {
@@ -2346,6 +2682,7 @@ impl Admission {
         let mut g = self.lock();
         let order = g.order_cached().order.clone();
         let mut placed: std::collections::HashSet<u64> = order.iter().copied().collect();
+        let full = g.full_drives();
         let entry = |t: u64, position: Option<u32>| QueuedTicket {
             label: g
                 .waiters
@@ -2354,7 +2691,7 @@ impl Admission {
                 .unwrap_or_default(),
             waiting_on: match g.mem_wait {
                 Some((id, w)) if id == t => w,
-                _ => WaitOn::Tokens,
+                _ => g.ticket_waits(&full, t).unwrap_or(WaitOn::Tokens),
             },
             position,
         };
@@ -2427,7 +2764,12 @@ impl Admission {
     /// those tokens would only wait behind it).
     pub fn remote_available(&self) -> u32 {
         let g = self.lock();
-        if g.mem_wait.is_some() {
+        if matches!(g.mem_wait, Some((_, WaitOn::Memory { .. }))) {
+            return 0;
+        }
+        // Their inputs and outputs are written here.
+        let peers = BuildId::default_for(Kind::Remote);
+        if g.drive_of(&peers, true).is_some() {
             return 0;
         }
         g.remote_cap
@@ -2452,12 +2794,23 @@ impl Admission {
 
     /// Whether a local slot for `used`, predicted to need `predicted` bytes, would be had now:
     /// a token is free (by count, and in the jobserver's FIFO), no ticket that could take it
-    /// is queued (one that waits on memory can't), and the memory gate lets it in.
+    /// is queued (one that waits on memory can't), and the memory gate lets it in. Not while the
+    /// queue waits for room on a drive.
     pub fn can_start_now(&self, predicted: u64, used: Use) -> bool {
+        self.could_start(None, predicted, used)
+    }
+
+    /// [`Admission::can_start_now`] for a compile of `build`, whatever other drives lack.
+    pub fn build_can_start(&self, build: &BuildId, predicted: u64, used: Use) -> bool {
+        self.learn(build);
+        self.could_start(Some(build), predicted, used)
+    }
+
+    fn could_start(&self, build: Option<&BuildId>, predicted: u64, used: Use) -> bool {
         let g = self.lock();
         g.admissible(Kind::Local)
             && self.js.get().is_none_or(|js| js.available() > 0)
-            && g.enters(predicted, used, self.nudge.is_some()).is_some()
+            && (g.enters(build, predicted, used, self.nudge.is_some())).is_some()
     }
 
     /// Tokens no compile holds now.
@@ -2608,6 +2961,35 @@ impl Admission {
         }
     }
 
+    /// While compiles or build scripts wait for a slot, the test programs that have run for
+    /// [`LONG_TEST`] give theirs up, the oldest first, at most half as many as there are slots
+    /// at a time: how many did now. One gets none back: it runs on beside the slots.
+    pub fn pass_long_tests(&self) -> u32 {
+        let mut g = self.lock();
+        if g.in_use() < g.total {
+            return 0;
+        }
+        let queued = |(id, w): &(&u64, &Waiter)| w.used != Use::Test && g.q.live.contains_key(id);
+        let waiting = g.waiters.iter().filter(queued).count();
+        let beside = g.held.values().filter(|h| h.beside).count();
+        let room = usize::try_from(g.total / 2).unwrap_or(0).max(1);
+        let now = (g.clock)();
+        let mut long: Vec<(Instant, u64)> = (g.held.iter())
+            .filter(|(_, h)| !h.stopped && !h.borrowed && !h.exited && h.pid.is_some())
+            .filter_map(|(&id, h)| h.test_since.map(|t| (t, id)))
+            .filter(|&(t, _)| now.saturating_duration_since(t) >= LONG_TEST)
+            .collect();
+        long.sort_unstable();
+        long.truncate(waiting.min(room.saturating_sub(beside)));
+        for &(_, id) in &long {
+            if let Some(h) = g.held.get_mut(&id) {
+                h.beside = true;
+            }
+            self.stop_changed(&mut g, id);
+        }
+        u32::try_from(long.len()).unwrap_or(u32::MAX)
+    }
+
     /// Held slot `id`'s rustc `pid` is gone.
     fn rustc_gone(&self, id: u64, pid: crate::sys::Pid) {
         let mut g = self.lock();
@@ -2644,7 +3026,7 @@ impl Admission {
                 counts.push(h.kind);
             }
         }
-        if stopped && pid.is_some() {
+        if stopped && pid.is_some() && !g.held[&id].beside {
             // Its codegen tokens are out of the old FIFO until it runs again.
             self.rotate_for(g.held[&id].session.as_ref());
         }
@@ -3231,11 +3613,12 @@ impl Ticket {
     }
 
     /// What it waits for now: memory if it is the head and admitting it would leave less than
-    /// the reserve, else tokens.
+    /// the reserve, room on its drive if that has none, else tokens.
     pub fn waiting_on(&self) -> WaitOn {
-        match self.adm.lock().mem_wait {
+        let g = self.adm.lock();
+        match g.mem_wait {
             Some((id, w)) if id == self.id => w,
-            _ => WaitOn::Tokens,
+            _ => (g.ticket_waits(&g.full_drives(), self.id)).unwrap_or(WaitOn::Tokens),
         }
     }
 
@@ -3463,11 +3846,14 @@ impl SlotGuard {
             return false;
         }
         let mut g = self.adm.lock();
+        let now = (g.clock)();
         let Some(h) = g.held.get_mut(&self.id) else {
             return false;
         };
         h.pid = Some(pid);
         h.start = Some(start);
+        h.since = now;
+        h.rss_seen = AtomicU64::new(0);
         h.predicted = predicted_rss;
         h.exited = false;
         h.stalled = false;
@@ -3629,6 +4015,25 @@ impl Lent {
             unused: 0,
             hold_off: 0,
             backoff: 0,
+        }
+    }
+}
+
+/// A compile on a peer; see [`Admission::sending`].
+#[derive(Debug)]
+pub struct Sent {
+    adm: Arc<Admission>,
+    dir: PathBuf,
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let mut g = self.adm.lock();
+        if let Some(n) = g.sent.get_mut(&self.dir) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.sent.remove(&self.dir);
+            }
         }
     }
 }
@@ -4369,6 +4774,102 @@ mod tests {
         drop((running, quick));
     }
 
+    /// `adm`'s drive 1 runs low, taking `compiles` at once: the target dirs of builds 1 to 9 are
+    /// on it, those of the others on drive 2, which has room.
+    fn low_drive(adm: &Admission, compiles: u32) {
+        let dirs = (1..20).map(|n| (build(n).target_dir, if n < 10 { 1 } else { 2 }));
+        let low = LowDrive {
+            dev: 1,
+            free: 9 * GIB,
+            compiles,
+        };
+        adm.set_low_drives(vec![low], dirs.collect(), Some(2));
+    }
+
+    /// While a drive runs low only so many compiles that write there run at once; each that ends
+    /// lets the next in, those for other drives, build scripts and tests go in past them, and
+    /// they all go in once the drive has room again.
+    #[test]
+    fn a_low_drive_takes_few_compiles_at_once() {
+        let adm = pool(8, 8);
+        low_drive(&adm, 2);
+        assert_eq!(adm.lowest_drive().map(|l| l.compiles), Some(2));
+        let ask = |n| adm.ticket_for(Kind::Local, build(n), 0);
+        let first = ask(1).wait(&|| false).unwrap();
+        let second = ask(2).wait(&|| false).unwrap();
+        let waiting: Vec<Ticket> = (3..=6).map(ask).collect();
+        let now = || waiting.iter().filter(|t| admitted(t)).count();
+        assert_eq!(now(), 0);
+        let on = WaitOn::Drive {
+            free: 9 * GIB,
+            running: 2,
+        };
+        assert_eq!(waiting[0].waiting_on(), on);
+        assert!(!adm.build_can_start(&build(7), 0, Use::Compile));
+        assert!(adm.build_can_start(&build(12), 0, Use::Compile));
+        let elsewhere = ask(11);
+        let script = adm.ticket_using(Kind::Local, build(8), 0, Use::Work);
+        assert!(admitted(&elsewhere) && admitted(&script));
+        drop(first);
+        assert_eq!(now(), 1, "one ended, one goes in");
+        adm.set_low_drives(Vec::new(), HashMap::new(), None);
+        assert_eq!(now(), 4, "room again");
+        assert_eq!(adm.lowest_drive(), None);
+        drop((second, elsewhere, script));
+    }
+
+    /// However full the drive one compile runs, then the next: builds end, if slowly. A compile
+    /// that a running test waits for on a grant waits its turn too, and has it.
+    #[test]
+    fn a_full_drive_still_takes_one_compile() {
+        let adm = pool(4, 4);
+        low_drive(&adm, 0);
+        let test = adm.ticket_using(Kind::Local, build(9), 0, Use::Work);
+        let test = test.wait(&|| false).unwrap();
+        let mut last = None;
+        for n in 1..=5 {
+            let next = adm.ticket_for(Kind::Local, build(n), 0);
+            assert_eq!(admitted(&next), last.is_none(), "{n}");
+            drop(last.take());
+            last = Some(next.wait(&|| false).unwrap());
+        }
+        let (tx, rx) = mpsc::channel();
+        let a = adm.clone();
+        let borrower = std::thread::spawn(move || {
+            let on_wait = |on| tx.send(Some(on)).unwrap();
+            let b = build(9);
+            let r = a.borrow(&b, 0, Use::Compile, None, &|| false, None, &on_wait);
+            tx.send(None).unwrap();
+            r.is_ok()
+        });
+        let on = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(matches!(on, Some(WaitOn::Drive { .. })), "{on:?}");
+        drop(last);
+        assert!(borrower.join().unwrap(), "never went in");
+        drop(test);
+    }
+
+    /// Compiles sent to peers write their results here: with a drive low fewer are away at once,
+    /// none once only one may run here, but for what can run nowhere else.
+    #[test]
+    fn a_low_drive_limits_what_is_sent_away() {
+        let adm = pool(8, 8);
+        let b = build(1);
+        let many: Vec<Sent> = (0..5).map(|_| adm.sending(&b)).collect();
+        assert!(adm.may_send(&b, false), "no drive is low");
+        assert_eq!(adm.target_dirs(), std::slice::from_ref(&b.target_dir));
+        drop(many);
+        low_drive(&adm, 3);
+        let one = adm.sending(&b);
+        assert!(adm.may_send(&b, false));
+        let two = adm.sending(&build(2));
+        assert!(!adm.may_send(&b, false), "of the drive, not the dir");
+        assert!(adm.may_send(&b, true) && adm.may_send(&build(11), false));
+        drop((one, two));
+        low_drive(&adm, 1);
+        assert!(!adm.may_send(&b, false) && adm.may_send(&b, true));
+    }
+
     /// While the queue waits on memory, a request small enough to pass the head has its slot at
     /// once, and [`Admission::can_start_now`] says so; a larger one, and any while memory is under
     /// pressure, queues.
@@ -4487,7 +4988,7 @@ mod tests {
 
     /// How many of 110 queued compiles, every third predicted at 1.5 GiB and the rest at 512
     /// MiB, go in on 18 cores of two 64 GiB machines: one full of idle programs that never
-    /// swapped, and one that did, with swap nearly full.
+    /// swapped, and one that swapped a moment ago.
     #[test]
     fn idle_programs_leave_the_slots_to_compiles() {
         use crate::daemon::memory::tests::{idle_programs_64gib_sample, laptop_64gib_sample};
@@ -4506,7 +5007,7 @@ mod tests {
         };
         let idle = idle_programs_64gib_sample().sample(0.0, 256, false);
         assert!(admits(idle) >= 15);
-        let swapped = laptop_64gib_sample().sample(0.0, 256, false);
+        let swapped = laptop_64gib_sample().sample(0.0, 256, true);
         assert!(admits(swapped) <= 5);
     }
 
@@ -4544,7 +5045,7 @@ mod tests {
         };
         let headroom = |on: WaitOn| match on {
             WaitOn::Memory { headroom, .. } => headroom,
-            WaitOn::Tokens => panic!("a borrowed slot waits on memory only"),
+            on => panic!("a borrowed slot waits on memory only, not {on:?}"),
         };
         let first = headroom(rx.recv().unwrap());
         // A quarter GiB more is free, still short of what it needs.
@@ -5018,6 +5519,51 @@ mod tests {
         let extra = adm.lend_token(owner.id(), false).expect("it runs again");
         assert_eq!(adm.local_in_use(), 2);
         drop((extra, owner));
+        assert_eq!(adm.local_in_use(), 0);
+    }
+
+    /// A test program that has run for a minute lets a waiting build script in, not another
+    /// test; its slot and its extra ones count again for nobody when it ends, and no more than
+    /// half as many programs as there are slots do so at a time.
+    #[test]
+    fn a_long_test_gives_its_slots_to_waiting_builds() {
+        let adm = pool(4, 4);
+        memory(&adm, 60 * GIB, 64 * GIB);
+        let start = Instant::now();
+        let now = Arc::new(Mutex::new(start));
+        let read = now.clone();
+        adm.set_clock(Arc::new(move || *read.lock().unwrap()));
+        let me = std::process::id() as crate::sys::Pid;
+        let own = BuildId::default_for(Kind::Local);
+        let test = || {
+            let t = adm.ticket_using(Kind::Local, own.clone(), GIB, Use::Test);
+            let g = t.wait(&|| false).unwrap();
+            assert!(g.bind_rustc(me, GIB));
+            g
+        };
+        let first = test();
+        let extra = adm.try_acquire_extra(&own, first.id()).unwrap();
+        let (second, third) = (test(), test());
+        assert_eq!(adm.local_in_use(), 4);
+        *now.lock().unwrap() = start + LONG_TEST;
+        assert_eq!(adm.pass_long_tests(), 0, "nothing waits");
+        let more = adm.ticket_using(Kind::Local, own.clone(), GIB, Use::Test);
+        assert_eq!(adm.pass_long_tests(), 0, "only a test waits");
+        drop(more);
+        let script = || adm.ticket_using(Kind::Local, build(7), GIB, Use::Work);
+        let (one, two) = (script(), script());
+        assert_eq!(adm.pass_long_tests(), 2);
+        let (one, two) = (one.wait(&|| false).unwrap(), two.wait(&|| false).unwrap());
+        // Three slots came free, two for the scripts.
+        assert_eq!(adm.local_in_use(), 3);
+        assert_eq!(adm.summary().stopped, 0);
+        let rest: Vec<_> = (0..3).map(|_| script()).collect();
+        assert_eq!(adm.local_in_use(), 4);
+        assert_eq!(adm.pass_long_tests(), 0, "half as many as there are slots");
+        drop(rest);
+        drop((extra, first, second));
+        assert_eq!(adm.local_in_use(), 3);
+        drop((one, two, third));
         assert_eq!(adm.local_in_use(), 0);
     }
 
@@ -6300,6 +6846,86 @@ mod tests {
         }
         drop(slot);
         assert_eq!(adm.summary().local_in_use, 0);
+    }
+
+    /// `adm`'s clock, moved on by what the test sets.
+    fn moving_clock(adm: &Admission) -> Arc<Mutex<Duration>> {
+        let (base, offset) = (Instant::now(), Arc::new(Mutex::new(Duration::ZERO)));
+        let o = offset.clone();
+        adm.set_clock(Arc::new(move || base + *o.lock().unwrap()));
+        offset
+    }
+
+    /// A compile that needs more memory than there is, once aged, is first in line until it goes
+    /// in, whatever else is queued: its every fourth turn may each time fall where nothing has
+    /// room, and the place that frees next would go to another.
+    #[test]
+    fn an_aged_compile_has_the_next_memory_there_is() {
+        let adm = pool(8, 8);
+        memory(&adm, 7 * GIB, 64 * GIB);
+        let offset = moving_clock(&adm);
+        let ask = |i, need| adm.ticket_for(Kind::Local, build(i), need);
+        let mut running: Vec<SlotGuard> = (1..=2)
+            .map(|i| ask(i, 3 * GIB / 2).wait(&|| false).unwrap())
+            .collect();
+        let oldest = ask(3, 5 * GIB);
+        let sibling = ask(3, 5 * GIB);
+        *offset.lock().unwrap() = AGED;
+        // Each round a small compile goes in past the head, a build of one compile comes that
+        // needs more than there is, and one of the two that run ends.
+        let mut later = Vec::new();
+        let mut rounds = 0;
+        while !admitted(&oldest) {
+            assert!(rounds < 8, "never went in");
+            later.push(ask(10 + rounds, 5 * GIB));
+            let at_turn = || adm.lock().q.admits % AGED_SHARE == AGED_SHARE - 1;
+            let small = ask(100 + rounds, TRIFLE);
+            assert!(admitted(&small));
+            drop(small);
+            // The place comes free when it is another's turn.
+            while at_turn() {
+                assert!(admitted(&ask(200 + rounds, TRIFLE)));
+            }
+            running.remove(0);
+            if let Some(i) = later.iter().position(admitted) {
+                running.push(later.remove(i).wait(&|| false).unwrap());
+            }
+            rounds += 1;
+        }
+        assert!(rounds <= 4, "{rounds}");
+        assert!(!admitted(&sibling), "one place, one compile");
+    }
+
+    /// What a compile is predicted to need counts in full while it is young. One that ran for a
+    /// while and holds little counts for about as much again: two large ones that take ten
+    /// minutes to grow would else keep every other compile out all that time.
+    #[test]
+    fn a_long_compile_counts_for_what_it_may_soon_take() {
+        let adm = pool(18, 18);
+        memory(&adm, 14 * GIB, 64 * GIB);
+        let offset = moving_clock(&adm);
+        let running: Vec<SlotGuard> = (1..=2)
+            .map(|i| {
+                let t = adm.ticket_for(Kind::Local, build(i), 11 * GIB);
+                let g = t.wait(&|| false).unwrap();
+                assert!(g.bind_rustc(std::process::id() as crate::sys::Pid, 11 * GIB));
+                g
+            })
+            .collect();
+        let queued: Vec<Ticket> = (3..20)
+            .map(|i| adm.ticket_for(Kind::Local, build(i), GIB))
+            .collect();
+        let n = || queued.iter().filter(|t| admitted(t)).count();
+        assert_eq!(n(), 0, "young");
+        *offset.lock().unwrap() = SETTLED;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while n() < 6 {
+            assert!(Instant::now() < deadline, "{} went in", n());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 14 less the reserve and a GiB or so for each of the two.
+        assert!(n() <= 9, "{}", n());
+        drop(running);
     }
 
     /// The memory gate's looks keep the most a running rustc was seen to hold.

@@ -4,12 +4,13 @@
 //! color), and a dim fill while idle. [`text`] writes them as characters (menus of plain text);
 //! [`square`] draws them as a 16-pixel menu icon (Windows). macOS draws a bar instead.
 
-/// A machine's slots: how many compile this machine's work, how many other machines' work, of
-/// `total`.
+/// A machine's slots: how many compile this machine's work, how many other machines' work, and how
+/// many compiles outside mmrc take, of `total`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Chips {
     pub mine: u32,
     pub others: u32,
+    pub outside: u32,
     pub total: u32,
 }
 
@@ -27,10 +28,10 @@ pub const MOST: u32 = 48;
 impl Chips {
     /// Slots in use.
     pub fn in_use(&self) -> u32 {
-        (self.mine + self.others).min(self.total)
+        (self.mine + self.others + self.outside).min(self.total)
     }
 
-    /// The cells, this machine's work first, then other machines', then idle.
+    /// The cells, this machine's work first, then all other work, then idle.
     pub fn cells(&self) -> Vec<Cell> {
         self.cells_of(MOST)
     }
@@ -70,6 +71,9 @@ impl Chips {
         }
         if self.others > 0 {
             parts.push(format!("{} for other machines", self.others));
+        }
+        if self.outside > 0 {
+            parts.push(format!("{} outside mmrc", self.outside));
         }
         if !parts.is_empty() {
             s.push_str(&format!(": {}", parts.join(", ")));
@@ -138,6 +142,7 @@ mod tests {
         Chips {
             mine,
             others,
+            outside: 0,
             total,
         }
     }
@@ -185,6 +190,15 @@ mod tests {
             "3 of 16 cores: 3 for other machines"
         );
         assert_eq!(chips(0, 0, 16).description(), "0 of 16 cores");
+        let busy = Chips {
+            outside: 5,
+            ..chips(0, 1, 8)
+        };
+        assert_eq!(text(&busy), "▪▪▪▪▪▪▯▯");
+        assert_eq!(
+            busy.description(),
+            "6 of 8 cores: 1 for other machines, 5 outside mmrc"
+        );
     }
 
     /// As a square icon: a grid of four by four, this machine's and idle cells filled, other

@@ -248,7 +248,7 @@ pub enum Doing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Graphic {
     /// A bar filled from the left, in thousandths of its length: `mine` in the accent color,
-    /// then `others` in grey; the rest is empty.
+    /// then `others` (and what runs outside mmrc) in grey; the rest is empty.
     Meter { mine: u16, others: u16 },
     /// A column per value, oldest first, each as high as its share of `top`; with `last`, the
     /// last one (today) stands out.
@@ -287,6 +287,7 @@ impl Graphic {
                     mine: (u32::from(*mine) * CELLS).div_ceil(1000),
                     others: ((u32::from(*mine) + u32::from(*others)) * CELLS).div_ceil(1000)
                         - (u32::from(*mine) * CELLS).div_ceil(1000),
+                    outside: 0,
                     total: CELLS,
                 })
             }
@@ -1353,6 +1354,10 @@ fn fix(code: &str, r: Option<&FarmRow>, st: &Status) -> Option<Cmd> {
             )
             .tip("What runs there finishes; no more comes."),
         ),
+        crate::buildtools::MISSING if reach => {
+            let action = crate::buildtools::answer(r)?;
+            Some(act(format!("{}{on}", capital(&action.describe())), action))
+        }
         "config" if me => Some(open_config()),
         "wrapper_drift" if me => Some(
             Cmd::new("Run mmrc setup…", Command::mmrc(&["setup"]))
@@ -1383,6 +1388,10 @@ fn headline(f: &Found) -> String {
         "toolchain" | "local_toolchain" => "Toolchain problem".to_string(),
         "fallbacks" => "Compiles ran without mmrc".to_string(),
         "outside_mmrc" => "Compiles ran outside mmrc".to_string(),
+        crate::buildtools::MISSING => {
+            let what = f.problem.text.split(':').next().unwrap_or_default();
+            capital(&clip(&clean(what), TITLE_CHARS - 12))
+        }
         "farm_port" => "Farm port can't be opened".to_string(),
         "farm_unreadable" => "Farm can't be read".to_string(),
         "farm_copied" => "Copied from another machine".to_string(),
@@ -1452,6 +1461,16 @@ fn problem_text(f: &Found) -> (String, Option<String>) {
         ("cross_drive", _) => (
             capital(&short(&f.problem.text)),
             Some("Build dirs on the storage drive restore by cloning.".into()),
+        ),
+        (crate::buildtools::MISSING, Some(r)) => (
+            capital(&short(
+                &crate::buildtools::sentence(&r.name, &f.problem).replace('`', ""),
+            )),
+            match crate::buildtools::offered(&f.problem).is_empty() {
+                // What is to be done by hand.
+                true => Some(capital(&short(&f.problem.fix.replace('`', "")))),
+                false => Some("Install?".into()),
+            },
         ),
         // No hint: the command under it does what the daemon's fix for these says.
         ("fallbacks" | "toolchain" | "unreachable" | "outside_mmrc" | "config", _) => {
@@ -1600,6 +1619,17 @@ fn notice_menu(f: &Found, st: &Status) -> Sub {
             Item::Command(problem_fix(f, st)),
         ],
     );
+    let names = crate::buildtools::offered(&f.problem);
+    if let Some(r) = f.row.filter(|r| r.manageable && !names.is_empty()) {
+        let action = Action::Tools {
+            names,
+            without: true,
+        };
+        let machine = r.name.clone();
+        let no = Cmd::new("Don't Offer Again", Command::Act { machine, action })
+            .tip("That machine goes without: commands that need it stay here.");
+        sub.items.push(Item::Command(no));
+    }
     sub.tooltip = Some(text);
     sub
 }
@@ -1629,18 +1659,24 @@ fn machine(r: &FarmRow, st: &Status, report: &Report, warn: bool, my_version: &s
     // still being sent takes none.
     let sent = if is_me { 0 } else { mine_on(st, &r.name) };
     let (mine, others, total) = if is_me {
-        let in_use = st.slots_in_use;
+        let in_use = st.slots_in_use.saturating_sub(st.slots_outside);
         let others = s.served_jobs.min(in_use);
         (in_use - others, others, st.slots_total)
     } else {
-        let in_use = s.slots_in_use.min(s.slots_total);
+        let in_use = (s.slots_in_use.min(s.slots_total)).saturating_sub(s.slots_outside);
         let mine = sent.min(in_use);
         (mine, in_use - mine, s.slots_total)
     };
     let sending = sent.saturating_sub(mine);
+    let outside = if is_me {
+        st.slots_outside
+    } else {
+        s.slots_outside
+    };
     let chips = Chips {
         mine,
         others,
+        outside,
         total,
     };
     let (held, until) = if is_me {
@@ -1667,7 +1703,7 @@ fn machine(r: &FarmRow, st: &Status, report: &Report, warn: bool, my_version: &s
         let mark = kept.map_or(plain, |k| k.2);
         if mine > 0 {
             (Doing::Building, used, mark)
-        } else if others > 0 {
+        } else if others > 0 || outside > 0 {
             (Doing::Busy, used, mark)
         } else if is_me && !report.waiting.is_empty() {
             (Doing::Waiting, "waiting".into(), Mark::Waiting)
@@ -1698,6 +1734,9 @@ fn machine(r: &FarmRow, st: &Status, report: &Report, warn: bool, my_version: &s
         "Compiling",
         match (mine, others) {
             (0, 0) if sending > 0 => format!("{sending} on their way there"),
+            (0, 0) if outside > 0 => {
+                format!("outside mmrc, on {}", count(outside as usize, "core"))
+            }
             (0, 0) => "nothing".into(),
             (m, 0) if is_me => format!("{m} of its own"),
             (0, o) => format!("{o} for other machines"),
@@ -1794,7 +1833,8 @@ fn machine(r: &FarmRow, st: &Status, report: &Report, warn: bool, my_version: &s
         kind: Kind::Machine,
         id,
         note: None,
-        graphic: shown.then(|| Graphic::meter(mine.into(), others.into(), total.into())),
+        graphic: shown
+            .then(|| Graphic::meter(mine.into(), (others + outside).into(), total.into())),
         value,
         dim: doing == Doing::Offline,
         chips: shown.then_some(chips),
@@ -1916,13 +1956,12 @@ fn slots_menu(r: &FarmRow, id: &str, st: &Status) -> Option<Sub> {
     if cores < 2 {
         return None;
     }
-    let total = if r.link == Link::Me {
+    let now = if r.link == Link::Me {
         st.slots_total
     } else {
         s.slots_total
     };
-    // Those that compiles outside mmrc take come back.
-    let now = (total + s.slots_outside).max(1);
+    let now = now.max(1);
     let mut choices = vec![
         (cores, "every core"),
         ((cores * 3).div_ceil(4), "three quarters"),
@@ -2014,7 +2053,9 @@ fn compiling(st: &Status, machines: &[Sub], rows: &[FarmRow]) -> String {
         .count();
     let serving = machines
         .iter()
-        .any(|m| (m.row.as_ref()).is_some_and(|r| r.id == "local" && r.doing == Some(Doing::Busy)));
+        .filter_map(|m| m.row.as_ref())
+        .filter(|r| r.id == "local" && r.doing == Some(Doing::Busy))
+        .any(|r| r.chips.is_some_and(|c| c.others > 0));
     match (serving, helped) {
         (true, 0) => "Compiling for other machines".into(),
         (true, n) => format!("Compiling for {}", count(n, "other machine")),
@@ -3793,6 +3834,21 @@ mod tests {
         );
     }
 
+    /// Compiles outside mmrc fill the bar of a machine as large as it always is, and are nobody's.
+    #[test]
+    fn compiles_outside_mmrc_keep_a_machine_busy() {
+        let c = changed("farm", |_, v| {
+            let s = &mut v.rows[2].summary;
+            (s.slots_in_use, s.slots_outside, s.served_jobs) = (14, 14, 0);
+        });
+        let r = sub(&c, "node-t").row.clone().unwrap();
+        assert_eq!((r.value.as_str(), r.doing), ("14 of 16", Some(Doing::Busy)));
+        let at = r.chips.unwrap();
+        assert_eq!((at.mine, at.others, at.outside, at.total), (0, 0, 14, 16));
+        assert_eq!(fact(&c, "node-t", "Compiling"), "outside mmrc, on 14 cores");
+        assert_eq!(r.graphic.unwrap().text(), "▪▪▪▪▪▪▪▯");
+    }
+
     /// A machine's bar is the slots it says are in use, as `mmrc top` shows them: units whose
     /// files are still on their way there fill none of it.
     #[test]
@@ -4075,6 +4131,67 @@ mod tests {
             })
             .expect("a note");
         assert_eq!(note.mark, Some(Mark::Info));
+    }
+
+    /// What a machine is missing is one note: a yes installs it there, a no is remembered there,
+    /// and what mmrc can't install says what to do.
+    #[test]
+    fn what_a_machine_is_missing_is_one_note_with_its_answer() {
+        let note = |fix: &str| {
+            let c = changed("farm", |_, v| {
+                let r = (v.rows.iter_mut()).find(|r| r.name == "node-s").unwrap();
+                (r.summary.problems).push(demo::problem(
+                    crate::buildtools::MISSING,
+                    "missing ffmpeg: 26 commands stay here",
+                    fix,
+                ));
+            });
+            assert_eq!(badge(&c), badge(&menu("farm")), "no warning on the icon");
+            let mut notes = c.items.iter().filter_map(|i| match i {
+                Item::Submenu(s) if s.title == "node-s: missing ffmpeg" => Some(s.clone()),
+                _ => None,
+            });
+            let one = notes.next().expect("a note");
+            assert!(notes.next().is_none(), "one");
+            one
+        };
+        let says = |s: &Sub| match &s.items[0] {
+            Item::Message { text, hint, .. } => (text.clone(), hint.clone().unwrap_or_default()),
+            i => panic!("{i:?}"),
+        };
+        let does = |s: &Sub| -> Vec<(String, Command)> {
+            (s.items.iter())
+                .filter_map(|i| match i {
+                    Item::Command(c) => Some((c.title.clone(), c.command.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let tools = |without| Command::Act {
+            machine: "node-s".into(),
+            action: Action::Tools {
+                names: vec!["ffmpeg".into()],
+                without,
+            },
+        };
+        let s = note("mmrc farm install node-s ffmpeg");
+        let (text, hint) = says(&s);
+        assert_eq!(text, "Node-s is missing ffmpeg: 26 commands stay here");
+        assert_eq!(hint, "Install?");
+        assert_eq!(
+            does(&s),
+            [
+                ("Install ffmpeg on node-s".to_string(), tools(false)),
+                ("Don't Offer Again".into(), tools(true)),
+            ]
+        );
+        let s = note("install Homebrew on node-s (https://brew.sh), and mmrc can add ffmpeg");
+        assert!(says(&s).1.starts_with("Install Homebrew on node-s"));
+        assert!(
+            does(&s)
+                .iter()
+                .all(|(_, c)| !matches!(c, Command::Act { .. }))
+        );
     }
 
     /// In every state, no problem's or note's words are a command line: the commands under

@@ -1597,6 +1597,7 @@ impl HeldCopy {
             ("MMRC_TEST_ALWAYS_SEND", OsStr::new("0")),
             ("MMRC_TEST_PEER_OVERHEAD_MS", OsStr::new("600000")),
             ("MMRC_TEST_SPECULATE_ANY", OsStr::new("1")),
+            ("MMRC_LOG", OsStr::new("mmrc=debug")),
         ];
         let proxy = proxied
             .then(|| mmrc::test_util::netem::Proxy::start(PeerWorld::address(&p.join("state"))));
@@ -1623,7 +1624,8 @@ impl HeldCopy {
         };
         let parked = Parked::start(&c, &hw.root);
         harness::check(build("one").wait(), "one");
-        assert_eq!(c.stat("remote_compiles"), 1, "the probe: {}", c.stats());
+        let s = c.stats();
+        assert_eq!(n(&s, "remote_compiles"), 1, "the probe: {s}\n{}", c.log());
         let two = build("two");
         wait_until("the copy of two is held on the peer", || job_park.exists());
         assert_eq!(c.stat("speculative_sent"), 1, "{}", c.stats());

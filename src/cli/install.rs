@@ -31,10 +31,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
             // As their subcommands and packages are called.
             "nextest" | "zigbuild" | "xwin" => out.names.push(format!("cargo-{a}")),
             "zig" => out.names.push(extras::ZIGBUILD.into()),
+            n if crate::buildtools::item(n).is_some() => out.names.push(n.into()),
             _ => {
                 return Err(format!(
-                    "{a:?} is nothing it installs: {}",
-                    NAMES.join(", ")
+                    "{a:?} is nothing it installs: {}, {}",
+                    NAMES.join(", "),
+                    crate::buildtools::all_names()
                 ));
             }
         }
@@ -70,13 +72,23 @@ pub(super) fn main(args: &[String]) -> anyhow::Result<i32> {
         )?;
         return Ok(0);
     }
+    let (tools, no_way) = crate::buildtools::to_install(&args.names);
     let missing: Vec<Extra> = if args.names.is_empty() {
         extras::wanted(&Config::load_or_last_good(&crate::config::paths()).0)
     } else {
         (extras::missing().into_iter())
             .filter(|e| args.names.iter().any(|n| n == e.name))
+            .chain(tools)
             .collect()
     };
+    if !no_way.is_empty() {
+        let host = crate::remote::server::host_triple();
+        let how = crate::buildtools::by_hand(&no_way, &host, "");
+        eprintln!("mmrc install: nothing here installs them: {how}");
+        if missing.is_empty() {
+            return Ok(1);
+        }
+    }
     if missing.is_empty() {
         println!("mmrc install: nothing is missing");
     } else {
@@ -93,7 +105,7 @@ pub(super) fn main(args: &[String]) -> anyhow::Result<i32> {
     if args.dry_run {
         return Ok(0);
     }
-    let mut failed = 0;
+    let mut failed = i32::from(!no_way.is_empty());
     for e in &missing {
         println!("{}:", e.name);
         match extras::install(e, true, &|step| println!("  {step}")) {
@@ -201,6 +213,32 @@ fn with_auto(text: &str, on: bool) -> Result<String, String> {
         }
         None => Ok(crate::setup::with_top_key("auto_install", on, text)),
     }
+}
+
+/// `mmrc doctor`'s lines on what machines of the farm are missing that commands of this one need:
+/// the one notice of each, with its answer.
+pub(super) fn farm_lines(socket: &std::path::Path) -> Vec<String> {
+    use crate::farm::{FarmControl, FarmControlReply};
+    use crate::protocol::{Control, ControlReply};
+    let Ok(ControlReply::Farm(FarmControlReply::View(v))) =
+        super::control(socket, Control::Farm(FarmControl::View))
+    else {
+        return Vec::new();
+    };
+    let of = |r: &crate::farm::book::Row| -> Vec<String> {
+        (r.summary.problems.iter())
+            .filter(|p| p.code == crate::buildtools::MISSING)
+            .map(|p| {
+                let ask = match crate::buildtools::offered(p).is_empty() {
+                    true => "",
+                    false => "Install? ",
+                };
+                let said = crate::buildtools::sentence(&r.name, p);
+                format!("{said}. {ask}{}", p.fix)
+            })
+            .collect()
+    };
+    v.rows.iter().flat_map(of).collect()
 }
 
 /// `mmrc doctor`'s line on them.

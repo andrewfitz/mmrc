@@ -915,6 +915,7 @@ pub fn store_owned(name: &str) -> bool {
         || name == crate::daemon::stores::OTHER_ROOTS
         || name == store::STORE_MARKER
         || name == store::SCRUB_CURSOR
+        || name == store::INDEX_FILE
         || name == store::BOOT_FILE
 }
 
@@ -1199,7 +1200,7 @@ fn purge_store(root: &Path, home: &Path, trusted: bool) -> Result<Purged, (PathB
         }
     }
     // The store's own files; a dir of such a name is the user's.
-    for name in [store::BOOT_FILE, store::SCRUB_CURSOR] {
+    for name in [store::BOOT_FILE, store::SCRUB_CURSOR, store::INDEX_FILE] {
         let file = root.join(name);
         if file.is_file()
             && let Err(e) = remove_entry(&file)

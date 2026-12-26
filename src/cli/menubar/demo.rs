@@ -58,6 +58,7 @@ pub fn status() -> Status {
         plain_copy_mounts: Vec::new(),
         last_unknown_flag: None,
         slots_stopped: 0,
+        slots_outside: 0,
         builds: Vec::new(),
         storage: Default::default(),
         jobserver_off: None,

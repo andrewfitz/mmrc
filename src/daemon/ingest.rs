@@ -926,6 +926,7 @@ pub fn ingest(
     if let Err(e) = store.put(&entry_key, &entry) {
         return Ok(store_error(state, "storing entry", &e));
     }
+    crate::daemon::handle::claim(store, &entry_key, &entry, roots);
     drop(held);
     if let Err(e) = store.add_manifest(&unit.prekey, &manifest) {
         return Ok(store_error(state, "storing manifest", &e));

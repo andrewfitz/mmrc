@@ -49,8 +49,8 @@ in any number of checkouts and worktrees.
     and `doc` wait. With `[cargo] pool = true`, plain `cargo` always builds in a pooled dir.
 - **Parallelism:** cargo's `jobs` comes from `cargo-jobs.toml` in mmrc's state dir, included
   from `$CARGO_HOME/config.toml` (cargo 1.94 or newer reads it). The daemon keeps it at the
-  compile slots of this machine and its peers and a few more, so it may exceed this machine's
-  cores; mmrc queues what doesn't fit. A lower `-j` only makes a build slower.
+  compile slots of this machine and its peers and a few more (fewer while several builds run),
+  so it may exceed this machine's cores; mmrc queues what doesn't fit. A lower `-j` only makes a build slower.
 - **Development builds are fast** where `mmrc dev` says so (setup turns it on): threads on free
   cores, your own crates at `opt-level=0`, debug info for backtraces. Release builds never change.
   Put nothing in a project for it: no profile setting, `RUSTFLAGS`, nightly or `-Z` option. A
@@ -66,7 +66,7 @@ in any number of checkouts and worktrees.
   one (`mmrc: on MACHINE: no slot is free here`); `./target` isn't updated. What fails there runs
   here again: the last run counts. To keep one here: `MMRC_OFFLOAD=off`.
 - **Other platforms:** name the target and nothing else: `cargo test --target
-  x86_64-unknown-linux-gnu` (`build`, `test`, `run`, `bench`, `nextest run`). It runs on the
+  x86_64-unknown-linux-gnu` (`build`, `test`, `run`, `bench`, `nextest run`, `check`, `clippy`). It runs on the
   farm's machine of that platform (`mmrc: on MACHINE`), on a copy of the checkout without what
   git ignores; output, exit code and built files come back here. With no such machine it is
   cross-compiled here; tests nothing can run are `NOT RUN`, exit 101. Tool missing? `mmrc install`.
@@ -120,7 +120,7 @@ wait for the same (`serde and 6 more`), how long it has waited and what to do: u
 | `the daemon is restarting` | mmrc is upgrading or restarting | nothing; the build reconnects |
 | `unmanaged mode (...)`, `still queued ... past the queue limit`, `stopped waiting ...` | the compile runs without the daemon: uncached, at most one per core at once | nothing; if it repeats, `mmrc doctor` says why |
 | `no TARGET machine in the farm ...`, `nothing here links for TARGET: ... would` | nothing of that platform is connected; the line says what happens instead, or what to install | tell the user; `mmrc doctor` lists each platform |
-| `disk low` | nothing new is cached | nothing; mmrc frees space |
+| `disk low`, `waiting N s for disk space` | the drive is nearly full: nothing new is cached, or few compiles run at once | nothing; mmrc frees space. Don't start more builds |
 | `the storage folder DIR is missing`, `the drive of the storage folder DIR has not answered for N s` | mmrc's storage drive is unplugged or hangs (on macOS maybe an open dialog about files on a drive, another app's too); builds run uncached | nothing for this build; tell the user, only they can answer the dialog |
 | `cargo's rustc-wrapper is ...`, `copied between drives` | the setup changed, or could be faster | nothing for this build; mention it to the user |
 | any other `mmrc:` line (fetching, pool, overlay, config error) | a step mmrc takes, or a fallback; the build goes on | nothing; if the build fails, see Troubleshooting |
@@ -169,7 +169,7 @@ not sent]), `fallbacks_today` and `fallback_reasons` (compiles run without the d
 | `Blocking waiting for file lock on package cache` | another cargo is fetching; wait |
 | a cargo sits for minutes with no CPU and no child processes, before any compile | a rare cargo lock hang, outside mmrc: interrupt it and run it again |
 | every build recompiles everything | the commands differ in `RUSTFLAGS`, features, profile, target or toolchain; keep them the same |
-| a target dir or an old build's files are gone | mmrc reclaims target dirs it built in once idle 30 days, a day after their worktree is deleted, or idle 3 days when the disk is low, and superseded outputs unused for 7 days; over the storage folder's budget, superseded outputs and idle build dirs go sooner; `mmrc status --here` lists reclaims. Build again: it comes from the cache |
+| a target dir or an old build's files are gone | mmrc reclaims target dirs it built in once idle 30 days, an hour after their worktree is deleted, or idle a day (on a nearly full drive an hour) when the disk is low, and outputs a newer build replaced at once; over the storage folder's budget, idle build dirs go sooner; `mmrc status --here` lists reclaims. Build again: it comes from the cache |
 | a compile error only through mmrc, or a result that looks stale | show `mmrc doctor` and the error to the user; they can compare with `MMRC_DISABLE=1` and list the crate in `local_only` |
 | debugger or panic paths read `/mmrc-src/...` or `/mmrc-target/...` | they stand for the checkout and the target dir: lldb `settings set target.source-map /mmrc-src <checkout>`, gdb `set substitute-path /mmrc-src <checkout>` |
 | Rust from Homebrew/nix/distro: a problem says "<machine> builds with ..., which other machines can't install" | nothing for the build (it compiles here); tell the user the fix it names (`mmrc setup` on that machine for Homebrew rust) |

@@ -632,6 +632,13 @@ const CAPPED_TOKENS: u32 = 1;
 /// eightfold.
 const ASK_AGAIN: Duration = Duration::from_secs(4);
 
+/// How long a build script that others run now leaves before it asks for their result; twice as
+/// long after each, up to eightfold.
+const ASK_OTHERS: Duration = Duration::from_secs(2);
+
+/// The longest it waits for them before it runs too.
+const OTHERS_MAX: Duration = Duration::from_secs(900);
+
 /// A build script with a slot asks once more if it last did longer ago than this.
 const ASK_LAST: Duration = Duration::from_secs(1);
 
@@ -676,10 +683,22 @@ pub fn run_build_script(real: &Path, args: &[OsString]) -> i32 {
     let paths = crate::config::paths();
     use crate::wrapper::scripts::{Looked, lookup};
     let mut store = None;
+    let waits = admit::watch_cargo(AdmitKind::BuildScript);
     if let Some(run) = crate::wrapper::scripts::run_for(real) {
-        match lookup(&paths, &run, false) {
+        let (since, mut pause) = (Instant::now(), ASK_OTHERS);
+        let mut looked = lookup(&paths, &run, false);
+        while looked == Looked::Wait && since.elapsed() < OTHERS_MAX {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(ASK_OTHERS * 8);
+            if admit::started_orphaned(AdmitKind::BuildScript) {
+                eprintln!("mmrc: cargo exited; not running the build script of {krate}");
+                return 1;
+            }
+            looked = lookup(&paths, &run, true);
+        }
+        match looked {
             Looked::Hit => return 0,
-            Looked::Miss { store: true } => store = Some(run),
+            Looked::Miss { store: true } | Looked::Wait => store = Some(run),
             Looked::Miss { store: false } => {}
         }
     }
@@ -700,6 +719,7 @@ pub fn run_build_script(real: &Path, args: &[OsString]) -> i32 {
     let Some(admission) = admission else {
         return 0;
     };
+    drop(waits);
     if matches!(admission, Admission::Admitted(_)) && asked.elapsed() >= ASK_LAST && stored() {
         return 0;
     }

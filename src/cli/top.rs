@@ -813,6 +813,18 @@ impl App {
             }
             KeyCode::Char('t') => return self.act(|_| Some(Action::Tidy), false),
             KeyCode::Char('r') => return self.act(|_| Some(Action::Reload), false),
+            KeyCode::Char('i') => {
+                // The selected machine's notice, else the first there is: the question names it.
+                let has = |r: &&Row| crate::buildtools::answer(r).is_some();
+                let own = self.selected_row().filter(has).map(row_key);
+                let first = || self.view.as_ref()?.rows.iter().find(has).map(row_key);
+                let Some(key) = own.or_else(first) else {
+                    self.message = "no machine is missing something mmrc can install".into();
+                    return None;
+                };
+                self.select(key);
+                return self.act(crate::buildtools::answer, true);
+            }
             KeyCode::Char('R') => return self.act(|_| Some(Action::Restart), true),
             KeyCode::Char('C') => return self.act(|_| Some(Action::ClearCache), true),
             KeyCode::Tab => {
@@ -3339,6 +3351,45 @@ mod tests {
         let s = screen(&a, 120, 50);
         assert!(s.contains("· 1 rustc process ran outside mmrc"), "{s}");
         assert!(!s.contains('▲'), "{s}");
+    }
+
+    /// What a machine is missing waits for a yes: it is shown though it is no problem, and `i`
+    /// asks once, naming the machine, whichever is selected.
+    #[test]
+    fn what_a_machine_is_missing_is_offered() {
+        let mut a = three();
+        for r in &mut a.view.as_mut().unwrap().rows {
+            r.summary.problems.clear();
+        }
+        assert_eq!(a.key(KeyCode::Char('i'), KeyModifiers::NONE), None);
+        assert!(a.message.contains("no machine is missing"), "{}", a.message);
+        let v = a.view.as_mut().unwrap();
+        let r = (v.rows.iter_mut())
+            .find(|r| r.link == Link::Peer && r.manageable)
+            .unwrap();
+        let name = r.name.clone();
+        r.summary.problems.push(Problem {
+            code: crate::buildtools::MISSING.into(),
+            text: "missing ffmpeg: 26 commands stay here".into(),
+            fix: format!("mmrc farm install {name} ffmpeg"),
+        });
+        assert_eq!(crate::farm::view::totals(v).problems, 0);
+        let s = screen(&a, 120, 40);
+        assert!(s.contains("─ Missing 1"), "{s}");
+        assert!(
+            s.contains("missing ffmpeg: 26 commands stay here  → Install? Press i"),
+            "{s}"
+        );
+        assert!(!s.contains("Problems") && !s.contains('▲'), "{s}");
+        assert_eq!(a.key(KeyCode::Char('i'), KeyModifiers::NONE), None);
+        assert!(a.message.starts_with("install ffmpeg on "), "{}", a.message);
+        let yes = a.key(KeyCode::Char('y'), KeyModifiers::NONE);
+        let names = vec!["ffmpeg".to_string()];
+        let without = false;
+        assert_eq!(
+            yes,
+            Some(Request::Act(name, Action::Tools { names, without }))
+        );
     }
 
     /// A problem and its fix are never cut: a fix cut short is no fix. One machine that several

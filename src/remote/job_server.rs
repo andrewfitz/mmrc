@@ -49,7 +49,7 @@ use crate::remote::proto::{
     BLOB_CHUNK, InputFile, JobSpec, NodeId, PeerMsg, PeerReply, RMETA_MAX, Refusal, RemoteOutput,
     Wire, rmeta_fits,
 };
-use crate::remote::server::{PeerConn, send_blobs_against};
+use crate::remote::server::{PeerConn, client_busy_max, send_blobs_against};
 use crate::remote::xfer::{self, Frame, Incoming, Want};
 use crate::spawn::{Io, LongChild, Spec, spawn_long_lived};
 use crate::store::{self, Occurrence, Store};
@@ -327,8 +327,10 @@ fn serve(
     // Compiles of this machine's own queued at arrival come first: the client builds the
     // unit itself. So does a store that takes nothing new: the outputs would be
     // stored here.
-    // The serve switch off (the farm's `serve off`): no new jobs, the running ones finish.
-    if state.admission.waiting_local() > 0
+    // The serve switch off (the farm's `serve off`): no new jobs, the running ones finish. The
+    // same in a daemon that is being replaced: the next one takes them.
+    if state.conns.draining()
+        || state.admission.waiting_local() > 0
         || crate::remote::server::store_full(state)
         || !state.farm.serving(state)
     {
@@ -1170,6 +1172,8 @@ fn send_results(
     // The token goes now; `job`'s view (nothing reads it any more: the
     // outputs are in the store) goes as this returns, not while the client waits for this.
     drop(slot);
+    // From here on a client slow to take them holds up nothing but this thread.
+    conn.patient()?;
     let read = reading.elapsed();
     let sending = Instant::now();
     // Pushed: the outputs too small for the client to hold part of one from an earlier
@@ -1238,8 +1242,9 @@ fn send_results(
         return Ok(());
     }
     loop {
-        match conn.recv(Some(state.opts.remote_silence)) {
+        match conn.recv(Some(client_busy_max(state))) {
             Ok(PeerMsg::Pull { list, wire }) => {
+                conn.progress();
                 sent += send_blobs_against(state, conn, store, &list, wire, &pulls)?;
             }
             Ok(PeerMsg::Done) => break,
@@ -1616,7 +1621,7 @@ fn receive_inputs(
             .collect();
         let mut incoming = Incoming::new(store, wants).against(shown).sent_by(*client);
         while !incoming.done() {
-            match conn.recv(Some(state.opts.remote_silence))?.into_frame() {
+            match conn.recv(Some(client_busy_max(state)))?.into_frame() {
                 Ok(f) => drop(incoming.take(f)?),
                 Err(m) if *m == PeerMsg::Cancel => return Ok(None),
                 Err(other) => bail!("expected the blobs sent ahead, got {other:?}"),
@@ -1825,7 +1830,7 @@ fn receive_blobs(
         .against(allowed)
         .sent_by(claims.client);
     while !incoming.done() {
-        let frame = match conn.recv(Some(state.opts.remote_silence))?.into_frame() {
+        let frame = match conn.recv(Some(client_busy_max(state)))?.into_frame() {
             Ok(f) => f,
             Err(m) if *m == PeerMsg::Cancel => return Ok(None),
             Err(other) => {

@@ -2560,6 +2560,8 @@ pub(crate) fn timeout_set(r: io::Result<()>) -> io::Result<()> {
 /// sends nothing for that long times out, however long a large frame takes to arrive.
 struct Reader<'a> {
     stream: &'a UnixStream,
+    /// The connection under it: what waits there came, whether or not this process got to it.
+    tcp: Option<&'a std::net::TcpStream>,
     deadline: Instant,
     silence: Option<Duration>,
     n: &'a mut u64,
@@ -2567,13 +2569,41 @@ struct Reader<'a> {
     armed: bool,
     /// When the first bytes came.
     first: Option<Instant>,
+    /// How often the peer looked silent and was not ([`Reader::spoke`]).
+    late: u32,
+}
+
+/// How often a read waits on for bytes that came but were not passed on yet.
+const LATE_MAX: u32 = 5;
+
+impl Reader<'_> {
+    /// Whether the peer, silent as far as this stream tells, did send something: this machine
+    /// was too busy (a full disk, memory short, a pause) to pass it on. The read goes on then.
+    fn spoke(&mut self) -> bool {
+        use crate::sys::net::{POLLIN, entry, poll, raw};
+        let Some((silence, tcp)) = self.silence.zip(self.tcp) else {
+            return false;
+        };
+        // The stream first: what was passed on after the read gave up.
+        let mut fds = [entry(raw(self.stream), POLLIN), entry(raw(tcp), POLLIN)];
+        let came = poll(&mut fds, 0).is_ok_and(|n| n > 0);
+        if !came || self.late >= LATE_MAX {
+            return false;
+        }
+        self.late += 1;
+        self.deadline = Instant::now() + silence;
+        true
+    }
 }
 
 impl Read for Reader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let mut left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "peer silent"));
+            if !self.spoke() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "peer silent"));
+            }
+            left = self.deadline.saturating_duration_since(Instant::now());
         }
         // Not a syscall per read (a 4 MiB chunk comes in many). With `silence`,
         // every read that gets bytes moves the deadline to `silence` from then, so the timeout
@@ -2597,6 +2627,10 @@ impl Read for Reader<'_> {
                 Ok(k)
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if self.spoke() {
+                    // `read_exact` reads on after this one.
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 Err(io::Error::new(io::ErrorKind::TimedOut, "peer silent"))
             }
             Err(e) => Err(e),
@@ -2690,11 +2724,13 @@ impl Session {
     fn reader(&mut self, deadline: Instant, silence: Option<Duration>) -> Reader<'_> {
         Reader {
             stream: &self.stream,
+            tcp: self.tcp.as_ref(),
             deadline,
             silence,
             n: &mut self.received,
             armed: false,
             first: None,
+            late: 0,
         }
     }
 
@@ -3830,6 +3866,30 @@ mod tests {
         let e = s.recv(Duration::from_millis(300)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
         assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    /// A peer whose bytes are on this machine already is not silent, however long this machine
+    /// takes to pass them on.
+    #[test]
+    fn a_peer_is_not_silent_while_its_bytes_wait_here() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut far = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut s, passes_on) = session_pair();
+        s.tcp = Some(listener.accept().unwrap().0);
+        far.write_all(b"what the peer sent").unwrap();
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            crate::protocol::write_frame(&mut &passes_on, &PeerReply::Heartbeat).unwrap();
+            passes_on
+        });
+        assert_eq!(
+            s.recv(Duration::from_millis(300)).unwrap(),
+            PeerReply::Heartbeat
+        );
+        // Not for ever.
+        let _open = slow.join().unwrap();
+        let e = s.recv(Duration::from_millis(100)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
     }
 
     /// A pull that fails on a frame (here a blob whose bytes are not its

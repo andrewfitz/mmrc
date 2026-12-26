@@ -31,7 +31,10 @@ use crate::store::OutputRef;
 use crate::toolchain::{ToolchainId, ToolchainOrigin};
 use serde::{Deserialize, Serialize};
 
-/// Version of the peer protocol, sent in the byte hello; a peer refuses any other.
+/// Version of the peer protocol, sent in the byte hello; a peer refuses any other. Raised when
+/// a machine does something else with a message that looks the same: a message that looks
+/// different is told by the wire hash ([`crate::WIRE`]), and builds that agree on both work
+/// together, whatever else changed between them.
 pub const PEER_PROTOCOL: u32 = 2;
 /// Largest blob chunk in one frame.
 pub const BLOB_CHUNK: usize = 4 << 20;

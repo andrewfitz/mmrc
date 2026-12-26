@@ -2662,6 +2662,101 @@ fn work_started_after_its_cargo_died_never_runs() {
     assert_eq!(n(&s, "requests"), 0, "{s}");
 }
 
+/// Work that waits for a daemon that is there but says nothing (stopped, stalled) ends soon after
+/// its cargo was killed: its waits add up to minutes, and an agent that kills its build and starts
+/// it again would leave a set of them each time.
+#[cfg(unix)]
+#[test]
+fn work_waiting_on_a_silent_daemon_ends_with_its_cargo() {
+    let w = World::new();
+    let dir = w.rf_dir("rf");
+    let root = w.root.clone();
+    std::fs::create_dir_all(&dir).unwrap();
+    // Connections are taken (by the backlog) and never answered.
+    let _silent = std::os::unix::net::UnixListener::bind(dir.join("daemon.sock")).unwrap();
+    let marker = root.join("ran");
+    let real = program(
+        &root.join("build-script-real"),
+        r#"fn main() {
+    let me = std::env::current_exe().unwrap();
+    std::fs::write(me.with_file_name("ran"), "").unwrap();
+}"#,
+    );
+    let src = root.join("waiting.rs");
+    std::fs::write(&src, "pub fn waiting() -> u32 { 1 }\n").unwrap();
+    let out = root.join("target");
+    std::fs::create_dir_all(&out).unwrap();
+    let rustc = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    let rustc = PathBuf::from(String::from_utf8(rustc.stdout).unwrap().trim()).join("bin/rustc");
+    let runs: [(&str, Vec<&std::ffi::OsStr>); 2] = [
+        (
+            "build script",
+            vec!["build-script".as_ref(), real.as_os_str()],
+        ),
+        (
+            "compile",
+            vec![
+                rustc.as_os_str(),
+                "--crate-name".as_ref(),
+                "waiting".as_ref(),
+                "--crate-type".as_ref(),
+                "lib".as_ref(),
+                "--emit=dep-info,metadata,link".as_ref(),
+                src.as_os_str(),
+                "--out-dir".as_ref(),
+                out.as_os_str(),
+            ],
+        ),
+    ];
+    for (what, args) in runs {
+        let pidfile = root.join(format!("{}.pid", what.replace(' ', "-")));
+        // The cargo: a shell that waits for the work it started.
+        let mut c = Command::new("/bin/sh");
+        scrub(&mut c);
+        test_home(&mut c, &dir);
+        let mut cargo = c
+            .env("MMRC_DIR", &dir)
+            .env("MMRC_AUTOSTART", "0")
+            .env("CARGO_PKG_NAME", "waiting")
+            .current_dir(&root)
+            .args(["-c", "f=$1; shift; \"$@\" & echo $! > \"$f\"; wait", "sh"])
+            .arg(&pidfile)
+            .arg(BIN)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = || {
+            std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<mmrc::sys::Pid>().ok())
+        };
+        until(&format!("the {what} started"), || started().is_some());
+        let pid = started().unwrap();
+        // It waits: longer than the watch takes to look, with its cargo there.
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(mmrc::sys::alive(pid), "the {what} did not wait");
+        cargo.kill().unwrap();
+        cargo.wait().unwrap();
+        let killed = Instant::now();
+        until(&format!("the waiting {what} ended"), || {
+            !mmrc::sys::alive(pid)
+        });
+        assert!(
+            killed.elapsed() < Duration::from_secs(20),
+            "the {what} outlived its cargo by {:?}",
+            killed.elapsed()
+        );
+    }
+    assert!(!marker.exists(), "the build script ran");
+    assert!(!out.join("libwaiting.rlib").exists(), "the compile ran");
+}
+
 /// A borrowed follower whose wait gave up because its leader was queued, and
 /// whose leader is admitted right after, still reruns: it is never left without a reply (its
 /// wrapper would then say the daemon restarted). Cores 2, both held by admitted work: the

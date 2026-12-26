@@ -9,6 +9,7 @@
 
 use crate::Digest;
 use crate::away::What;
+use crate::daemon::hooks::HookPoint;
 use crate::daemon::state::State;
 use crate::hashcache::hex;
 use crate::remote::proto::{
@@ -25,6 +26,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -630,6 +632,9 @@ fn serve_on(
         let why = format!("{me} runs no commands of other machines (accept_commands is off there)");
         return refuse(conn, why);
     }
+    if let Some(why) = state.stores.drive_hangs() {
+        return refuse(conn, format!("{me}: {why}"));
+    }
     if crate::remote::server::store_full(state) {
         return refuse(conn, format!("{me} is short of disk space"));
     }
@@ -743,6 +748,16 @@ fn environment(
         set(&mut env, k, v);
     }
     set(&mut env, AWAY_ENV, "1");
+    // The tools mmrc installed here, after the user's own.
+    let more = crate::buildtools::download::dirs();
+    if !more.is_empty() {
+        let had = (env.iter().find(|(k, _)| crate::extras::is_path(k))).map(|(_, v)| v.clone());
+        let had = had.unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(std::env::split_paths(&had).chain(more)) {
+            env.retain(|(k, _)| !crate::extras::is_path(k));
+            env.push(("PATH".into(), path));
+        }
+    }
     if let Some((k, v)) = crate::sys::emulated_libs() {
         set(&mut env, k, &v.to_string_lossy());
     }
@@ -1305,15 +1320,58 @@ pub enum RunEnd {
     Lost(String),
     /// It ran, and changed these files of the checkout there ([`Back::Changed`]).
     Wrote(Vec<String>),
+    /// It was not sent: the drive of the storage here hangs, and with it most likely what reads
+    /// the checkout. How long it has not answered.
+    Unread(String),
 }
 
-/// Run `r` on its machine, passing on to `conn` what it prints and from it what it reads.
+/// How often a command that has not started yet looks whether the storage's drive still answers.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// Run `r` on its machine, passing on to `conn` what it prints and from it what it reads. While
+/// it has not started there, a drive here that hangs ends the wait for it, though not the read
+/// that hangs with the drive.
 pub(crate) fn ask(
     state: &State,
     conn: crate::daemon::conn::Conn,
+    r: RunRequest,
+) -> anyhow::Result<()> {
+    let copy = r.spec.roots.first().map_or("", |(c, _)| c);
+    let _runs = (r.spec.back == Back::Changed).then(|| state.offloaded.begin(&r.to, copy));
+    if let Some(why) = state.stores.drive_hangs() {
+        conn.send_final(&crate::protocol::ServerMsg::RunEnd(RunEnd::Unread(why)))?;
+        return Ok(());
+    }
+    let given_up = AtomicBool::new(false);
+    let (starting, over) = mpsc::channel::<()>();
+    std::thread::scope(|sc| {
+        let (conn, given_up) = (&conn, &given_up);
+        sc.spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = over.recv_timeout(LOOK) {
+                if let Some(why) = state.stores.drive_hangs() {
+                    given_up.store(true, Ordering::Relaxed);
+                    let end = crate::protocol::ServerMsg::RunEnd(RunEnd::Unread(why));
+                    let _ = conn.send_final(&end);
+                    conn.shutdown_read();
+                    return;
+                }
+            }
+        });
+        ask_there(state, conn, r, starting, given_up)
+    })
+}
+
+/// [`ask`], which waits for it no more once it `given_up`; `starting` is dropped as the command
+/// starts.
+fn ask_there(
+    state: &State,
+    conn: &crate::daemon::conn::Conn,
     mut r: RunRequest,
+    starting: mpsc::Sender<()>,
+    given_up: &AtomicBool,
 ) -> anyhow::Result<()> {
     use crate::protocol::{ClientMsg, ServerMsg};
+    let mut starting = Some(starting);
     conn.set_beating(true);
     // However long the command says nothing: a peer that is gone shows in its silence.
     conn.waiting(true);
@@ -1325,7 +1383,12 @@ pub(crate) fn ask(
     let Some(peer) = (state.peers.sessions().into_iter()).find(|h| h.host() == to) else {
         return not(format!("{to} is not connected"));
     };
-    if let Err(e) = digest_all(state, &mut r) {
+    state.opts.hooks.fire(HookPoint::BeforeRunRead);
+    let read = digest_all(state, &mut r);
+    if given_up.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Err(e) = read {
         return not(e);
     }
     let mut s = match peer.open_run() {
@@ -1364,7 +1427,6 @@ pub(crate) fn ask(
         let (mut started, mut exit) = (false, None);
         let mut wrote = Vec::new();
         let copy = r.spec.roots.first().map_or("", |(c, _)| c);
-        let _runs = (r.spec.back == Back::Changed).then(|| state.offloaded.begin(&to, copy));
         let res = (|| -> io::Result<()> {
             s.send(&first)?;
             loop {
@@ -1386,6 +1448,10 @@ pub(crate) fn ask(
                         send_files(&peer, &mut s, &list, &sources)?;
                     }
                     PeerReply::Ready { .. } => {
+                        drop(starting.take());
+                        if given_up.load(Ordering::Relaxed) {
+                            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                        }
                         started = true;
                         conn.send(&ServerMsg::Remote { host: to.clone() })?;
                     }

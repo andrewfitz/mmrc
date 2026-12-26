@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "mmrc"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1437,6 +1437,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "find-msvc-tools",
+ "flate2",
  "getrandom 0.2.17",
  "hmac",
  "ksni",

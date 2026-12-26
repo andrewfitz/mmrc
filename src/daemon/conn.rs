@@ -731,6 +731,8 @@ pub(crate) struct Registry {
 struct RegistryInner {
     next: u64,
     conns: HashMap<u64, Weak<OutInner>>,
+    /// Those of `conns` that serve another machine ([`Registry::hold_for_peer`]).
+    peers: std::collections::HashSet<u64>,
     /// Requests that ended within [`crate::farm::book::JOB_SHOWN`], oldest first.
     ended: VecDeque<EndedEntry>,
 }
@@ -748,6 +750,7 @@ impl Registry {
     fn remove(&self, id: u64, ended: Option<(BoardId, Option<crate::farm::JobEnd>)>) {
         let mut g = lock(&self.inner);
         g.conns.remove(&id);
+        let last_peer = g.peers.remove(&id) && g.peers.is_empty();
         if let Some((id, end)) = ended {
             let at = Instant::now();
             Self::prune(&mut g.ended, at);
@@ -756,7 +759,7 @@ impl Registry {
             }
             g.ended.push_back(EndedEntry { id, end, at });
         }
-        if g.conns.is_empty() {
+        if g.conns.is_empty() || last_peer {
             self.gone.notify_all();
         }
     }
@@ -851,6 +854,26 @@ impl Registry {
         let id = g.next;
         g.conns.insert(id, Weak::new());
         Held(self.clone(), id)
+    }
+
+    /// [`Registry::hold`] for what this daemon does for another machine (a job, a pull, a whole
+    /// build). After a handover it may take longer than a drain waits
+    /// ([`Registry::wait_peers`]): nothing here waits for it.
+    pub(crate) fn hold_for_peer(self: &Arc<Self>) -> Held {
+        let held = self.hold();
+        lock(&self.inner).peers.insert(held.1);
+        held
+    }
+
+    /// Wait until nothing is done for another machine any more, or `limit` passes. True if
+    /// nothing is.
+    pub(crate) fn wait_peers(&self, limit: Duration) -> bool {
+        let g = lock(&self.inner);
+        let (g, _) = self
+            .gone
+            .wait_timeout_while(g, limit, |g| !g.peers.is_empty())
+            .unwrap_or_else(|p| p.into_inner());
+        g.peers.is_empty()
     }
 
     /// The daemon is draining: no request is admitted or followed any more.
@@ -1823,6 +1846,27 @@ mod tests {
         assert!(reg.wait_empty(Duration::from_secs(60)));
     }
 
+    /// What is done for another machine is waited for past the drain of the requests here, and
+    /// only that.
+    #[test]
+    fn what_other_machines_run_here_is_waited_for_by_itself() {
+        let reg = Arc::new(Registry::default());
+        let (own, job) = (reg.hold(), reg.hold_for_peer());
+        assert_eq!(reg.drain(), 0);
+        let short = Duration::from_millis(10);
+        assert!(!reg.wait_empty(short) && !reg.wait_peers(short));
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(job);
+            });
+            assert!(reg.wait_peers(Duration::from_secs(60)));
+        });
+        assert!(!reg.wait_empty(short), "a request of this machine's own");
+        drop(own);
+        assert!(reg.wait_empty(short));
+    }
+
     /// A heartbeat thread that could not be started is tried again by the next
     /// use; once it runs, never started twice.
     #[test]
@@ -2191,7 +2235,8 @@ mod tests {
             "first notice after {t1:?}, before its state"
         );
         assert!(
-            *t2 >= *t1 + every - Duration::from_millis(5),
+            // From when it was due at the earliest: this side may read the first one late.
+            started + *t2 >= ready + every - Duration::from_millis(5),
             "{t1:?} then {t2:?}"
         );
         assert_eq!(n1.krate, "core_lib");

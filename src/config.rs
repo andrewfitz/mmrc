@@ -117,9 +117,9 @@ pub struct Config {
     /// The daemon's log level, as a `tracing` filter (default `info`; `MMRC_LOG` wins).
     /// Followed on reload.
     pub log: Option<String>,
-    /// Swap-outs, in pages per second over the last 10 s, above which admission treats memory
-    /// as under pressure (default 256). On Linux in pages of 16 KiB, and the lower of the rates
-    /// at which they go out and come back: idle memory going out is no pressure.
+    /// Pages of 16 KiB per second, over the last 10 s, that go out to swap and come back (the
+    /// lower of the two rates), above which admission treats memory as under pressure (default
+    /// 256). Idle memory going out is no pressure.
     pub swapout_warn_pages_per_s: Option<u64>,
     /// MiB of memory no compile is admitted into (default: 12.5% of the RAM, or of the
     /// cgroup's limit, at most 4096). Followed on reload.
@@ -1024,7 +1024,7 @@ const CACHE_SIZE_GB: u64 = 50;
 const POOL_MAX_GB: u64 = 200;
 /// What `mmrc config` shows for the tidy keys left unset (the daemon's `Options` hold the
 /// same defaults: `server::UNIT_KEEP`, `GONE_IDLE`, `STALE_IDLE`).
-const TIDY_UNIT_DAYS: u64 = 7;
+const TIDY_UNIT_DAYS: u64 = 1;
 const GONE_IDLE_DAYS: u64 = 1;
 const STALE_IDLE_DAYS: u64 = 30;
 

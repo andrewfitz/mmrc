@@ -1,6 +1,6 @@
 [package]
 name = "mmrc"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 # `mmrc-trampoline` (src/bin) is the small native build-script trampoline.
 default-run = "mmrc"
@@ -19,7 +19,7 @@ exclude = [".superpowers/", "scripts/", "deny.toml"]
 # When this version was released, seconds since the epoch: what a build of the published package
 # gives as its build time (`build.rs`). Set with each new version.
 [package.metadata.released]
-"1.4.0" = 1798279500
+"1.4.1" = 1798327415
 
 [features]
 default = ["discovery"]
@@ -62,6 +62,8 @@ hmac = "0.12"
 sha2 = "0.10"
 # Per-frame compression of blobs between machines (C libzstd).
 zstd = { version = "0.13", default-features = false }
+# The zip files some build tools come in (`src/buildtools/download.rs`), in pure Rust.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Windows: AF_UNIX sockets for the daemon channel, and the Win32 calls behind `src/sys`.
 [target.'cfg(windows)'.dependencies]

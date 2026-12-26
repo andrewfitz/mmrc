@@ -154,6 +154,8 @@ pub struct State {
     pub compile_times: Arc<crate::daemon::lead::CompileTimes>,
     /// Recent build-script run times per package: their loans' ranks (kept across restarts).
     pub script_runs: Arc<crate::daemon::handle::ScriptRuns>,
+    /// Who runs the build scripts that have no stored run yet.
+    pub script_turns: crate::daemon::scripts::Turns,
     /// Which checkouts built in each target dir lately (kept across restarts).
     pub target_users: crate::daemon::handle::TargetUsers,
     /// The builds running, for each unit's slack.
@@ -170,6 +172,8 @@ pub struct State {
     pub class_notes: crate::daemon::lead::ClassNotes,
     /// Missing tools installed in the background (`auto_install`).
     pub extras: Arc<crate::extras::Background>,
+    /// The tools and libraries builds need: what is here, and what comes.
+    pub tools: crate::buildtools::Here,
     /// This daemon's part in a handoff: as the predecessor or the successor.
     pub handoff: crate::daemon::handoff::Handoff,
 }
@@ -370,6 +374,7 @@ impl State {
             script_runs: Arc::new(crate::daemon::handle::ScriptRuns::open(
                 &paths.dir.join(crate::daemon::handle::SCRIPT_RUNS_FILE),
             )),
+            script_turns: Default::default(),
             target_users: crate::daemon::handle::TargetUsers::open(
                 &paths.dir.join(crate::daemon::handle::TARGET_USERS_FILE),
             ),
@@ -379,6 +384,7 @@ impl State {
             prefetch: Default::default(),
             spec_runs: Default::default(),
             extras: Default::default(),
+            tools: Default::default(),
             class_notes: crate::daemon::lead::ClassNotes::open(
                 &paths.dir.join(crate::daemon::lead::CLASS_NOTES_FILE),
             ),
@@ -402,10 +408,11 @@ impl State {
         *self.config_error.lock().unwrap_or_else(|p| p.into_inner()) = error;
     }
 
-    /// Compile slots: (total, in use): the pool's tokens, and those in use. With the
-    /// jobserver, what its current FIFO lacks (implicit and codegen tokens alike: its real
-    /// availability); without, the implicit tokens held. Never above the total: slots of
-    /// stopped rustc are apart ([`State::slots_stopped`]), and resumed ones may
+    /// Compile slots: (total, in use). The total is what the config gives the machine, whatever
+    /// runs; compiles outside mmrc and those of a daemon that drains are in use. With the
+    /// jobserver, in use is also what its current FIFO lacks (implicit and codegen tokens alike:
+    /// its real availability); without, the implicit tokens held. Never above the total: slots
+    /// of stopped rustc are apart ([`State::slots_stopped`]), and resumed ones may
     /// oversubscribe for a while.
     pub fn slots_summary(&self) -> (u32, u32) {
         let s = self.admission.summary();
@@ -413,7 +420,14 @@ impl State {
             Some(free) => s.total.saturating_sub(free),
             None => s.local_in_use + s.remote_in_use,
         };
-        (s.total, in_use.min(s.total))
+        let in_use = in_use.min(s.total).saturating_add(s.external);
+        (s.cores, in_use.min(s.cores))
+    }
+
+    /// The slots in use that compiles outside mmrc take.
+    pub fn slots_outside(&self) -> u32 {
+        let s = self.admission.summary();
+        s.outside.min(s.cores)
     }
 
     /// Slots held by a rustc stopped for `stopped_for`: not in use, their tokens back in the
@@ -431,6 +445,7 @@ impl State {
                 krate: t.label,
                 state: match (t.waiting_on, t.position) {
                     (WaitOn::Memory { .. }, _) => WAITING_ON_MEMORY.to_string(),
+                    (WaitOn::Drive { .. }, _) => crate::farm::WAITS_FOR_SPACE.to_string(),
                     (WaitOn::Tokens, Some(k)) => format!("queued {k} of {n}"),
                     (WaitOn::Tokens, None) => format!("queued (of {n})"),
                 },
@@ -716,6 +731,13 @@ mod tests {
         assert_eq!(st.slots_summary(), (3, 0));
         let _g = st.admission.try_acquire(Kind::Local).unwrap();
         assert_eq!(st.slots_summary(), (3, 1));
+        // What runs outside mmrc is busy; the machine stays as large as it is.
+        st.admission.set_external(1);
+        assert_eq!((st.slots_summary(), st.slots_outside()), ((3, 2), 1));
+        st.admission.set_external(9);
+        assert_eq!((st.slots_summary(), st.slots_outside()), ((3, 3), 3));
+        st.admission.set_external(0);
+        assert_eq!((st.slots_summary(), st.slots_outside()), ((3, 1), 0));
         let fifo = st.jobserver().expect("jobserver");
         assert_eq!(fifo.tokens(), 3, "one pool: the FIFO holds every token");
         assert!(st.started_by.get().is_none());

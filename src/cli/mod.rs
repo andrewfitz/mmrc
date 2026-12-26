@@ -172,6 +172,7 @@ Whose builds go first here (the user's call):
 What builds here need and this machine lacks:
   mmrc install [<name>...] [--yes]  show the missing tools (cargo-nextest, what builds for other
                                  platforms, emulators), ask once, install them
+  mmrc install ffmpeg        (or cmake, openssl, ...) a tool or library a build needs, by name
   mmrc install --dry-run     only show them
   mmrc install --auto|--no-auto  and from now on mmrc installs what a command needs before it
                                  runs, and the rest in the background, or it does not

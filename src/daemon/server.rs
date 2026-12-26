@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A flight leader whose rustc (with its descendants) used no CPU for this long is demoted:
 /// its followers elect a new leader. `Options::leader_stall`.
@@ -36,6 +36,9 @@ pub const STALL: Duration = Duration::from_secs(60);
 /// How often every open store is evicted regardless of writes (writes past the cap, and a
 /// volume below the free-space floor, start a pass at once; so does opening a store).
 pub const EVICT_EVERY: Duration = Duration::from_secs(600);
+/// A cached build no checkout is at any more is deleted this long after its checkout has a newer
+/// one ([`crate::store::Store::drop_superseded`]).
+const SUPERSEDED_AFTER: Duration = Duration::from_secs(1);
 
 /// How often the storage folder's drive is looked at between budget passes
 /// ([`crate::daemon::stores::Stores::make_room`]): builds can fill one in minutes.
@@ -88,6 +91,9 @@ pub const MEMBER_GRACE: Duration = Duration::from_secs(30);
 /// A draining daemon (SIGTERM, SIGINT, a replaced binary) waits at most this long for the
 /// requests it admitted before it exits. Service stop timeouts are 10 s longer.
 pub const DRAIN_MAX: Duration = Duration::from_secs(120);
+/// How long a daemon that handed over stays, past its drain, for the jobs and whole builds it
+/// still runs for other machines.
+const HANDED_PEERS_MAX: Duration = Duration::from_secs(4 * 3600);
 /// A drain a signal began ends the process this long after `drain_max` at the latest, whatever
 /// still runs (inside the service managers' 10 s).
 const EXIT_GRACE: Duration = Duration::from_secs(5);
@@ -125,14 +131,31 @@ pub const GONE_IDLE: Duration = Duration::from_secs(86_400);
 /// Any target dir is reclaimed after this long idle, whatever the free space (config
 /// `stale_idle_days`).
 pub const STALE_IDLE: Duration = Duration::from_secs(30 * 86_400);
-/// A superseded unit unused this long may be pruned (config `tidy_unit_days`).
-pub const UNIT_KEEP: Duration = Duration::from_secs(7 * 86_400);
+/// A superseded unit unused this long goes with the tidy pass (config `tidy_unit_days`): one of
+/// another command, or of other features, than what was built since. For the others see
+/// [`OLDER_KEEP`].
+pub const UNIT_KEEP: Duration = Duration::from_secs(86_400);
 /// The watchdog queues a budget pass over the storage folder this often (see
 /// [`crate::daemon::budget`]).
 pub const BUDGET_EVERY: Duration = Duration::from_secs(1800);
 /// While the storage folder's drive is nearly full, a budget pass is queued this many times as
 /// often.
 const LOW_BUDGET_DIVISOR: u32 = 6;
+/// A unit in any target dir the daemon served goes this long after a newer build took its place
+/// ([`crate::daemon::tidy::replaced_units`]): as soon as that build has ended, unless
+/// `tidy_unit_days` says otherwise.
+pub const OLDER_KEEP: Duration = Duration::ZERO;
+/// In those dirs a unit goes once no build has used it for this long, superseded or
+/// not, whatever the budget. Those of each profile dir's newest build, and what they were built
+/// from, stay.
+pub const UNUSED_KEEP: Duration = Duration::from_secs(86_400);
+/// In the storage folder, how long a workspace must be idle to be reclaimed whatever the budget:
+/// its checkout gone (as for a target dir elsewhere), not built for long.
+pub const WORKSPACE_IDLE: crate::daemon::budget::Idle = crate::daemon::budget::Idle {
+    gone: Duration::from_secs(3600),
+    stale: Duration::from_secs(7 * 86_400),
+    last: Duration::MAX,
+};
 /// Over budget, a superseded unit unused this long may be pruned.
 pub const PRESSURE_KEEP: Duration = Duration::from_secs(2 * 3600);
 /// Over budget, how long a workspace must be idle to be reclaimed: its checkout gone, not
@@ -283,6 +306,12 @@ pub struct Options {
     pub storage_budget: Option<u64>,
     /// See [`BUDGET_EVERY`].
     pub budget_every: Duration,
+    /// See [`OLDER_KEEP`].
+    pub older_keep: Duration,
+    /// See [`UNUSED_KEEP`].
+    pub unused_keep: Duration,
+    /// See [`WORKSPACE_IDLE`].
+    pub workspace_idle: crate::daemon::budget::Idle,
     /// See [`PRESSURE_KEEP`].
     pub pressure_keep: Duration,
     /// See [`BUDGET_IDLE`].
@@ -345,6 +374,9 @@ impl Options {
             toolchain_keep: TOOLCHAIN_KEEP,
             storage_budget: None,
             budget_every: BUDGET_EVERY,
+            older_keep: OLDER_KEEP,
+            unused_keep: UNUSED_KEEP,
+            workspace_idle: WORKSPACE_IDLE,
             pressure_keep: PRESSURE_KEEP,
             budget_idle: BUDGET_IDLE,
         }
@@ -399,6 +431,8 @@ impl Options {
             ("MMRC_TEST_UNIT_KEEP_MS", &mut self.unit_keep),
             ("MMRC_TEST_TOOLCHAIN_KEEP_MS", &mut self.toolchain_keep),
             ("MMRC_TEST_BUDGET_EVERY_MS", &mut self.budget_every),
+            ("MMRC_TEST_OLDER_KEEP_MS", &mut self.older_keep),
+            ("MMRC_TEST_UNUSED_KEEP_MS", &mut self.unused_keep),
             ("MMRC_TEST_PRESSURE_KEEP_MS", &mut self.pressure_keep),
             ("MMRC_TEST_BUDGET_GONE_IDLE_MS", &mut self.budget_idle.gone),
             (
@@ -653,6 +687,8 @@ impl Daemon {
         // The farm's files are the successor's from here on.
         st.membership.hand_over();
         st.stores.hold_eviction(true);
+        // The new daemon starts from these.
+        save_indexes(st, true);
         st.handoff.publish(st);
         let by = st
             .started_by
@@ -745,6 +781,9 @@ impl Daemon {
         }
         st.handoff.leave_counts(st);
         st.handoff.unpublish();
+        // What runs for another machine would be lost with this process. The successor has all
+        // else, so nothing here waits for the end of it.
+        wait_for_peers(st, HANDED_PEERS_MAX, Duration::from_secs(1));
     }
 
     /// Drain, accepting already stopped: new connections go to the next daemon
@@ -1900,12 +1939,32 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
                     (Some((n, cfg)), Some((l, then))) if n.same(l) && cfg == then);
                 if !idle || state.janitor.short_of_space() {
                     state.stores.evict();
+                    if state.cfg().tidy() {
+                        let idle = state.cfg().stale_idle().unwrap_or(state.opts.stale_idle);
+                        let gone = state.opts.workspace_idle.gone;
+                        state.stores.drop_superseded(Some((idle, gone)));
+                    }
                     looked = now;
                 }
                 crate::remote::detach::sweep();
             }
         })
         .context("spawning eviction thread")?;
+    let state = daemon.state().clone();
+    std::thread::Builder::new()
+        .name("mmrc-older".into())
+        .spawn(move || {
+            let mut seen = 0;
+            loop {
+                crate::store::wait_superseded(&mut seen);
+                // What a build replaces meanwhile goes with it.
+                std::thread::sleep(SUPERSEDED_AFTER);
+                if state.cfg().tidy() {
+                    state.stores.drop_superseded(None);
+                }
+            }
+        })
+        .context("spawning the thread that deletes older builds")?;
     let state = daemon.state().clone();
     std::thread::Builder::new()
         .name("mmrc-room".into())
@@ -1916,6 +1975,8 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
             }
         })
         .context("spawning the thread that watches the storage drive")?;
+    crate::daemon::room::watch(daemon.state())
+        .context("spawning the thread that watches the drives builds write to")?;
     // A jobserver, fallback cap or pid file that could not be made at the start is tried again
     // until it is (a full disk at startup, say). The files only until a drain begins: the next
     // daemon writes its own then. If no thread can be had, they stay as they are.
@@ -1996,6 +2057,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
                     continue;
                 }
                 state.stores.seal_tick(CONVERT_PER_TICK);
+                state.stores.index_tick();
                 let stores = state.stores.open_stores();
                 for s in &stores {
                     // A drive that hangs would hold this thread, and every other store with it.
@@ -2018,6 +2080,13 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
                 let full = crate::remote::server::store_full(&state);
                 let me = state.farm.me(&state);
                 state.farm.publish(full, me);
+                let passed = state.admission.pass_long_tests();
+                if passed > 0 {
+                    tracing::info!(
+                        "{passed} test programs that have run for a minute gave their slots to \
+                         waiting builds"
+                    );
+                }
                 std::thread::sleep(state.opts.load_every * load_periods(&state));
             }
         })
@@ -2072,6 +2141,11 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
             }
         })
         .context("spawning config thread")?;
+    let state = daemon.state().clone();
+    std::thread::Builder::new()
+        .name("mmrc-tools".into())
+        .spawn(move || crate::buildtools::keep(&state))
+        .context("spawning tools thread")?;
     let state = daemon.state().clone();
     std::thread::Builder::new()
         .name("mmrc-recheck".into())
@@ -2196,6 +2270,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
     persist_stats(daemon.state());
     daemon.state().targets.save_at_exit();
     daemon.state().janitor.save_at_exit();
+    save_indexes(daemon.state(), false);
     if owns_socket && matches!(res, Ok(End::Shutdown)) {
         // Removed after the counters are saved: a gone socket means the daemon is done. (A
         // drain removed it as it began.)
@@ -2215,6 +2290,27 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
         return crate::daemon::handoff::keep(&paths.dir, None);
     }
     res.map(drop).context("accepting connections")
+}
+
+/// Wait until nothing runs for another machine any more, or `limit` passes, or (looked at
+/// `every` so often) the daemon that took over has ended: mmrc was stopped, and this process
+/// must not hold `daemon.lock` against the next one.
+fn wait_for_peers(st: &State, limit: Duration, every: Duration) {
+    let until = Instant::now() + limit;
+    let pid_file = st.paths.dir.join(PID_FILE);
+    while !st.conns.wait_peers(every) {
+        let serving = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse::<crate::sys::Pid>().ok());
+        if serving.is_some_and(|p| !crate::sys::alive(p)) {
+            tracing::info!("drain: the new daemon has ended; other machines' jobs end here too");
+            return;
+        }
+        if Instant::now() >= until {
+            tracing::warn!("drain: jobs of other machines still run after {limit:?}");
+            return;
+        }
+    }
 }
 
 /// The default store's drive and all stores as the eviction timer looks at them ([`Look`]);
@@ -2297,9 +2393,25 @@ impl ScanPace {
     }
 }
 
-/// End the process now: the peers' links are stopped and, with `save`, the counters, targets
-/// and units saved (and with `remove_socket` the socket path removed), on a thread of their
-/// own given [`EXIT_SAVE_MAX`]; then the process exits whether they are done or not.
+/// [`crate::daemon::stores::Stores::save_indexes`], waiting at most [`EXIT_SAVE_MAX`]: without
+/// them the next daemon only takes longer to index the stores.
+fn save_indexes(state: &Arc<State>, handing_over: bool) {
+    let st = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("mmrc-save-index".into())
+        .spawn(move || {
+            st.stores.save_indexes(handing_over);
+            drop(tx);
+        });
+    if spawned.is_ok() {
+        let _ = rx.recv_timeout(EXIT_SAVE_MAX);
+    }
+}
+
+/// End the process now: the peers' links are stopped and, with `save`, the counters, targets,
+/// units and store indexes saved (and with `remove_socket` the socket path removed), on a thread
+/// of their own given [`EXIT_SAVE_MAX`]; then the process exits whether they are done or not.
 fn exit_now(state: &Arc<State>, save: bool, remove_socket: bool) -> ! {
     // After a handoff the socket is the successor's, or that of the daemon that came up instead.
     let remove_socket = remove_socket && !state.handoff.handing() && !state.handoff.superseded();
@@ -2313,6 +2425,7 @@ fn exit_now(state: &Arc<State>, save: bool, remove_socket: bool) -> ! {
                 persist_stats(&st);
                 st.targets.save_at_exit();
                 st.janitor.save_at_exit();
+                st.stores.save_indexes(false);
             }
             if remove_socket {
                 // We hold the daemon lock, so the socket is ours.
@@ -2869,14 +2982,31 @@ pub fn farm_jobs(state: &State) -> u32 {
     local.saturating_add(peers).max(1)
 }
 
-/// Keep `<state dir>/`[`crate::cargo_config::JOBS_FILE`] at [`farm_jobs`], which the cargo
+/// Cargo's `jobs` for a build that starts now: [`farm_jobs`] for it alone, and less the more
+/// builds have compiles here ([`shared_jobs`]).
+pub fn cargo_jobs(state: &State) -> u32 {
+    let s = state.admission.summary();
+    shared_jobs(farm_jobs(state), s.cores, s.builds)
+}
+
+/// The `jobs` of one more build beside `builds`, of `all` a build alone gets on a machine with
+/// `slots` slots. Every compile cargo starts is a process that waits here for its turn, and fifty
+/// builds of a farm's jobs each are thousands of them: together they get twice what the machines
+/// can run, so none runs dry while another finishes. A build keeps the number it started with, so
+/// it is never left with less than half this machine.
+fn shared_jobs(all: u32, slots: u32, builds: u32) -> u32 {
+    let fair = all.saturating_mul(2).div_ceil(builds.saturating_add(1));
+    fair.max((slots / 2).max(4)).min(all)
+}
+
+/// Keep `<state dir>/`[`crate::cargo_config::JOBS_FILE`] at [`cargo_jobs`], which the cargo
 /// config setup writes includes: checked every [`CARGO_JOBS_EVERY`] and rewritten when it
 /// differs (the number changed, or the file is gone). A failed write is logged once per text.
 fn keep_cargo_jobs(state: &State) {
     let file = state.paths.dir.join(crate::cargo_config::JOBS_FILE);
     let mut warned: Option<String> = None;
     loop {
-        let text = crate::cargo_config::jobs_text(farm_jobs(state));
+        let text = crate::cargo_config::jobs_text(cargo_jobs(state));
         if !state.handoff.handing()
             && std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str())
         {
@@ -2899,6 +3029,16 @@ mod tests {
     use crate::test_util::state_paths as paths;
 
     const SIGNAL_CHILD: &str = "MMRC_SERVER_SIGNAL_TEST_DIR";
+
+    /// A build alone gets the farm's jobs, many at once share twice as many, none less than half
+    /// this machine, nor more than there are.
+    #[test]
+    fn builds_at_once_share_the_jobs() {
+        let of = |builds| shared_jobs(65, 18, builds);
+        assert_eq!([0, 1, 2, 5, 13, 58].map(of), [65, 65, 44, 22, 10, 9]);
+        assert_eq!(shared_jobs(2, 2, 20), 2);
+        assert_eq!(shared_jobs(8, 8, 20), 4);
+    }
 
     /// Compiles outside mmrc are looked for at every tick while something builds here and a
     /// while after, seldom otherwise, and at once when a request comes.
@@ -2967,6 +3107,34 @@ mod tests {
         assert_eq!(crate::wrapper::fallback::cap(dir), 6);
         assert_eq!(std::fs::read_to_string(dir.join(PID_FILE)).unwrap(), "77\n");
         assert!(StartFiles::default().retry(dir, 1, 1), "nothing pending");
+    }
+
+    /// A daemon that handed over ends what it runs for other machines, unless the new daemon has
+    /// ended (`mmrc stop`): then it leaves too, and with it the lock the next daemon needs.
+    #[test]
+    #[cfg(unix)]
+    fn a_stop_ends_the_wait_for_other_machines_jobs() {
+        let td = tempfile::tempdir().unwrap();
+        let p = crate::test_util::state_paths(td.path());
+        std::fs::create_dir_all(&p.dir).unwrap();
+        let st = State::new(&p, Config::default(), Options::for_paths(&p));
+        let _job = st.conns.hold_for_peer();
+        let every = Duration::from_millis(20);
+        let waits = |limit| {
+            let t = Instant::now();
+            wait_for_peers(&st, limit, every);
+            t.elapsed()
+        };
+        let mut new = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        std::fs::write(p.dir.join(PID_FILE), format!("{}\n", new.id())).unwrap();
+        let limit = Duration::from_millis(300);
+        assert!(waits(limit) >= limit, "the new daemon serves");
+        new.kill().unwrap();
+        new.wait().unwrap();
+        assert!(waits(Duration::from_secs(600)) < Duration::from_secs(300));
     }
 
     /// A daemon started with SIGHUP, SIGTERM and SIGINT ignored (`nohup cargo
@@ -3130,7 +3298,7 @@ mod tests {
                 o.unit_keep,
                 o.toolchain_keep
             ),
-            (day, day, 30 * day, 7 * day, 30 * day)
+            (day, day, 30 * day, day, 30 * day)
         );
         assert_eq!(
             (
@@ -3141,6 +3309,7 @@ mod tests {
             ),
             (None, BUDGET_EVERY, PRESSURE_KEEP, BUDGET_IDLE)
         );
+        assert_eq!((o.older_keep, o.unused_keep), (OLDER_KEEP, UNUSED_KEEP));
         o.apply_test_env(&|_| None);
         assert_eq!(o.hooks.free_bytes(td.path()), None);
         let file = td.path().join("free");
@@ -3156,6 +3325,8 @@ mod tests {
             ("MMRC_TEST_TOOLCHAIN_KEEP_MS", "15".to_string()),
             ("MMRC_TEST_BUDGET_EVERY_MS", "16".to_string()),
             ("MMRC_TEST_PRESSURE_KEEP_MS", "17".to_string()),
+            ("MMRC_TEST_OLDER_KEEP_MS", "23".to_string()),
+            ("MMRC_TEST_UNUSED_KEEP_MS", "24".to_string()),
             ("MMRC_TEST_BUDGET_GONE_IDLE_MS", "18".to_string()),
             ("MMRC_TEST_BUDGET_STALE_IDLE_MS", "19".to_string()),
             ("MMRC_TEST_BUDGET_LAST_IDLE_MS", "20".to_string()),
@@ -3186,6 +3357,7 @@ mod tests {
                 }
             )
         );
+        assert_eq!((o.older_keep, o.unused_keep), (ms(23), ms(24)));
         assert_eq!(o.storage_budget, Some(21));
         assert_eq!(o.hooks.cap_bytes(), Some(22));
         assert_eq!(o.target_idle, Duration::from_secs(1));

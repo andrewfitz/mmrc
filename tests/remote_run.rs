@@ -81,6 +81,28 @@ impl Two {
         two
     }
 
+    /// [`Two::alike`] for tests, with `peer_toml` in the peer's config and what `env` says of the
+    /// peer's dir in its daemon's environment; the client has the tools `have`.
+    #[cfg(unix)]
+    fn alike_with(
+        have: &str,
+        peer_toml: &str,
+        env: impl Fn(&Path) -> Vec<(&'static str, String)>,
+    ) -> Two {
+        let two = Two::start_on(TARGET, peer_toml, env);
+        std::fs::write(tools_of(&two.dir), have).unwrap();
+        let o = run(&mut rf(&two.dir, &["offload", "tests"]), "mmrc offload");
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        two
+    }
+
+    /// What `mmrc farm status` says.
+    #[cfg(unix)]
+    fn farm(&self) -> String {
+        let o = run(&mut rf(&self.dir, &["farm", "status"]), "mmrc farm status");
+        text(&o.stdout).to_string()
+    }
+
     fn start_on(
         host: &'static str,
         peer_toml: &str,
@@ -116,21 +138,38 @@ impl Two {
         let dir = w.client_dir();
         std::fs::create_dir_all(&dir).unwrap();
         harness::write_config_in(&dir, "cores = 2\nmin_free_bytes = 0\nfarm_port = 0\n");
+        Two {
+            client: Two::client_daemon(&dir, host),
+            dir,
+            peer,
+            w,
+            host,
+        }
+    }
+
+    fn client_daemon(dir: &Path, host: &str) -> Daemon {
+        let hangs = drive_hangs(dir);
+        let tools = tools_of(dir);
         let env = [
+            ("MMRC_TEST_DRIVE_HANGS", hangs.as_os_str()),
+            ("MMRC_TEST_TOOLS", tools.as_os_str()),
             ("MMRC_TEST_HOST", OsStr::new(CLIENT_HOST)),
             ("MMRC_TEST_HOST_TRIPLE", OsStr::new(host)),
             ("MMRC_TEST_RUNS", OsStr::new("")),
             ("MMRC_TEST_ALWAYS_OFFLOAD", OsStr::new("1")),
             ("MMRC_TEST_STALL_MS", OsStr::new("3000")),
         ];
-        let client = start_daemon_with(Path::new(BIN), &dir, &dir.join("daemon.sock"), &dir, &env);
-        Two {
-            client,
-            dir,
-            peer,
-            w,
-            host,
-        }
+        start_daemon_with(Path::new(BIN), dir, &dir.join("daemon.sock"), dir, &env)
+    }
+
+    /// The peer's daemon is gone at once, as with its power, and the client saw it.
+    fn peer_goes(&mut self) {
+        let (_, c) = self.peer.as_mut().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+        wait_until("the client lost its peer", || {
+            status_json(&self.dir).is_some_and(|s| s["peers"][0]["state"] != "connected")
+        });
     }
 
     /// `mmrc cargo <args>` in `ws` on the client.
@@ -281,6 +320,26 @@ fn tests_run_on_the_machine_of_their_platform() {
     let (code, _, err) = said(&mut two.cargo(&ws, &args));
     assert_eq!(code, Some(101), "{err}");
     assert!(err.contains("no test target named `it`"), "{err}");
+}
+
+/// `cargo check` for the peer's platform runs there too: its build scripts find that machine's C
+/// compiler. What it says comes back, and one whose result is for here stays.
+#[test]
+fn a_check_runs_on_the_machine_of_its_platform() {
+    let two = Two::start("");
+    let ws = two.checkout("app");
+    let there = format!("mmrc: on {PEER_HOST} ({TARGET})");
+    let (code, out, err) = said(&mut two.cargo(&ws, &["check", &target()]));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&there), "{err}");
+    assert!(!ws.join("target").exists(), "nothing was built here");
+    std::fs::write(ws.join("src/lib.rs"), "pub fn seven() -> u32 { true }\n").unwrap();
+    let (code, _, err) = said(&mut two.cargo(&ws, &["check", &target()]));
+    assert_eq!(code, Some(101), "{err}");
+    assert!(err.contains("mismatched types"), "{err}");
+    let json = ["check", &target(), "--message-format=json"];
+    let (_, _, err) = said(&mut two.cargo(&ws, &json));
+    assert!(!err.contains(&there), "{err}");
 }
 
 /// `cargo run` gets its arguments and stdin there, and its exit code comes back.
@@ -474,6 +533,54 @@ fn tests_nobody_can_run_are_built_and_fail() {
     }
 }
 
+/// Tests wait for the machine of their platform while it is away for a moment only, and run
+/// there once it is back. One that stays away is still known, also by a daemon that never
+/// reached it.
+#[test]
+fn tests_wait_for_a_machine_that_comes_back() {
+    let mut two = Two::start("");
+    let ws = two.checkout("app");
+    let p = two.peer.as_ref().unwrap().0.clone();
+    // Back at the address the client knows.
+    let port = PeerWorld::address(&p.join("state")).port();
+    harness::write_config_in(
+        &p.join("home"),
+        &format!(
+            "accept_toolchain_installs = false\ncores = 4\nmin_free_bytes = 0\nfarm_port = {port}\n"
+        ),
+    );
+    two.peer_goes();
+    let mut c = two.cargo(&ws, &["test", &target()]);
+    c.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let waiting = std::thread::spawn(move || said(&mut c));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!waiting.is_finished(), "it waits");
+    let env = [("SHELL", "/bin/sh"), ("MMRC_TEST_RUNS", "")];
+    let child = two.w.start_daemon(&p, &env);
+    two.peer = Some((p, child));
+    let (code, out, err) = waiting.join().unwrap();
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(out.contains("test result: ok"), "{out}");
+    let line = format!("waiting for {PEER_HOST} (");
+    assert_eq!(err.matches(&line).count(), 1, "{err}");
+    assert!(!err.contains("NOT RUN"), "{err}");
+
+    two.peer_goes();
+    let o = run(&mut rf(&two.dir, &["stop"]), "mmrc stop");
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    if let Some(c) = &mut two.client.child {
+        let _ = c.wait();
+    }
+    two.client = Two::client_daemon(&two.dir, two.host);
+    let (code, out, err) = said(&mut two.cargo(&ws, &["test", &target()]));
+    assert_eq!(code, Some(101), "{out}\n{err}");
+    assert!(
+        err.contains(&format!("{PEER_HOST} is one but is away")),
+        "{err}"
+    );
+}
+
 /// The end of the `mmrc cargo` that asked ends the command there, and all it started.
 #[cfg(unix)]
 #[test]
@@ -501,6 +608,11 @@ fn an_interrupted_command_ends_there() {
     c.child.kill().unwrap();
     // SAFETY: signal 0 only asks whether it exists.
     wait_until("it ended", || unsafe { libc::kill(pid, 0) } != 0);
+}
+
+/// The names of the build tools the machine of state dir `dir` has, a line each.
+fn tools_of(dir: &Path) -> PathBuf {
+    dir.join("tools-here")
 }
 
 /// What a command says that runs on the idle machine.
@@ -534,6 +646,41 @@ fn a_full_machine_leaves_its_commands_to_an_idle_one() {
     let mut off = two.cargo(&ws, &["check"]);
     let (_, _, err) = said(off.env("MMRC_OFFLOAD", "off"));
     assert!(!err.contains(&sent()), "{err}");
+}
+
+/// While this file is there, the drive with the storage of the client in `dir` hangs.
+fn drive_hangs(dir: &Path) -> PathBuf {
+    dir.join("drive-hangs")
+}
+
+/// The drive here hangs as a command is about to be read and sent (macOS holds what opens a file
+/// there until a dialog is answered): it runs here instead of waiting for the drive, the next
+/// ones don't try, and none is held against the project once the drive answers.
+#[test]
+fn a_drive_that_hangs_keeps_commands_here() {
+    let two = Two::alike("checks");
+    let ws = two.checkout("app");
+    let hung = || {
+        let s = status_json(&two.dir);
+        s.is_some_and(|s| !s["storage"]["drive_hung_secs"].is_null())
+    };
+    let hangs = drive_hangs(&two.dir);
+    std::fs::write(&hangs, "").unwrap();
+    let (code, _, err) = said(&mut two.cargo(&ws, &["check"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
+    assert!(err.contains("has not answered for"), "{err}");
+    assert!(err.contains("running it here"), "{err}");
+    assert!(hung());
+    let (code, _, err) = said(&mut two.cargo(&ws, &["check"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(&sent()), "{err}");
+    std::fs::remove_file(&hangs).unwrap();
+    wait_until("the drive answers", || !hung());
+    let (code, _, err) = said(&mut two.cargo(&ws, &["check"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
+    assert!(!err.contains("running it here"), "{err}");
 }
 
 /// What fails there runs here too, and counts as it ends here; the compiler's errors are taken
@@ -769,4 +916,154 @@ fn worktrees_share_a_copy_there() {
         assert_eq!(two.copies().len(), 1);
         assert_eq!(err.contains("Compiling app"), i == 0, "built once: {err}");
     }
+}
+
+/// A test that fails for want of a library there is told apart: the library is named, one notice
+/// offers to install it, a yes does so with that machine's package manager, and the command goes
+/// there again at once.
+#[cfg(unix)]
+#[test]
+fn a_library_that_is_missing_there_is_named_and_installed() {
+    let two = Two::alike_with("cmake\nffmpeg\n", "", |p| {
+        let here = tools_of(p);
+        std::fs::write(&here, "cmake\n").unwrap();
+        let brew = p.join("brew");
+        let does = format!(
+            "#!/bin/sh\necho \"$*\" >> '{0}.log'\n[ \"$*\" = 'install ffmpeg' ] && echo ffmpeg >> \
+             '{0}'\n",
+            here.display()
+        );
+        common::program::script(&brew, &does);
+        vec![
+            ("MMRC_TEST_TOOLS", here.display().to_string()),
+            ("MMRC_TEST_MANAGER", brew.display().to_string()),
+        ]
+    });
+    let there = tools_of(&two.peer.as_ref().unwrap().0);
+    wait_until("they are compared", || {
+        two.farm().contains("missing ffmpeg: commands that need it")
+    });
+    let ws = two.checkout("app");
+    let test = format!(
+        "#[test]\nfn it() {{\n    let away = std::env::var(\"MMRC_AWAY\").is_ok();\n    let have = \
+         std::fs::read_to_string({there:?}).unwrap();\n    assert!(!away || \
+         have.contains(\"ffmpeg\"), \"The system library `libavcodec` was not found\");\n}}\n"
+    );
+    std::fs::write(ws.join("tests/it.rs"), test).unwrap();
+    let args = ["test", "--test", "it"];
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
+    assert!(
+        err.contains(&format!("{PEER_HOST} is missing ffmpeg")),
+        "{err}"
+    );
+    // It stays here meanwhile.
+    let (code, _, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(&sent()), "{err}");
+    let why = two.why();
+    assert!(why.contains("until ffmpeg is there"), "{why}");
+    let farm = two.farm();
+    assert!(
+        farm.contains("missing ffmpeg: 1 command stays here"),
+        "{farm}"
+    );
+    let how = format!("mmrc farm install {PEER_HOST} ffmpeg");
+    assert!(farm.contains(&how), "{farm}");
+
+    let args_of = |more: &[&str]| -> Vec<String> {
+        let words = ["farm", "install", PEER_HOST, "ffmpeg"];
+        words.iter().chain(more).map(|w| w.to_string()).collect()
+    };
+    let yes = args_of(&["--yes"]);
+    let yes: Vec<&str> = yes.iter().map(String::as_str).collect();
+    let (code, out, err) = said(&mut rf(&two.dir, &yes));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    wait_until("the notice goes", || !two.farm().contains("ffmpeg"));
+    let log = std::fs::read_to_string(format!("{}.log", there.display())).unwrap();
+    assert_eq!(log, "install ffmpeg\n");
+    let (code, _, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(&sent()), "at once: {err}\n{}", two.why());
+    assert!(!err.contains("not on"), "{err}");
+}
+
+/// A machine that takes no actions from others installs nothing for them.
+#[cfg(unix)]
+#[test]
+fn a_view_only_machine_installs_nothing_for_others() {
+    let two = Two::alike_with("ffmpeg\n", "remote_admin = false\n", |p| {
+        let here = tools_of(p);
+        std::fs::write(&here, "").unwrap();
+        let brew = p.join("brew");
+        common::program::script(&brew, "#!/bin/sh\ntouch \"$0.ran\"\n");
+        vec![
+            ("MMRC_TEST_TOOLS", here.display().to_string()),
+            ("MMRC_TEST_MANAGER", brew.display().to_string()),
+        ]
+    });
+    wait_until("they are compared", || {
+        two.farm().contains("missing ffmpeg")
+    });
+    let how = format!("run `mmrc install ffmpeg` on {PEER_HOST}");
+    assert!(two.farm().contains(&how), "{}", two.farm());
+    let (code, _, err) = said(&mut rf(
+        &two.dir,
+        &["farm", "install", PEER_HOST, "ffmpeg", "--yes"],
+    ));
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("remote_admin = false"), "{err}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!two.peer.as_ref().unwrap().0.join("brew.ran").exists());
+}
+
+/// With `auto_install` on, a machine that lacks a tool another has downloads it, checked, and the
+/// commands it runs for others find it.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_is_missing_there_comes_by_itself() {
+    let two = Two::alike_with("cmake\n", "auto_install = true\n", |p| {
+        let here = tools_of(p);
+        std::fs::write(&here, "").unwrap();
+        let from = p.join("made/cmake-0/bin");
+        std::fs::create_dir_all(&from).unwrap();
+        let does = "#!/bin/sh\necho the cmake mmrc brought\n";
+        common::program::script(&from.join("cmake"), does);
+        let archive = p.join("cmake-0.tar.gz");
+        harness::ok(
+            Command::new("tar")
+                .arg("-C")
+                .arg(p.join("made"))
+                .arg("-czf")
+                .arg(&archive)
+                .arg("cmake-0"),
+            "tar",
+        );
+        let sha = harness::sha256_hex(&std::fs::read(&archive).unwrap());
+        let tool = format!("cmake file://{} {sha} cmake-0/bin/cmake", archive.display());
+        vec![
+            ("MMRC_TEST_TOOLS", here.display().to_string()),
+            ("MMRC_TEST_TOOL", tool),
+        ]
+    });
+    let (peer, _) = two.peer.as_ref().unwrap();
+    let at = peer.join("state/tools/cmake-0/cmake-0/bin/cmake");
+    wait_until("it came", || at.is_file());
+    wait_until("nothing is missing", || !two.farm().contains("missing"));
+    let ws = two.checkout("app");
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    let path = std::env::var_os(\"PATH\").unwrap();\n    let last = \
+         std::env::split_paths(&path).last().unwrap();\n    \
+         println!(\"last={}\", last.join(\"cmake\").is_file());\n    \
+         let o = std::process::Command::new(last.join(\"cmake\")).output().unwrap();\n    \
+         println!(\"{}\", String::from_utf8_lossy(&o.stdout));\n}\n",
+    )
+    .unwrap();
+    let args = ["test", "--test", "it", "--", "--nocapture"];
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
+    assert!(out.contains("the cmake mmrc brought"), "{out}\n{err}");
 }

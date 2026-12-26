@@ -107,6 +107,9 @@ pub enum WaitState {
     /// The daemon this one took over from still runs an identical compile: this request takes
     /// its result, or compiles here if it has none.
     Predecessor,
+    /// The drive it writes to is nearly full: no more than the `running` compiles go on there at
+    /// once while mmrc frees space (the `WaitOn::Drive`).
+    DriveFull { free_mb: u32, running: u32 },
 }
 
 /// One notice: the crate, how long it has waited, on what; `closing` once the wait is over.
@@ -134,10 +137,12 @@ impl WaitState {
     }
 
     /// The kind of wait: one build speaks of each at most once per [`EVERY`], however many of
-    /// its units wait. Queued and held back by memory are one: either way for a slot.
+    /// its units wait. Queued and held back by memory or a full drive are one: for a slot.
     pub fn kind(&self) -> &'static str {
         match self {
-            WaitState::Queued { .. } | WaitState::Memory { .. } => "slot",
+            WaitState::Queued { .. } | WaitState::Memory { .. } | WaitState::DriveFull { .. } => {
+                "slot"
+            }
             WaitState::Following { .. } | WaitState::PeerFlight { .. } | WaitState::Predecessor => {
                 "identical"
             }
@@ -246,6 +251,7 @@ impl Notice {
             | WaitState::Restarting { .. }
             | WaitState::DiskLow { .. }
             | WaitState::TargetDir { .. }
+            | WaitState::DriveFull { .. }
             | WaitState::Predecessor => {}
         }
         self
@@ -519,7 +525,7 @@ pub fn render(n: &Notice) -> String {
             },
             closing,
         ) => {
-            let fact = format!("needs {need_mb} MB, {headroom_mb} MB free");
+            let fact = format!("needs {need_mb} MB, {headroom_mb} MB to spare");
             if closing {
                 format!("memory freed after {w} s ({fact})")
             } else {
@@ -528,6 +534,18 @@ pub fn render(n: &Notice) -> String {
                      memory frees up — avoid starting more builds in parallel"
                 )
             }
+        }
+        (WaitState::DriveFull { free_mb, running }, false) => format!(
+            "waiting {w} s for disk space: its drive has {free_mb} MB free, so only {} at once \
+             there while mmrc frees space; nothing to do; this build will proceed — delete what \
+             you don't need on that drive, and avoid starting more builds",
+            match running {
+                1 => "1 compile runs".to_string(),
+                n => format!("{n} compiles run"),
+            }
+        ),
+        (WaitState::DriveFull { free_mb, .. }, true) => {
+            format!("got a compile slot after {w} s (its drive had {free_mb} MB free)")
         }
         (WaitState::Fetching { step }, false) => format!(
             "waiting {w} s on {step}; nothing to do; dependencies are fetched once for all builds"
@@ -960,7 +978,14 @@ mod tests {
                     need_mb: 1536,
                     headroom_mb: 900,
                 },
-                vec!["needs 1536 MB, 900 MB free"],
+                vec!["needs 1536 MB, 900 MB to spare"],
+            ),
+            (
+                WaitState::DriveFull {
+                    free_mb: 5120,
+                    running: 1,
+                },
+                vec!["5120 MB free"],
             ),
             (
                 WaitState::Fetching {
@@ -1233,13 +1258,28 @@ mod tests {
         };
         assert_eq!(
             open(memory.clone()),
-            "mmrc: core_lib: waiting for memory 35 s: needs 1536 MB, 900 MB free; \
+            "mmrc: core_lib: waiting for memory 35 s: needs 1536 MB, 900 MB to spare; \
              nothing to do; this build will proceed when memory frees up — avoid starting more \
              builds in parallel"
         );
         assert_eq!(
             closing(memory),
-            "mmrc: core_lib: memory freed after 47 s (needs 1536 MB, 900 MB free)"
+            "mmrc: core_lib: memory freed after 47 s (needs 1536 MB, 900 MB to spare)"
+        );
+        let drive = |running| WaitState::DriveFull {
+            free_mb: 5120,
+            running,
+        };
+        assert_eq!(
+            open(drive(3)),
+            "mmrc: core_lib: waiting 35 s for disk space: its drive has 5120 MB free, so only 3 \
+             compiles run at once there while mmrc frees space; nothing to do; this build will \
+             proceed — delete what you don't need on that drive, and avoid starting more builds"
+        );
+        assert!(open(drive(1)).contains("only 1 compile runs at once"));
+        assert_eq!(
+            closing(drive(1)),
+            "mmrc: core_lib: got a compile slot after 47 s (its drive had 5120 MB free)"
         );
         let fetching = WaitState::Fetching {
             step: "another build's dependency fetch".into(),

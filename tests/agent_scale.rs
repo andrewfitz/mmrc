@@ -1175,12 +1175,14 @@ fn exe_replaced_daemon_hands_over() {
             .and_then(|t| t.trim().parse::<Pid>().ok())
             .is_some_and(|p| p != old)
     });
-    // The old daemon's two compiles hold both slots: the new one admits none of the 5 (its
-    // pool is at least 1, so one may run).
+    // The old daemon's two compiles hold both slots: the new one shows them in use and admits
+    // none of the 5 (its pool is at least 1, so one may run).
     wait_for("the 5 handed back and queued in the new daemon", || {
-        let s = status_json(&b.dir).unwrap_or_default();
-        s["waiting"].as_u64().unwrap_or(0) + s["slots_in_use"].as_u64().unwrap_or(0) == 5
+        let running = b.at_gate().saturating_sub(2) as u64;
+        waiting(&b.dir) + running == 5
     });
+    let status = status_json(&b.dir).unwrap_or_default();
+    assert_eq!(status["slots_in_use"].as_u64(), Some(2), "{status}");
     assert!(b.at_gate() <= 3, "{}", b.at_gate());
     assert!(!b.dir.join("drain.until").exists(), "no drain announced");
     assert_eq!(

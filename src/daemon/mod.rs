@@ -22,6 +22,7 @@ pub mod listen;
 pub mod memory;
 pub mod prefetch;
 pub mod procwatch;
+pub mod room;
 pub mod saved;
 pub mod scripts;
 pub mod server;

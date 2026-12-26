@@ -648,6 +648,9 @@ fn storage_check(st: &crate::protocol::StorageStatus) -> (Level, String) {
             ),
         );
     }
+    if let Some(low) = &st.drive_low {
+        return (Level::Warn, format!("{low}; {}", crate::daemon::room::FIX));
+    }
     if !st.tidy {
         return (
             Level::Warn,
@@ -1405,6 +1408,11 @@ pub(super) fn doctor() -> anyhow::Result<i32> {
     }
 
     r.line(Level::Info, "tools", super::install::doctor_line(&cfg));
+    if status.is_some() {
+        for l in super::install::farm_lines(&paths.socket) {
+            r.line(Level::Info, "farm tools", l);
+        }
+    }
 
     r.line(
         Level::Info,
@@ -2245,6 +2253,7 @@ mod tests {
             plain_copy_mounts: Vec::new(),
             last_unknown_flag: None,
             slots_stopped: 0,
+            slots_outside: 0,
             builds: Vec::new(),
             storage: Default::default(),
             jobserver_off: None,
@@ -2694,6 +2703,12 @@ mod tests {
         assert!(matches!(level, Level::Warn), "{text}");
         assert!(text.contains("can't keep up"), "{text}");
         st.short_passes = 0;
+        // A drive so full that compiles are held back comes first.
+        st.drive_low = Some("a drive builds write to has 9 GB free".into());
+        let (level, text) = storage_check(&st);
+        assert!(matches!(level, Level::Warn), "{text}");
+        assert!(text.contains("9 GB free; mmrc frees what it can"), "{text}");
+        st.drive_low = None;
         // The storage folder: within its budget once the store is down to its cap, else a
         // warning.
         let gib = 1u64 << 30;

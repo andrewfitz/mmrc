@@ -1000,7 +1000,7 @@ fn memory_wait_notice() {
         open.starts_with("mmrc: macros: waiting for memory "),
         "{open}"
     );
-    assert!(open.contains(" MB free; nothing to do;"), "{open}");
+    assert!(open.contains(" MB to spare; nothing to do;"), "{open}");
 }
 
 /// the ETA: 3 builds with 3 compiles queued each, cores 1, compiles timed at 10 s: the

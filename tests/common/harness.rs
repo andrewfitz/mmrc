@@ -877,6 +877,25 @@ pub fn start_daemon_from(bin: &Path, dir: &Path, socket: &Path, home: &Path) -> 
     start_daemon_with(bin, dir, socket, home, &[])
 }
 
+/// The binary a test's daemon with state dir `dir` runs for `bin`: a hard link of its own, so
+/// that another `cargo test` in the same target dir, which puts [`BIN`] in place again, is no
+/// upgrade to it: it would hand over to a new daemon in the middle of the test, and that one
+/// starts with counters and slots of its own. `bin` itself where no link can be made. (On
+/// Windows no one replaces a binary that runs.)
+#[cfg(unix)]
+fn own_link(bin: &Path, dir: &Path) -> PathBuf {
+    let own = dir.join("test-daemon").join("mmrc");
+    if bin != Path::new(BIN) {
+        return bin.to_path_buf();
+    }
+    let _ = std::fs::create_dir_all(own.parent().unwrap());
+    let _ = std::fs::remove_file(&own);
+    match std::fs::hard_link(bin, &own) {
+        Ok(()) => own,
+        Err(_) => bin.to_path_buf(),
+    }
+}
+
 /// [`start_daemon_from`], with `extra` set in the daemon's environment.
 pub fn start_daemon_with(
     bin: &Path,
@@ -917,7 +936,7 @@ pub fn start_daemon_with(
         }
     }
     #[cfg(unix)]
-    start_daemon_handed(bin, dir, socket, home, extra)
+    start_daemon_handed(&own_link(bin, dir), dir, socket, home, extra)
 }
 
 /// [`start_daemon_with`] on Unix: the lock and the bound socket handed to the daemon.

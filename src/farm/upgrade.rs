@@ -526,6 +526,12 @@ pub fn refusal(
     None
 }
 
+/// Whether two build identities name one build for sure. Of edited sources (`-dirty`) they don't
+/// say which edit.
+pub(crate) fn same_build(a: &str, b: &str) -> bool {
+    a == b && !a.ends_with("-dirty")
+}
+
 /// Upgrade `t` to this mmrc (`build`, `version`, peer protocol `protocol`, built at `time`;
 /// `published`: mmrc is on crates.io); `progress` is told each step. `Ok`: what was done.
 #[allow(clippy::too_many_arguments)]
@@ -573,6 +579,10 @@ pub fn upgrade(
     })?;
     if let Some(why) = refusal(&t.host, &theirs, build, version, protocol, time) {
         return Err(why);
+    }
+    // Several machines ask after one install: the first one's upgrade is the only one.
+    if same_build(&theirs.build, build) {
+        return Ok(format!("{} has {build} already", t.host));
     }
     progress("checking its OS and CPU");
     let (ours, our_major) = r.facts(None)?;
@@ -942,6 +952,20 @@ mod tests {
         assert!(name.starts_with("mmrc.new."), "{name}");
         let copy = Path::new(&f.target.bin).with_file_name(&name);
         assert_eq!(f.words_of("check"), format!("{} --version", copy.display()));
+    }
+
+    /// A machine that has the build already is left as it is: with several machines asking it
+    /// after one install, the second one's request changed its binary and its daemon once more.
+    #[test]
+    fn a_machine_that_has_the_build_is_left_as_it_is() {
+        let (_td, mut f) = Fake::new("Darwin arm64", vec![]);
+        f.probe = probe_text("1.0.0", "b-new", P, "");
+        let done = up(&f, "b-new", "1.0.0", false).unwrap();
+        assert!(done.contains("already"), "{done}");
+        assert_eq!(f.calls(), ["probe", "config"]);
+        assert_eq!(f.theirs(), "old binary");
+        // Of edited sources, one identity may be two builds.
+        assert!(same_build("b-new", "b-new") && !same_build("b-dirty", "b-dirty"));
     }
 
     /// A binary that can't be replaced by a rename (on Windows, one that runs; here a dir

@@ -284,6 +284,7 @@ pub fn main(argv: Vec<OsString>) -> i32 {
         shown: std::cell::RefCell::new(Shown::default()),
         printed: Printed::new(std::env::current_dir().unwrap_or_default()),
         answers: std::cell::RefCell::default(),
+        waits: std::cell::RefCell::default(),
     };
     replay::compiling(&ctx.paths.dir, ctx.cargo_pid, &ctx.argv[ntools..]);
     let code = ctx.compile(ntools);
@@ -364,6 +365,49 @@ fn slot_env(slot: Option<&fallback::FallbackSlot>) -> Vec<(&'static str, String)
         .collect()
 }
 
+/// How often [`CargoWatch`] looks for this process's cargo.
+const CARGO_LOOK: Duration = Duration::from_secs(1);
+
+/// Ends this process within [`CARGO_LOOK`] of its cargo's exit, for as long as this lives: while
+/// work waits for its turn. A healthy daemon says so itself; one that is stopped, stalled or
+/// restarting says nothing, and the waits for it add up to many minutes, in which every build
+/// killed and started again leaves its waiting processes behind. Nothing is lost: the daemon
+/// takes the closed connection for what it is.
+pub(crate) struct CargoWatch(std::sync::Arc<std::sync::Mutex<bool>>);
+
+impl CargoWatch {
+    /// `gone` says whether the cargo is.
+    pub(crate) fn start(gone: impl Fn() -> bool + Send + 'static) -> CargoWatch {
+        let waits = std::sync::Arc::new(std::sync::Mutex::new(true));
+        let watched = waits.clone();
+        // Without a thread to spare, the waits end by their own bounds.
+        let _ = std::thread::Builder::new()
+            .name("mmrc-cargo-watch".into())
+            .stack_size(64 << 10)
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(CARGO_LOOK);
+                    // Held through the exit, so work never starts beside it.
+                    let waits = watched.lock().unwrap_or_else(|p| p.into_inner());
+                    if !*waits {
+                        return;
+                    }
+                    if gone() {
+                        // Nobody is left to read a word about it.
+                        std::process::exit(1);
+                    }
+                }
+            });
+        CargoWatch(waits)
+    }
+}
+
+impl Drop for CargoWatch {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    }
+}
+
 impl Ctx {
     /// Compile through the daemon, or the cap: the exit code.
     fn compile(&self, ntools: usize) -> i32 {
@@ -374,6 +418,8 @@ impl Ctx {
             eprintln!("mmrc: cargo exited; dropping this compile of {}", ctx.krate);
             return 1;
         }
+        let cargo = ctx.cargo_pid;
+        *ctx.waits.borrow_mut() = Some(CargoWatch::start(move || !crate::sys::child_of(cargo)));
         let Some(request) = build_request(&ctx.argv, ntools, ctx.cargo_pid) else {
             return ctx.cap(WrapperFallback::NoRequest);
         };
@@ -448,6 +494,8 @@ struct Ctx {
     printed: Printed,
     /// What the daemon answered, in order: for [`Ctx::keep_both`].
     answers: std::cell::RefCell<Vec<String>>,
+    /// Until rustc runs here.
+    waits: std::cell::RefCell<Option<CargoWatch>>,
 }
 
 /// How one conversation with the daemon ended.
@@ -568,6 +616,7 @@ impl Ctx {
     ) -> Next {
         #[cfg(feature = "test-hooks")]
         park_after_run_local();
+        self.waits.take();
         if self.cargo_died() {
             return self.drop_compile();
         }
@@ -832,6 +881,11 @@ impl Ctx {
         fall_back(&self.paths.dir, self.cargo_pid, &self.krate, why, true);
     }
 
+    /// The wait for a turn is over: whether our cargo exited in it.
+    fn waited_in_vain(&self) -> bool {
+        self.waits.take().is_some() && self.cargo_died()
+    }
+
     /// The cap: a fallback slot, then plain rustc (exec'd: the slot passes to it, named in
     /// [`fallback::SLOT_ENV`], so a cargo a proc macro runs shares it instead of waiting
     /// behind it). A build script's rustc is our child: its trampoline comes after it, and has
@@ -841,6 +895,9 @@ impl Ctx {
             return self.cap_run_local(why);
         }
         let slot = self.slot();
+        if self.waited_in_vain() {
+            return 1;
+        }
         self.fall_back(why);
         exec_rustc_with(&self.argv, &slot_env(slot.as_ref()))
     }
@@ -849,6 +906,9 @@ impl Ctx {
     /// lines dropped.
     fn cap_run_local(&self, why: WrapperFallback) -> i32 {
         let slot = self.slot();
+        if self.waited_in_vain() {
+            return 1;
+        }
         self.fall_back(why);
         let env = slot_env(slot.as_ref());
         self.same_again(|| run_local(&self.argv, None, false, &self.printed, &env))
@@ -1994,6 +2054,7 @@ mod tests {
             shown: std::cell::RefCell::new(Shown::default()),
             printed: Printed::new(dir.to_path_buf()),
             answers: std::cell::RefCell::default(),
+            waits: std::cell::RefCell::default(),
         }
     }
 

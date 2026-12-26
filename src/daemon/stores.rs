@@ -78,6 +78,10 @@ pub struct Stores {
     budget_cap: Mutex<Option<u64>>,
     /// [`Stores::set_budget_cap`] was called: until then see [`Stores::awaits_budget`].
     budget_told: std::sync::atomic::AtomicBool,
+    /// Held while a store is opened ([`Stores::store_at`]).
+    opening: Mutex<()>,
+    #[cfg(test)]
+    opens: std::sync::atomic::AtomicU64,
     /// Bytes stores that were opened again (their dir gone) had copied instead of cloning, so
     /// [`Stores::copied_bytes`] never goes down.
     copied_retired: std::sync::atomic::AtomicU64,
@@ -181,6 +185,9 @@ impl Stores {
             auto_caps: Mutex::new(HashMap::new()),
             budget_cap: Mutex::new(None),
             budget_told: std::sync::atomic::AtomicBool::new(false),
+            opening: Mutex::new(()),
+            #[cfg(test)]
+            opens: std::sync::atomic::AtomicU64::new(0),
             copied_retired: std::sync::atomic::AtomicU64::new(0),
             sealing,
         }
@@ -221,7 +228,7 @@ impl Stores {
         // Not only as the key arrives: a walk begun without it may get to the sealed entries
         // after that.
         for s in stores.iter().filter(|s| s.can_unlock()) {
-            s.recount();
+            s.unlock();
         }
         for s in &stores {
             if let Err(e) = s.convert_tick(budget) {
@@ -434,6 +441,13 @@ impl Stores {
         self.drive.hung()
     }
 
+    /// What to say of the storage's drive if it hangs.
+    pub(crate) fn drive_hangs(&self) -> Option<String> {
+        let t = self.drive_hung()?;
+        let dir = self.storage.as_deref().unwrap_or(&self.default_root);
+        Some(unanswered(dir, t).to_string())
+    }
+
     /// How long the drive of store root `root` has not answered, if it hangs. The first
     /// question about a root starts the watch of its drive, on a thread of its own, and waits at
     /// most [`crate::daemon::drive::HUNG_AFTER`]: nothing here touches the drive itself.
@@ -491,9 +505,21 @@ impl Stores {
         {
             return Ok(s.clone());
         }
+        // One at a time: each open walks the whole store, and after a restart hundreds of
+        // requests come before the first is over.
+        let _opening = self.opening.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = self.lock_stores().get(root).cloned()
+            && cached.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &s))
+            && !self.lock_away().contains(root)
+            && s.present()
+        {
+            return Ok(s);
+        }
         if away {
             store::drive_was_away(root);
         }
+        #[cfg(test)]
+        self.opens.fetch_add(1, Ordering::Relaxed);
         let cap = self.cap(root);
         let trusted = root == self.default_root;
         let opened = Arc::new(Store::open_sealed(
@@ -533,6 +559,12 @@ impl Stores {
                 Ok(opened)
             }
         }
+    }
+
+    /// How many times a store was opened.
+    #[cfg(test)]
+    fn opens(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
     }
 
     /// The cap in force of the store at `root`: its own ([`Stores::own_cap`]); for a store in
@@ -641,6 +673,38 @@ impl Stores {
             charged: stores.iter().map(|s| s.charged()).sum(),
             own: self.own_cap(&self.default_root),
             ceiling: self.own_cap_set().then(|| self.own_cap(&self.default_root)),
+        }
+    }
+
+    /// Delete from every open store the builds no checkout is at any more
+    /// ([`Store::drop_superseded`]); `all`: also those of checkouts that built nothing
+    /// for so long, or, deleted, for so long ([`Store::drop_unclaimed`]). Not from one still being indexed, or whose drive
+    /// hangs, nor beside another daemon, which may have given them to a checkout since.
+    pub fn drop_superseded(&self, all: Option<(Duration, Duration)>) {
+        use crate::daemon::janitor::{CheckoutUse, checkout_gone};
+        if self.eviction_held.load(Ordering::Relaxed) {
+            return;
+        }
+        let gone = |p: &Path, dev, last_used| {
+            let path = p.to_path_buf();
+            let c = CheckoutUse {
+                path,
+                dev,
+                last_used,
+            };
+            !(self.drive.covers(p) && self.drive_hung().is_some()) && checkout_gone(&c)
+        };
+        for s in self.open_stores() {
+            if !s.indexed() || self.hung(s.root()).is_some() {
+                continue;
+            }
+            let (n, bytes) = match all {
+                Some((idle, gone_after)) => s.drop_unclaimed(idle, gone_after, &gone),
+                None => s.drop_superseded(),
+            };
+            if n > 0 {
+                tracing::debug!("{n} older builds deleted ({bytes} bytes)");
+            }
         }
     }
 
@@ -861,6 +925,55 @@ impl Stores {
     pub fn hold_eviction(&self, on: bool) {
         self.eviction_held
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One second of upkeep of the open stores' indexes: each is saved for the next start once
+    /// enough of it changed ([`Store::save_index`]), and one entry of each is checked
+    /// ([`Store::check_an_entry`]).
+    pub fn index_tick(&self) {
+        for s in self.open_stores() {
+            if self.hung(s.root()).is_some() || !s.present() {
+                continue;
+            }
+            s.check_an_entry();
+            if s.index_save_due() {
+                self.save_index(&s, false);
+            }
+        }
+    }
+
+    /// Save the indexes of the open stores that changed, as this daemon ends, or
+    /// (`handing_over`) before another opens them.
+    pub fn save_indexes(&self, handing_over: bool) {
+        for s in self.open_stores() {
+            if self.hung(s.root()).is_none() && s.present() {
+                self.save_index(&s, handing_over);
+            }
+        }
+    }
+
+    /// Save `store`'s index, but, unless `handing_over`, not while another daemon serves the
+    /// stores too ([`Stores::hold_eviction`]): this one does not know what that one stored.
+    fn save_index(&self, store: &Store, handing_over: bool) {
+        if store.emergency() {
+            return;
+        }
+        let began = Instant::now();
+        match store.save_index(|| handing_over || !self.eviction_held.load(Ordering::Relaxed)) {
+            Ok(true) => tracing::debug!(
+                "saved the index of {} in {} ms",
+                store.root().display(),
+                began.elapsed().as_millis()
+            ),
+            Ok(false) => {}
+            Err(e) => crate::log::limited_for("save_index", &store.root().to_string_lossy(), |n| {
+                tracing::warn!(
+                    "saving the index of {}: {e}{}",
+                    store.root().display(),
+                    crate::log::more(n)
+                )
+            }),
+        }
     }
 
     /// The daemon is draining: its janitor does no more work.
@@ -1137,6 +1250,53 @@ mod tests {
     use super::*;
     use crate::daemon::state::State;
     use crate::test_util::state_paths as paths;
+
+    #[test]
+    fn many_at_once_open_a_store_once() {
+        let td = tempfile::tempdir().unwrap();
+        let p = paths(td.path());
+        let mut opts = Options::for_paths(&p);
+        opts.store_root = td.path().join("store");
+        let st = State::new(&p, Config::default(), opts);
+        let opened: Vec<Arc<Store>> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..32)
+                .map(|_| s.spawn(|| st.stores.store_for(None).unwrap()))
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(opened.iter().all(|o| Arc::ptr_eq(o, &opened[0])));
+        assert_eq!(st.stores.opens(), 1);
+    }
+
+    /// The index is saved by the upkeep, at the end and before a handover, but not while another
+    /// daemon serves the store too.
+    #[test]
+    fn indexes_are_saved_by_the_only_daemon() {
+        let td = tempfile::tempdir().unwrap();
+        let p = paths(td.path());
+        let mut opts = Options::for_paths(&p);
+        opts.store_root = td.path().join("store");
+        let st = State::new(&p, Config::default(), opts);
+        let s = st.stores.store_for(None).unwrap();
+        s.wait_indexed();
+        let file = s.root().join(store::INDEX_FILE);
+        let src = td.path().join("f");
+        let saved = |what: &str, save: &dyn Fn()| {
+            let _ = std::fs::remove_file(&file);
+            std::fs::write(&src, what).unwrap();
+            s.put_blob(&src).unwrap();
+            save();
+            file.exists()
+        };
+        st.stores.hold_eviction(true);
+        assert!(!saved("a", &|| st.stores.index_tick()));
+        assert!(!saved("b", &|| st.stores.save_indexes(false)));
+        assert!(saved("c", &|| st.stores.save_indexes(true)));
+        st.stores.hold_eviction(false);
+        assert!(saved("d", &|| st.stores.save_indexes(false)));
+        s.set_emergency(true);
+        assert!(!saved("e", &|| st.stores.save_indexes(true)));
+    }
 
     #[test]
     fn vanished_store_root_is_chosen_again() {

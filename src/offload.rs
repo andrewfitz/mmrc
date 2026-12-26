@@ -108,6 +108,32 @@ pub struct Wish {
     pub host: String,
     /// Where it runs here, for the placement rules.
     pub dirs: Vec<PathBuf>,
+    /// The machines it did not do on what it does here.
+    pub not: Vec<KeptOff>,
+}
+
+/// A machine a command stays off.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptOff {
+    pub machine: String,
+    /// What the machine lacked of the tools builds need ([`crate::buildtools::ITEMS`]).
+    pub lacks: Vec<String>,
+    /// The command said it failed for want of those: it goes there again once all are there.
+    /// Else it may have been any of them, and it tries again once one is.
+    pub sure: bool,
+}
+
+impl KeptOff {
+    /// Whether it still stays off, the machine having `tools` now.
+    fn holds(&self, tools: Option<&crate::buildtools::Tools>) -> bool {
+        let Some(t) = tools.filter(|_| !self.lacks.is_empty()) else {
+            return true;
+        };
+        match self.sure {
+            true => !self.lacks.iter().all(|l| t.has(l)),
+            false => !self.lacks.iter().any(|l| t.has(l)),
+        }
+    }
 }
 
 /// A command stays here while a compile would wait less than this.
@@ -240,7 +266,8 @@ impl Inner {
 /// The machine `wish` runs on now; `None`: here. Only while compiles wait here that no slot is
 /// free for, on a connected machine that has none waiting and a third of its slots free.
 pub fn room(state: &State, wish: &Wish) -> Option<String> {
-    if !state.peers.sending() {
+    // The files of the command could not be read to send them while the drive hangs.
+    if !state.peers.sending() || state.stores.drive_hung().is_some() {
         return None;
     }
     let adm = &state.admission;
@@ -259,6 +286,14 @@ pub fn room(state: &State, wish: &Wish) -> Option<String> {
     let free: Vec<Free> = (state.peers.connected().iter())
         .filter_map(|h| {
             let w = h.welcome();
+            // What failed on one machine still goes to the others.
+            let mut off = wish.not.iter().filter(|k| k.machine == h.host()).peekable();
+            if off.peek().is_some() {
+                let tools = state.farm.tools_of(&h.node());
+                if off.any(|k| k.holds(tools.as_deref())) {
+                    return None;
+                }
+            }
             let (l, _) = h.load()?;
             let idle = !l.metered
                 && l.queued == 0
@@ -283,7 +318,8 @@ const NOTES: &str = "offload-notes.json";
 
 const DAY: u64 = 24 * 3600;
 
-/// How long a command stays here that failed elsewhere and not here.
+/// How long a command stays off a machine it failed on and not here; until that machine has what
+/// it lacked, if that is known.
 const FAILED_FOR: u64 = DAY;
 
 /// How long one stays here that changes files of the checkout.
@@ -315,6 +351,17 @@ struct Note {
     what: String,
     #[serde(default)]
     why: String,
+    /// The one machine it is about (empty: all).
+    #[serde(default)]
+    machine: String,
+    /// As [`KeptOff`] has them.
+    #[serde(default)]
+    lacks: Vec<String>,
+    #[serde(default)]
+    sure: bool,
+    /// It is about one command.
+    #[serde(default)]
+    one: bool,
 }
 
 /// What became of the commands that ran elsewhere, by a hash of each.
@@ -367,12 +414,20 @@ impl Known {
     }
 }
 
+/// Where a command ran, and what was missing there if it failed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct There<'a> {
+    pub machine: &'a str,
+    pub lacks: &'a [&'a str],
+    pub sure: bool,
+}
+
 /// What a command that ran elsewhere came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// It did what it does.
     Fine,
-    /// It failed there and not here.
+    /// It failed there and not here: it stays off that machine, not the others.
     OnlyThere,
     /// What did not compile there does not here either.
     SameError,
@@ -400,30 +455,89 @@ impl Notes {
             .any(|n| self.0.get(*n).is_some_and(|n| now < n.until))
     }
 
+    /// The machines `k` stays off at `now`.
+    pub fn kept_off(&self, k: &Known, now: u64) -> Vec<KeptOff> {
+        (self.0.iter())
+            .filter(|(name, n)| {
+                let of = |c: &str| **name == on_machine(c, &n.machine);
+                !n.machine.is_empty() && now < n.until && (of(&k.command) || of(&k.all))
+            })
+            .map(|(_, n)| KeptOff {
+                machine: n.machine.clone(),
+                lacks: n.lacks.clone(),
+                sure: n.sure,
+            })
+            .collect()
+    }
+
+    /// What commands failed for want of on `machine`, of what `wanted` says it still lacks; and
+    /// how many commands.
+    pub fn lacks_on(&self, machine: &str, wanted: &dyn Fn(&str) -> bool) -> (Vec<String>, usize) {
+        let mut lacks = std::collections::BTreeSet::new();
+        let mut commands = 0;
+        for n in self.0.values() {
+            if n.machine != machine || !n.sure || !n.one {
+                continue;
+            }
+            let still: Vec<&String> = n.lacks.iter().filter(|l| wanted(l)).collect();
+            commands += usize::from(!still.is_empty());
+            lacks.extend(still.into_iter().cloned());
+        }
+        (lacks.into_iter().collect(), commands)
+    }
+
     /// Whether what does not compile elsewhere is known to be wrong here too.
     pub fn trusts(&self, k: &Known) -> bool {
         self.0.get(&k.all).is_some_and(|n| n.trusted)
     }
 
-    fn add(&mut self, k: &Known, what: Outcome, now: u64) {
+    fn add(&mut self, k: &Known, what: Outcome, there: There, now: u64) {
         self.0.retain(|_, n| now < n.until.max(n.at + FORGET));
         let mut note = |name: &str, change: &dyn Fn(&mut Note)| {
             let n = self.0.entry(name.to_string()).or_default();
             n.at = now;
             change(n);
         };
+        let (command, all) = (
+            on_machine(&k.command, there.machine),
+            on_machine(&k.all, there.machine),
+        );
+        // A second thing it lacks adds to the first: it goes there once all are there.
+        let lacks = |n: &mut Note| {
+            if n.sure != there.sure || now >= n.until {
+                n.lacks.clear();
+            }
+            n.sure = there.sure;
+            n.lacks.extend(there.lacks.iter().map(|l| l.to_string()));
+            n.lacks.sort();
+            n.lacks.dedup();
+        };
         match what {
-            Outcome::Fine => note(&k.all, &|n| n.misses = 0),
+            Outcome::Fine => {
+                note(&all, &|n| {
+                    n.misses = 0;
+                    n.until = 0;
+                    n.lacks.clear();
+                });
+                self.0.remove(&command);
+            }
             Outcome::SameError => note(&k.all, &|n| n.trusted = true),
             Outcome::Writes => note(&k.command, &|n| n.until = now + WRITES_FOR),
             Outcome::Stayed => note(&k.command, &|_| {}),
             Outcome::Unfit => note(&k.all, &|n| n.until = n.until.max(now + UNFIT_FOR)),
             Outcome::OnlyThere => {
-                note(&k.command, &|n| n.until = now + FAILED_FOR);
-                // Two commands in a row: it is this repository, not the command.
-                note(&k.all, &|n| {
+                note(&k.all, &|n| n.trusted = false);
+                note(&command, &|n| {
+                    n.machine = there.machine.into();
+                    n.one = true;
+                    lacks(n);
+                    n.until = now + FAILED_FOR;
+                });
+                // Two commands in a row: it is this repository there, not the command.
+                note(&all, &|n| {
+                    n.machine = there.machine.into();
                     n.misses += 1;
-                    n.trusted = false;
+                    lacks(n);
                     if n.misses > 1 {
                         n.until = now + stays_for(n.misses - 1);
                     }
@@ -440,7 +554,14 @@ impl Notes {
             m => format!("{} h", m / 60),
         };
         for n in self.0.values().filter(|n| !n.what.is_empty()) {
+            let lacks = n.lacks.join(", ");
             let when = match now < n.until {
+                true if n.sure && !lacks.is_empty() => {
+                    format!("stays off {} until {lacks} is there", n.machine)
+                }
+                true if !n.machine.is_empty() => {
+                    format!("stays off {} for {}", n.machine, time(n.until - now))
+                }
                 true => format!("stays here for {}", time(n.until - now)),
                 false if now < n.at + 3600 => format!("stayed here {} ago", time(now - n.at)),
                 false => continue,
@@ -450,8 +571,8 @@ impl Notes {
         out
     }
 
-    /// Note in state dir `dir` what `k` came to, and why.
-    pub fn note(dir: &Path, k: &Known, what: Outcome, why: &str) {
+    /// Note in state dir `dir` what `k` came to `there`, and why.
+    pub fn note(dir: &Path, k: &Known, what: Outcome, there: There, why: &str) {
         let _one = crate::pool::open_lock(&dir.join("offload.lock"))
             .ok()
             .inspect(|f| {
@@ -460,8 +581,10 @@ impl Notes {
         let had = Notes::load(dir);
         let mut notes = had.clone();
         let at = now();
-        notes.add(k, what, at);
-        for (name, said) in [&k.command, &k.all].into_iter().zip(&k.named) {
+        notes.add(k, what, there, at);
+        let names = [&k.command, &k.all].map(|n| [n.clone(), on_machine(n, there.machine)]);
+        let named = names.iter().zip(&k.named);
+        for (name, said) in named.flat_map(|(two, said)| two.iter().map(move |n| (n, said))) {
             if let Some(n) = notes
                 .0
                 .get_mut(name)
@@ -470,7 +593,8 @@ impl Notes {
                 (n.what, n.why) = (said.clone(), why.to_string());
             }
         }
-        if what == Outcome::Fine && !had.0.contains_key(&k.all) {
+        let all = on_machine(&k.all, there.machine);
+        if what == Outcome::Fine && !had.0.contains_key(&all) {
             return;
         }
         if let Ok(text) = serde_json::to_vec_pretty(&notes) {
@@ -479,7 +603,15 @@ impl Notes {
     }
 }
 
-/// How long all of a repository's commands stay here after `times` more misses: ten minutes, six
+/// What is known of `command` on `machine` goes by this name.
+fn on_machine(command: &str, machine: &str) -> String {
+    match machine {
+        "" => command.to_string(),
+        m => format!("{command}@{m}"),
+    }
+}
+
+/// How long all of a repository's commands stay off a machine after `times` more misses: ten minutes, six
 /// times as long each time, at most a week.
 fn stays_for(times: u32) -> u64 {
     600u64
@@ -579,14 +711,33 @@ mod tests {
         assert!(s.keep("b", &free, now).is_some());
     }
 
+    /// Failed on machine `m` for want of `lacks`.
+    fn on<'a>(machine: &'a str, lacks: &'a [&'a str], sure: bool) -> There<'a> {
+        There {
+            machine,
+            lacks,
+            sure,
+        }
+    }
+
+    /// The machines of [`Notes::kept_off`].
+    fn off(n: &Notes, k: &Known, at: u64) -> Vec<String> {
+        let mut all: Vec<_> = n.kept_off(k, at).into_iter().map(|k| k.machine).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     #[test]
     fn a_checkout_that_cannot_go_is_asked_about_again_later() {
         let mut n = Notes::default();
         let (a, b) = (known("a"), known("b"));
-        n.add(&a, Outcome::Unfit, 100);
+        let nowhere = There::default();
+        n.add(&a, Outcome::Unfit, nowhere, 100);
         assert!(n.stays(&b, 101) && !n.stays(&b, 100 + UNFIT_FOR));
-        n.add(&a, Outcome::OnlyThere, 200);
+        n.add(&a, Outcome::OnlyThere, on("m", &[], false), 200);
         assert!(!n.stays(&b, 100 + UNFIT_FOR), "it is no miss");
+        assert!(off(&n, &b, 100 + UNFIT_FOR).is_empty());
     }
 
     fn known(command: &str) -> Known {
@@ -595,33 +746,85 @@ mod tests {
     }
 
     #[test]
-    fn what_fails_only_elsewhere_stays_here() {
+    fn what_fails_only_elsewhere_stays_off_that_machine() {
         let mut n = Notes::default();
         let (a, b, c) = (known("a"), known("b"), known("c"));
-        n.add(&a, Outcome::OnlyThere, 100);
-        assert!(n.stays(&a, 101));
-        assert!(!n.stays(&b, 101), "one miss says nothing of the others");
-        assert!(!n.stays(&a, 100 + FAILED_FOR));
-        n.add(&b, Outcome::OnlyThere, 200);
-        assert!(n.stays(&c, 201), "two in a row do");
-        assert!(!n.stays(&c, 200 + 600));
+        let (m, other) = (on("m", &[], false), on("other", &[], false));
+        n.add(&a, Outcome::OnlyThere, m, 100);
+        assert_eq!(off(&n, &a, 101), ["m"]);
+        assert!(!n.stays(&a, 101), "the others may take it");
+        assert!(off(&n, &b, 101).is_empty(), "one miss says nothing of b");
+        assert!(off(&n, &a, 100 + FAILED_FOR).is_empty());
+        // A miss on another machine is no second one here.
+        n.add(&b, Outcome::OnlyThere, other, 150);
+        assert!(off(&n, &c, 151).is_empty());
+        n.add(&b, Outcome::OnlyThere, m, 200);
+        assert_eq!(off(&n, &c, 201), ["m"], "two in a row do");
+        assert_eq!(off(&n, &b, 201), ["m", "other"]);
+        assert!(off(&n, &c, 200 + 600).is_empty());
         // One that works there starts over.
-        n.add(&c, Outcome::Fine, 900);
-        n.add(&c, Outcome::OnlyThere, 1000);
-        assert!(!n.stays(&known("d"), 1001));
+        n.add(&c, Outcome::Fine, m, 900);
+        n.add(&c, Outcome::OnlyThere, m, 1000);
+        assert!(off(&n, &known("d"), 1001).is_empty());
+        n.add(&c, Outcome::Fine, m, 1100);
+        assert!(off(&n, &c, 1101).is_empty());
         // Checks are not tests.
         let check = Known::of(Path::new("/r"), Kind::Check, Path::new("/r"), &[]);
-        assert!(!n.stays(&check, 201));
+        assert!(off(&n, &check, 201).is_empty());
+    }
+
+    /// What failed for want of something goes there again as soon as that is there.
+    #[test]
+    fn what_a_machine_lacked_lets_commands_go_once_it_is_there() {
+        let has = |names: &[&str]| crate::buildtools::Tools {
+            have: names.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        let holds = |k: &[KeptOff], names: &[&str]| k.iter().any(|k| k.holds(Some(&has(names))));
+        let mut n = Notes::default();
+        let (a, b) = (known("a"), known("b"));
+        n.add(&a, Outcome::OnlyThere, on("m", &["cmake"], true), 100);
+        n.add(&a, Outcome::OnlyThere, on("m", &["ffmpeg"], true), 101);
+        let k = n.kept_off(&a, 102);
+        assert!(holds(&k, &[]) && holds(&k, &["ffmpeg"]) && holds(&k, &["cmake"]));
+        assert!(!holds(&k, &["cmake", "ffmpeg", "nasm"]));
+        assert!(k.iter().all(|k| k.holds(None)), "it does not say");
+        // It said nothing of what was missing: any of it may have been.
+        n.add(
+            &b,
+            Outcome::OnlyThere,
+            on("m", &["nasm", "ninja"], false),
+            200,
+        );
+        let k = n.kept_off(&b, 201);
+        assert!(holds(&k, &["cmake"]) && !holds(&k, &["nasm"]));
+        // Nothing was: a day.
+        n.add(&b, Outcome::OnlyThere, on("x", &[], false), 200);
+        let k = n.kept_off(&b, 201);
+        assert!(holds(&k, &["nasm", "ninja", "cmake", "ffmpeg"]));
+
+        // The commands that say what they need, and only while the machine wants it.
+        let count = |n: &Notes, there: &[&str]| n.lacks_on("m", &|l| !there.contains(&l));
+        assert_eq!(
+            count(&n, &[]),
+            (vec!["cmake".to_string(), "ffmpeg".into()], 1)
+        );
+        assert_eq!(count(&n, &["cmake"]), (vec!["ffmpeg".to_string()], 1));
+        assert_eq!(count(&n, &["cmake", "ffmpeg"]), (vec![], 0));
+        n.add(&b, Outcome::OnlyThere, on("m", &["ffmpeg"], true), 300);
+        assert_eq!(count(&n, &["cmake"]).1, 2);
+        assert_eq!(n.lacks_on("x", &|_| true).1, 0);
     }
 
     #[test]
     fn an_error_seen_on_both_is_trusted_until_one_is_only_there() {
         let mut n = Notes::default();
         let (a, b) = (known("a"), known("b"));
+        let m = on("m", &[], false);
         assert!(!n.trusts(&a));
-        n.add(&a, Outcome::SameError, 1);
+        n.add(&a, Outcome::SameError, m, 1);
         assert!(n.trusts(&b));
-        n.add(&b, Outcome::OnlyThere, 2);
+        n.add(&b, Outcome::OnlyThere, m, 2);
         assert!(!n.trusts(&a));
     }
 
@@ -629,9 +832,10 @@ mod tests {
     fn notes_are_kept_and_forgotten() {
         let td = tempfile::tempdir().unwrap();
         let (a, b) = (known("a"), known("b"));
-        Notes::note(td.path(), &a, Outcome::Fine, "");
+        let m = on("m", &["ffmpeg"], true);
+        Notes::note(td.path(), &a, Outcome::Fine, m, "");
         assert!(!td.path().join(NOTES).exists(), "nothing to say");
-        Notes::note(td.path(), &a, Outcome::Writes, "it writes made.txt");
+        Notes::note(td.path(), &a, Outcome::Writes, m, "it writes made.txt");
         let mut n = Notes::load(td.path());
         assert_eq!(
             n.shown(now() + WRITES_FOR - 90),
@@ -641,7 +845,7 @@ mod tests {
             )
         );
         assert_eq!(n.shown(now() + WRITES_FOR), "");
-        Notes::note(td.path(), &b, Outcome::Stayed, "it reads DB");
+        Notes::note(td.path(), &b, Outcome::Stayed, m, "it reads DB");
         assert!(!Notes::load(td.path()).stays(&b, now()));
         assert!(
             Notes::load(td.path())
@@ -649,8 +853,12 @@ mod tests {
                 .contains(" ago: cargo test b in ")
         );
         assert!(n.stays(&a, now()) && !n.stays(&b, now()));
-        n.add(&b, Outcome::SameError, now() + WRITES_FOR + FORGET);
+        n.add(&b, Outcome::SameError, m, now() + WRITES_FOR + FORGET);
         assert_eq!(n.0.len(), 1);
+        Notes::note(td.path(), &b, Outcome::OnlyThere, m, "it failed there");
+        let said = Notes::load(td.path()).shown(now());
+        let line = "stays off m until ffmpeg is there: cargo test b in /r/d: it failed there\n";
+        assert!(said.contains(line), "{said}");
     }
 
     #[test]

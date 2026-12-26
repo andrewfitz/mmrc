@@ -87,6 +87,7 @@ fn status_json_names_unchanged() {
     let want: BTreeSet<String> = [
         "slots_total",
         "slots_in_use",
+        "slots_outside",
         "flights",
         "store_bytes",
         "peers",

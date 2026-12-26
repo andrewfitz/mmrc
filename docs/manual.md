@@ -87,7 +87,7 @@ saved      saved today 44m · lifetime 239 days
 ```
 
 - **slots**: compile slots in use, of `cores`. Build scripts, test binaries and rustdoc take
-  slots too.
+  slots too, and so do compiles that run outside mmrc: `14 of 16 in use (12 outside mmrc)`.
 - **build**: each cargo run now, with its units running here, queued, following an
   identical compile, and compiling on a peer. Under it, why queued units were not sent to a
   peer ([why a unit stays here](#why-a-unit-stays-here)).
@@ -96,7 +96,8 @@ saved      saved today 44m · lifetime 239 days
   leaves it) and the blocks target dirs share with it, which take no more room. With a storage
   folder, its budget:
   `budget 412/466 GiB (50% of drive): store 94 GiB, pools 91 GiB, build 227 GiB in 44 workspaces`,
-  with `, 15% kept free` in the brackets when the free-space reserve is what holds it down.
+  with `, 15% kept free` in the brackets when the free-space reserve is what holds it down, and
+  `, 60 GiB in 12 target dirs elsewhere` at the end for those outside the folder.
 - **rule** and **waiting**: a [placement rule](#mmrc-send) in force, and units waiting for a
   machine it chose.
 - **peer**: each member: whether it is connected, how many of its slots it lends to others now
@@ -203,9 +204,8 @@ From the top:
 - **Machines:** one row each. The symbol is its health: `●` ok, `◐` serving or sending
   switched off, `▲` a problem, `↑` an older mmrc, `◌` lost or still starting, `↻`
   upgrading, `✕` offline or an upgrade failed (`↑` in its detail as `newer mmrc`: this machine is
-  the one to upgrade). Then its state in words, its OS and CPU, compile SLOTS busy of all (`3/12+7`: 7
-  more jobs sent there are moving their files and take no slot yet, or no longer), compiles
-  QUEUED there, CPU use (`█` mmrc's compiles, `▒` other programs), GPU use (all programs; `—` where the machine has none or can't say), memory, today's cache HIT rate,
+  the one to upgrade). Then its state in words, its OS and CPU, compile SLOTS busy of all (`3/12`;
+  compiles outside mmrc count as busy), compiles QUEUED there, CPU use (`█` mmrc's compiles, `▒` other programs), GPU use (all programs; `—` where the machine has none or can't say), memory, today's cache HIT rate,
   its NET interface (`Wi-Fi`, `1 GbE`, `10 GbE`, `cable`, `USB 1 GbE`, `vpn` when
   all its peers are reached over one; for a peer the slower end), the LINK from this machine (`direct`, `local`, `vpn`, `routed`), PING (a round trip to it from here: the median of the last 10 seconds', yellow from 200 ms), DISK free on the store's
   drive, CACHE size (`2.4G+` while it is still being counted after a start; the cache works
@@ -251,6 +251,7 @@ what the words mean):
 | `t`, `r` | run a tidy pass now, reload its config |
 | `R`, `C` | restart its daemon, clear its cache (both ask first) |
 | `u` | upgrade its mmrc to this machine's (asks first) |
+| `i` | install what a machine [is missing](#missing-on-another-machine) for your commands (asks first) |
 | `q`, Ctrl-C | quit (Ctrl-Z suspends it, `fg` brings it back) |
 
 Rows relayed by another machine (dimmed) and machines that connect to you are view-only. An
@@ -311,8 +312,8 @@ take a machine. `mmrc farm` commands take either.
 | `mmrc farm peer <machine> <peer> on\|off` | let it use one of its peers, or not |
 | `mmrc farm reload <machine>` | reload its config |
 | `mmrc farm tidy <machine>` | run its tidy pass now |
-| `mmrc farm install <machine>` | install the [tools it is missing](#mmrc-install) that need no root |
-| `mmrc farm clear-cache <machine>` | empty its store |
+| `mmrc farm install <machine> [<name>…]` | install the [tools it is missing](#mmrc-install) that need no root, or [those named](#missing-on-another-machine); `--skip`: it goes without them |
+| `mmrc farm clear-cache <machine>` | empty its store, also while builds run there (they go on), and say what was freed |
 | `mmrc farm restart <machine>` | restart its daemon: a new one takes over at once |
 | `mmrc farm upgrade <machine>` | bring it to this machine's mmrc ([upgrades](#the-farm-in-depth)) |
 
@@ -544,10 +545,14 @@ plain folders beside each other.
 
 - A command that fails there runs here too, and its result here counts. Compiler errors are the
   exception: once one was the same on both machines, later ones are taken from there.
-- One that fails there and passes here stays here for a day. After two in a row, all checks or
-  tests of that repository stay here, for ten minutes at first and up to a week.
+- One that fails there and passes here stays off that machine for a day; other machines may still
+  take it. After two in a row, all checks or tests of that repository stay off it, for ten minutes
+  at first and up to a week. mmrc compares the build tools and libraries of both machines and names
+  what is [missing there](#missing-on-another-machine); once that is installed, the commands may go
+  there at once.
 - A test that changes files of the checkout runs again here, and stays here for 30 days.
-- If the other machine is lost, the command runs here.
+- If the other machine is lost, the command runs here. So it does while the drive with mmrc's
+  storage hangs: the files to send could not be read.
 
 **These always stay here:** `build`, `run`, `bench` and `doc`; `--fix`, `--no-run`, `--timings` and
 `--message-format`; commands started by cargo; a build with a compiler that is not
@@ -593,7 +598,8 @@ mmrc: cleaned ~/Library/Caches/mmrc/store: freed 3.2 GiB
 
 Empties every store of this machine (and the store dirs given as arguments) and removes the
 pools of deleted checkouts, except slots a running cargo holds. Every build on
-the machine then compiles again and refills the cache. It asks nothing; it is the user's
+the machine then compiles again and refills the cache. Builds that run meanwhile go on, and what
+they store may stay; a file that can't be deleted is told of and holds up nothing else. It asks nothing; it is the user's
 command, not an agent's. The tidy pass and the budget keep the cache in bounds without it.
 
 ## `mmrc config`
@@ -726,8 +732,35 @@ tests go there. `mmrc install --skip qemu` keeps a tool off this machine for goo
 (`skip_tools` in the config); naming it to `mmrc install` still installs it.
 
 `mmrc farm install <machine>` does the same on another machine of the farm.
-`mmrc uninstall --purge` removes the zig mmrc downloaded; `mmrc uninstall` names the commands
-that remove the rest.
+`mmrc uninstall --purge` removes the zig and the build tools mmrc downloaded; `mmrc uninstall`
+names the commands that remove the rest.
+
+### Missing on another machine
+
+Each machine tells the farm which common build tools and system libraries it has. When a machine
+lacks one that this machine has, or a [command that went there](#mmrc-offload) failed for want of
+one, `mmrc top`, the menu bar, `mmrc doctor` and `mmrc farm status` show one notice:
+
+```
+node-m is missing ffmpeg: 26 commands stay here. Install?
+```
+
+- **cmake, pkg-config, nasm, protoc and ninja** need no package manager and no password: mmrc
+  downloads them into its own folder and checks their SHA-256. With `auto_install` on, that
+  machine does so by itself once another machine of its platform has them. The commands mmrc runs
+  there find them, after any the machine has itself. There are downloads for macOS on Apple
+  silicon, glibc Linux on x86_64 and arm64, and Windows on x86_64; elsewhere they come from the
+  package manager.
+- **Libraries such as ffmpeg, OpenSSL or GTK** come from the machine's package manager: Homebrew,
+  apt, dnf, zypper, pacman, apk or winget. They are installed only after a yes: the menu bar's
+  **Install**, `i` in `mmrc top`, or `mmrc farm install node-m ffmpeg`. If the system wants a
+  password, the notice says so, and `mmrc install ffmpeg` on that machine asks for it there. On a
+  Mac without Homebrew the notice says to install Homebrew first.
+
+The notice goes once the thing is there, however it got there. **Don't Offer Again** in the menu
+bar, or `mmrc farm install node-m ffmpeg --skip`, has that machine go without it. Another machine
+can only name things on this list, never an address or a command, and only if that machine's
+`remote_admin` is on.
 
 ## `mmrc uninstall`
 
@@ -758,9 +791,12 @@ the menu's **Open at Login** checkmark does the same as `--login`.
 
 Run by cargo, not by hand. `mmrc run <binary> [args]` is the target runner the cargo shim and
 `mmrc cargo` add: a test binary waits for a slot and gets `RUST_TEST_THREADS` set to its grant
-(unless you set it); other binaries (`cargo run`) start at once. `mmrc build-script` runs a
+(unless you set it); other binaries (`cargo run`) start at once. A test binary that has run for
+a minute gives its slots to compiles and build scripts that wait for one, and runs on beside
+them (at most half as many as there are slots). `mmrc build-script` runs a
 build script when a slot is free, with `NUM_JOBS` and a jobserver bounded by its grant, so its
-`cc`, `make` and `cmake` children fit the machine.
+`cc`, `make` and `cmake` children fit the machine. When many builds start the same script of a
+registry package at once, two run it and the others wait for the stored result.
 
 # Notices on cargo's stderr
 
@@ -1062,14 +1098,18 @@ test result: ok. 12 passed; 0 failed
    toolchain lacks is added to it first (not with `accept_toolchain_installs = false`).
 
 A line says when it is not the first. Tests and programs that nothing can run are built, then
-reported `NOT RUN` with exit code 101: a pass always means they ran. Where `cargo-zigbuild` or
+reported `NOT RUN` with exit code 101: a pass always means they ran. While the one machine that
+runs them is being upgraded or connects again, they wait for it, and a line says so (builds and
+checks, which this machine can do too, for ten minutes at most). Where `cargo-zigbuild` or
 `cargo-xwin` builds for `nextest run`, `cargo test` runs every test: nextest's filters and
 profile do not apply, and a line says so.
 
 Cargo is left to it when its config has a `runner` for the target, or for a build a `linker`
 that is here; for WebAssembly, bare metal and Android, which build alike everywhere; and for
-`check`, `clippy` and `doc`, whose compiles spread over the farm anyway. Commands for this
-machine's own platform move only while it is full: [`mmrc offload`](#mmrc-offload).
+`doc`. `check` and `clippy` go to a machine that is the platform, whose C compiler and libraries
+their build scripts need; with none in the farm, and with `--fix` or `--message-format`, cargo
+runs them here. Commands for this machine's own platform move only while it is full:
+[`mmrc offload`](#mmrc-offload).
 
 **On the other machine** the command runs on a copy of the checkout, with that machine's own
 linker and mmrc, and the toolchain you build with here (which rustup installs there if
@@ -1311,33 +1351,74 @@ new; below 2 GiB free nothing is stored or copied until space returns. On a mach
 compiles for its peers it also keeps, in the same space and for a day after their last use, the
 inputs and outputs of their jobs: the next job that needs one is not sent it again.
 
-**The storage folder's budget** (with a storage folder): its store, pools and build dirs
-together stay within `min(storage_share of the drive, what they hold + free space - 15% of the
-drive)`, at least 5% of the drive. `storage_share` is 50% unless set (5 to 95); the store's part
+**Older builds** go by themselves, whatever the budget, as soon as a newer one takes their
+place: a cached result once the same checkout has a newer build of that unit (package, target,
+profile, features, flags, toolchain), and a unit in a target dir once the build that replaced it
+has ended. That holds for build dirs, pool slots and every target dir mmrc built in, wherever
+it is. A unit counts as replaced when the cargo command that built it has since built the same
+target anew; what another command, other features or a check built stays, so that no command
+has to build again what it would have found done.
+
+A cached result stays while it is some checkout's current build: ten worktrees at one commit
+share one copy, two at different commits have one each, and switching between them hits. Going
+back to an earlier commit compiles again what differs. The results of a deleted checkout go an
+hour after its last build, those of one that built nothing for `stale_idle_days` (30) after that.
+What a machine compiled for others is no build of its own: those files go once unused for a day.
+
+What nothing replaced goes by age. Every half hour while anything is built (every five minutes
+while less than 10% of the drive is free), mmrc deletes:
+
+- in those dirs, any unit no build used for a day (six hours while less than 10% of the drive
+  is free). What the newest build of each profile made, or was built from, stays;
+- build dirs and pool slots not built for a week, or an hour after their worktree was deleted;
+- target dirs elsewhere (`--target-dir`, a project's own `target`) an hour after their worktree
+  was deleted (`gone_idle_days` sets another time), or idle for `stale_idle_days` (30).
+
+`tidy_unit_days` keeps replaced units in target dirs that long; `tidy = false`
+turns all of this off.
+
+**The storage folder's budget** (with a storage folder): its store, pools and build dirs,
+and the target dirs mmrc built in elsewhere on its drive, together stay within
+`min(storage_share of the drive, what they hold + free space - 15% of the drive)`, at least 5%
+of the drive. `storage_share` is 50% unless set (5 to 95); the store's part
 never goes above `cache_size_gb` when that is set. A budget pass runs every half hour (every five
 minutes while less than 10% of the drive is free), in the
 tidy pass, and at start once the store is counted (minutes for a large one; until then
 `mmrc status` shows the part counted so far). Between passes, and before the first, the drive
 is looked at every 30 seconds: with less than 10% of it free, the store gives up its coldest
-entries until 15% is, down to a quarter of its own cap. A pass
+entries until 15% is, down to a quarter of its own cap. With less than 10% free a pass starts
+with the units of step 5, before it measures anything: that takes seconds, the measuring of
+large build dirs minutes. A pass
 measures build dirs and pools by what deleting them would free (a restored file counts only the
 blocks it does not share with the store). Over budget it frees, down to 90% of the budget:
 
 1. build dirs and pool slots whose worktree is gone, then those not built for a day;
-2. superseded units (no build of the latest state needs them), least recently used workspace
-   first;
+2. units of which there is a newer one, by whatever command, unused for two hours, least
+   recently used workspace first;
 3. the store's coldest entries, its cap lowered down to half of its own;
 4. build dirs and pool slots idle for an hour (ten minutes while less than 10% of the drive is
    free), least recently used first;
-5. more of the store, down to a quarter of its own cap.
+5. in the workspaces in use, units that neither their newest build nor any of the last two hours
+   used (30 minutes while less than 10% of the drive is free): programs and tests built once,
+   and the old libraries they were linked from;
+6. more of the store, down to a quarter of its own cap.
 
-A workspace that comes back rebuilds from the store. A running build (its cargo lock, or a pool
-slot's lease) is never touched.
+Step 4 takes target dirs elsewhere only while less than 10% of the drive is free. A workspace
+that comes back rebuilds from the store. A running build (its cargo lock, or a pool
+slot's lease) is never touched, nor a dir mmrc has no record of.
+
+**A drive that runs low** is looked at every two seconds while anything is built. With less than
+10% of it free the clean-up above starts at once, and again every minute. With less free than
+4 GiB and 2 GiB for each slot (at most 5% of the drive), only as many compiles that write to
+it run at once as there is room for, down to one; fewer go to peers too, as their results are
+written here. Builds go on, only slower: nothing fails or stops for it. A
+waiting build, `mmrc top`, `mmrc status` and `mmrc doctor` say so, and it ends by itself once
+there is room. Compiles that write to another drive are not held back.
 
 **The daily tidy pass** (at low priority, also once after the daemon's first build) covers
 target dirs the daemon has served: a target dir whose worktree is gone goes after
 `gone_idle_days` (1) idle; any target dir after `stale_idle_days` (30); in live target dirs a
-superseded unit goes once unused for `tidy_unit_days` (7) and old `incremental/` leftovers go
+superseded unit goes once unused for `tidy_unit_days` (1) and old `incremental/` leftovers go
 too, as do the files of old upgrade transfers and the checkouts copied here for
 [other machines' commands](#builds-for-other-platforms) after 14 days unused;
 toolchains mmrc installed itself go after 30 days unused; the state dir's `.jsonl` files are capped at 10 MiB. Every removal holds cargo's
@@ -1348,9 +1429,11 @@ A build mmrc had no part in counts as use too. A dir that was there before cargo
 (`CARGO_TARGET_DIR` named it, so it has no `CACHEDIR.TAG` of cargo's) is removed only if
 everything at its top is cargo's; when one is kept for what it holds, `mmrc status` says so.
 
-**The janitor** reclaims, when a volume's free space falls below max(20 GiB, 5% of it), target
-dirs the daemon has served that have been idle for 3 days, or for `gone_idle_days` if their
-worktree is gone, least recently used first. Each reclaim is a line in `<state dir>/janitor.jsonl`, and `status --here`
+**The janitor** reclaims target dirs the daemon has served when a volume runs low, least
+recently used first: with less than 10% free those idle for a day, or ten minutes after their
+worktree was deleted, until 15% is free; with less than max(20 GiB, 5%) free those idle for 3
+days; with less than 5% free those idle for an hour, and build dirs and pool slots of the storage
+folder idle for ten minutes, until 10% is free. Each reclaim is a line in `<state dir>/janitor.jsonl`, and `status --here`
 shows the latest. `janitor = false` keeps whole target dirs.
 
 ## Encryption at rest
@@ -1418,20 +1501,28 @@ of this itself, over an exchange on the farm port that stays the same in every v
 only for an admin. Then only mmrc's own service is refreshed there and its daemon restarts
 into the new binary, started by the old one whatever had started that; the row says `upgraded` once
 the new daemon answers. None of that machine's setup answers change. One upgrade of a machine
-runs at a time; one another machine already has under way is waited for. Meanwhile the row
-reads `upgrading: …` with the step (`↻`); a failure reads `upgrade failed: …` with the reason
-(`✕`) for 10 minutes, or about one once the machine is connected on this build.
+runs at a time; one another machine already has under way is waited for, and a machine that has
+the build already is left as it is. Meanwhile the row reads `upgrading: …` with the step (`↻`);
+a failure reads `upgrade failed: …` with the reason (`✕`) for 10 minutes, or about one once the
+machine is connected on this build.
 
 **The restart handoff.** A daemon whose binary is replaced starts the new binary itself and
 hands it the listening socket and `daemon.lock`. The new daemon accepts within a second; the
 old one only drains: its queued requests resubmit to the new one, its running compiles finish
 where they started, and a request for a unit the old one is compiling waits for it and finds it
-in the store. If the new binary doesn't come up within 30 s, the old daemon drains as on a
+in the store. What it runs for other machines, compiles and whole commands, it ends too, however
+long that takes (up to 4 hours, or until the new daemon is stopped), while the new daemon serves
+everything else. If the new binary doesn't come up within 30 s, the old daemon drains as on a
 stop: it stops accepting, sends queued requests back, lets its compiles finish for up to 120 s
 and exits, and the service starts it again. A stop signal or `mmrc stop` that comes during the
 handoff or the drain reaches the new daemon. When the drain ends, the new daemon adds what the
-old one counted meanwhile to its own counters and indexes what it stored. A wrapper that can't reach an expected daemon
-retries for at least 60 s before running rustc itself.
+old one counted meanwhile to its own counters and indexes what it stored. A wrapper that can't
+reach an expected daemon retries for at least 60 s before running rustc itself.
+
+**The index of the store.** A daemon keeps the index of its store in `<store>/index` too (saved
+now and then, as it ends, and before a handoff; encrypted with the store), so the next one reads
+only what changed since, in seconds where a large store takes minutes. Without that file, or with
+a damaged one, it reads every file of the store again.
 
 ## Discovery
 

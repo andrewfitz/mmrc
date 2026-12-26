@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 /// Passes a retried wait asks for before it may fail.
 const RETRY_PASSES: u32 = 5;
 
+/// A keep, in ms, that nothing in a test outlives.
+const NEVER: &str = "4000000000000";
+
 /// A daemon whose volumes all report plenty of free space, and its world.
 struct Rig {
     d: Daemon,
@@ -990,6 +993,9 @@ fn record_units(dir: &Path, ws: &Path, units: &[Unit]) {
     for (pkg, hash, build, inputs, ago) in units {
         let inputs = (inputs.iter()).map(|(p, h)| (id(p, h), kind(p))).collect();
         recorded.seen(id(pkg, hash), &kind(pkg), inputs, *build, now - *ago);
+        // Each by the same command, a build of the package.
+        let target = 100 + pkg.bytes().map(u64::from).sum::<u64>();
+        recorded.asked_for(&id(pkg, hash), target, 7, *build, now - *ago);
     }
     recorded.save_at_exit();
 }
@@ -1036,7 +1042,11 @@ fn over_budget_superseded_units_pruned_current_kept() {
     let mut r = Rig::start_in(
         w,
         &storage_config(&chosen),
-        &[("MMRC_TEST_STORAGE_BUDGET_BYTES", &huge)],
+        &[
+            ("MMRC_TEST_OLDER_KEEP_MS", NEVER),
+            ("MMRC_TEST_UNUSED_KEEP_MS", NEVER),
+            ("MMRC_TEST_STORAGE_BUDGET_BYTES", &huge),
+        ],
     );
     r.wait_budget(1);
     r.pass();
@@ -1051,7 +1061,11 @@ fn over_budget_superseded_units_pruned_current_kept() {
     assert_eq!(u["budget"].as_u64().unwrap(), 1u64 << 50, "{u}");
     // Over budget: the first build's units go, the second's stay.
     let budget = (3 * MIB + MIB / 2).to_string();
-    r.restart(&[("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget)]);
+    r.restart(&[
+        ("MMRC_TEST_OLDER_KEEP_MS", NEVER),
+        ("MMRC_TEST_UNUSED_KEEP_MS", NEVER),
+        ("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget),
+    ]);
     r.until("the superseded units pruned", || {
         old.iter().all(|d| !d.exists())
     });
@@ -1068,6 +1082,350 @@ fn over_budget_superseded_units_pruned_current_kept() {
     // Under budget again: the current units stay, pass after pass.
     r.pass();
     assert!(new.iter().all(|d| d.is_dir()), "a current unit went");
+}
+
+/// Older builds go from the storage folder whatever the budget: superseded units no build used
+/// lately, not the current build's. With `tidy = false` they stay.
+#[test]
+fn older_builds_go_whatever_the_budget() {
+    for tidy in [true, false] {
+        let w = World::new();
+        let (chosen, storage) = storage_folder(&w.root);
+        let dir = w.rf_dir("rf");
+        let ws = fake_workspace(&storage, "aa", "0123456789abcd");
+        let co = w.root.join("co");
+        std::fs::create_dir_all(&co).unwrap();
+        let (old, new) = superseded_tree(&dir, &ws, &co);
+        let budget = (1000 * MIB).to_string();
+        let r = Rig::start_in(
+            w,
+            &format!("{}tidy = {tidy}\n", storage_config(&chosen)),
+            &[("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget)],
+        );
+        r.wait_budget(1);
+        r.pass();
+        assert!(new.iter().all(|d| d.is_dir()), "a current unit went");
+        if !tidy {
+            assert!(old.iter().all(|d| d.is_dir()), "pruned with tidy off");
+            continue;
+        }
+        r.until("the older units pruned", || old.iter().all(|d| !d.exists()));
+        assert_eq!(r.events()[0]["why"], "units a newer build replaced");
+    }
+}
+
+/// What a new build replaces goes from its target dir as soon as the build has ended, with no
+/// pass asked for, and the same command again compiles nothing. What other commands built stays,
+/// so that they compile nothing either: other features, a check, another profile.
+#[test]
+fn a_replaced_build_goes_at_once_and_nothing_is_built_again() {
+    let r = Rig::start("", &[]);
+    let ws = feature_ws(&r.w.root);
+    let t = r.w.target("t");
+    let commands: [&[&str]; 4] = [
+        &["build", "--workspace"],
+        &["build", "-p", "app", "--features", "a/x"],
+        &["check", "--workspace"],
+        &["test", "--workspace", "--no-run"],
+    ];
+    let units = || -> BTreeSet<PathBuf> {
+        let all = unit_dirs(&t, "a").into_iter().chain(unit_dirs(&t, "app"));
+        // Cargo makes an empty dir, with no fingerprint, for a unit it never compiles.
+        all.filter(|d| !build_script_compile(d) && d.join("fingerprint").is_dir())
+            .collect()
+    };
+    let build_all = || commands.iter().for_each(|c| r.cargo(&ws, &t, c));
+    // Each command again asks mmrc for nothing: all is fresh.
+    let nothing_to_build = |when: &str| {
+        for c in commands {
+            let before = r.stat("requests");
+            r.cargo(&ws, &t, c);
+            assert_eq!(r.stat("requests"), before, "{when}: {c:?} compiled");
+        }
+    };
+    build_all();
+    if !build_dir_layout(&t, "a") {
+        return;
+    }
+    r.wait_start_pass();
+    let old = units();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(units(), old, "nothing was replaced");
+    nothing_to_build("before");
+    // Every unit of both packages is another one from here on.
+    for p in ["a", "app"] {
+        let f = ws.join(p).join("Cargo.toml");
+        let text = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, text.replace("0.1.0", "0.2.0")).unwrap();
+    }
+    let passes = (r.stat("tidy_passes"), r.stat("budget_passes"));
+    build_all();
+    let deadline = Instant::now() + PATIENCE;
+    while old.iter().any(|d| d.exists()) {
+        let left: Vec<_> = old.iter().filter(|d| d.exists()).collect();
+        assert!(Instant::now() < deadline, "never went: {left:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((r.stat("tidy_passes"), r.stat("budget_passes")), passes);
+    assert!(!units().is_empty());
+    nothing_to_build("after");
+    assert!(
+        r.events()
+            .iter()
+            .all(|e| e["why"] == "units a newer build replaced")
+    );
+}
+
+/// With nothing free on the drive a build still ends, its compiles one at a time, and `status`
+/// says why it is slow, in words and as a problem, until there is room again.
+#[test]
+fn a_build_ends_on_a_full_drive_and_status_says_why_it_is_slow() {
+    let r = Rig::start("", &[]);
+    let low = || {
+        let s = status_json(&r.d.dir).expect("status");
+        s["storage"]["drive_low"].as_str().map(String::from)
+    };
+    let wait = |full: bool| {
+        let deadline = Instant::now() + PATIENCE;
+        while low().is_some() != full {
+            assert!(Instant::now() < deadline, "never: full {full}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    assert_eq!(low(), None);
+    let free = r.w.root.join("free-bytes");
+    std::fs::write(&free, "0").unwrap();
+    wait(true);
+    assert!(low().unwrap().contains("only 1 compile runs at once"));
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let o = ok(&mut rf(&r.d.dir, &["status"]), "mmrc status");
+        let text = text(&o.stdout);
+        let said = |l: &str| l.starts_with("problem ") && l.contains("only 1 compile runs");
+        if text.lines().any(said) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no problem line: {text}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let ws = feature_ws(&r.w.root);
+    let target = r.w.root.join("t");
+    r.cargo(&ws, &target, &["build", "--workspace"]);
+    assert!(app_in(&target).is_file());
+    std::fs::write(&free, (1u64 << 50).to_string()).unwrap();
+    wait(false);
+}
+
+/// Older builds go from a target dir outside the storage folder too, and with no such folder at
+/// all; a dir no daemon recorded stays as it is.
+#[test]
+fn older_builds_go_from_target_dirs_elsewhere() {
+    for folder in [true, false] {
+        let w = World::new();
+        let (chosen, _) = storage_folder(&w.root);
+        let dir = w.rf_dir("rf");
+        let elsewhere = w.root.join("elsewhere");
+        let ws = fake_workspace(&elsewhere, "aa", "used");
+        let unknown = fake_workspace(&elsewhere, "aa", "unknown");
+        let theirs = [
+            fake_unit(&unknown, "core", "00000000000000c1"),
+            fake_unit(&unknown, "core", "00000000000000c2"),
+        ];
+        let co = w.root.join("co");
+        std::fs::create_dir_all(&co).unwrap();
+        let (old, new) = superseded_tree(&dir, &ws, &co);
+        let budget = (100 * MIB).to_string();
+        let config = if folder {
+            storage_config(&chosen)
+        } else {
+            String::new()
+        };
+        let r = Rig::start_in(w, &config, &[("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget)]);
+        r.until("the older units pruned", || old.iter().all(|d| !d.exists()));
+        assert_eq!(r.events()[0]["why"], "units a newer build replaced");
+        assert!(new.iter().all(|d| d.is_dir()), "a current unit went");
+        assert!(theirs.iter().all(|d| d.is_dir()), "an unrecorded dir");
+    }
+}
+
+/// A target dir outside the storage folder whose checkout is gone goes with the first budget
+/// pass, not only with the daily tidy pass. Kept: one whose checkout is there, one in use, one
+/// that holds a file cargo did not make, and one no daemon recorded.
+#[test]
+fn target_dirs_elsewhere_go_with_their_checkout() {
+    let w = World::new();
+    let (chosen, _) = storage_folder(&w.root);
+    let dir = w.rf_dir("rf");
+    let elsewhere = w.root.join("elsewhere");
+    let there = w.root.join("co");
+    std::fs::create_dir_all(&there).unwrap();
+    let make = |name: &str, recorded: bool| {
+        let ws = fake_workspace(&elsewhere, "aa", name);
+        fake_unit(&ws, "core", "00000000000000c1");
+        fake_unit(&ws, "app", "00000000000000a1");
+        let co = w.root.join(format!("co-{name}"));
+        std::fs::create_dir_all(&co).unwrap();
+        if recorded {
+            let co = if name == "live" { &there } else { &co };
+            record(&dir, &ws, Some(co), &[]);
+        }
+        std::fs::remove_dir(&co).unwrap();
+        ws
+    };
+    let gone = make("gone", true);
+    let live = make("live", true);
+    let busy = make("busy", true);
+    let mixed = make("mixed", true);
+    let unknown = make("unknown", false);
+    std::fs::write(mixed.join("notes.txt"), "mine").unwrap();
+    let lock = hold(&busy.join("debug/.cargo-build-lock"));
+    let budget = (100 * MIB).to_string();
+    let r = Rig::start_in(
+        w,
+        &storage_config(&chosen),
+        &[
+            ("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget),
+            ("MMRC_TEST_GONE_IDLE_MS", "0"),
+        ],
+    );
+    r.wait_budget(1);
+    let deadline = Instant::now() + PATIENCE;
+    while gone.exists() {
+        assert!(Instant::now() < deadline, "never reclaimed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(r.stat("tidy_passes"), 0, "a tidy pass did it");
+    for d in [&live, &busy, &mixed, &unknown] {
+        assert!(d.join("debug/build/core").is_dir(), "{}", d.display());
+    }
+    assert_eq!(r.events()[0]["why"], "worktree gone");
+    drop(lock);
+}
+
+/// Target dirs elsewhere on the storage folder's drive count toward its budget: over it, their
+/// superseded units go; what is left stays, however far over the budget, while the drive has
+/// room.
+#[test]
+fn target_dirs_elsewhere_count_toward_the_budget() {
+    let w = World::new();
+    let (chosen, _) = storage_folder(&w.root);
+    let dir = w.rf_dir("rf");
+    let ws = fake_workspace(&w.root.join("elsewhere"), "aa", "used");
+    let co = w.root.join("co");
+    std::fs::create_dir_all(&co).unwrap();
+    let (old, new) = superseded_tree(&dir, &ws, &co);
+    let r = Rig::start_in(
+        w,
+        &storage_config(&chosen),
+        &[
+            ("MMRC_TEST_OLDER_KEEP_MS", NEVER),
+            ("MMRC_TEST_UNUSED_KEEP_MS", NEVER),
+            ("MMRC_TEST_STORAGE_BUDGET_BYTES", &MIB.to_string()),
+        ],
+    );
+    r.until("the superseded units pruned", || {
+        old.iter().all(|d| !d.exists())
+    });
+    let before = r.stat("budget_passes");
+    r.pass();
+    r.wait_budget(before + 1);
+    assert!(new.iter().all(|d| d.is_dir()), "a current unit went");
+    let u = r.usage();
+    assert_eq!(
+        (&u["outside_dirs"], &u["workspaces"]),
+        (&1.into(), &0.into())
+    );
+    let outside = u["outside"].as_u64().unwrap();
+    assert!((2 * MIB..4 * MIB).contains(&outside), "{u}");
+}
+
+/// Still over budget with nothing superseded, units no recent build used go, with what only they
+/// were built from: a program built once is superseded by nothing. The newest build's stay.
+#[test]
+fn over_budget_units_no_recent_build_used_go() {
+    let w = World::new();
+    let (chosen, storage) = storage_folder(&w.root);
+    let dir = w.rf_dir("rf");
+    let ws = fake_workspace(&storage, "aa", "0123456789abcd");
+    let co = w.root.join("co");
+    std::fs::create_dir_all(&co).unwrap();
+    let (once, dep, core, app) = (
+        "00000000000000b1",
+        "00000000000000b2",
+        "00000000000000c2",
+        "00000000000000a2",
+    );
+    let old = [fake_unit(&ws, "once", once), fake_unit(&ws, "dep", dep)];
+    let new = [fake_unit(&ws, "core", core), fake_unit(&ws, "app", app)];
+    record(
+        &dir,
+        &ws,
+        Some(&co),
+        &[
+            ("dep", dep, 1, &[], 6 * HOUR),
+            ("once", once, 1, &[("dep", dep)], 6 * HOUR),
+            ("core", core, 2, &[], 3 * HOUR),
+            ("app", app, 2, &[("core", core)], 3 * HOUR),
+        ],
+    );
+    let budget = MIB.to_string();
+    let r = Rig::start_in(
+        w,
+        &storage_config(&chosen),
+        &[
+            ("MMRC_TEST_OLDER_KEEP_MS", NEVER),
+            ("MMRC_TEST_UNUSED_KEEP_MS", NEVER),
+            ("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget),
+        ],
+    );
+    r.until("the unused units pruned", || {
+        old.iter().all(|d| !d.exists())
+    });
+    assert!(new.iter().all(|d| d.is_dir()), "a current unit went");
+    let events = r.events();
+    assert_eq!(events[0]["why"], "units no recent build used", "{events:?}");
+    assert_eq!(events[0]["units"], 2);
+}
+
+/// On a nearly full drive units no recent build used go whatever the budget, before anything is
+/// measured; the newest build's stay.
+#[test]
+fn units_no_recent_build_used_go_from_a_nearly_full_drive() {
+    let w = World::new();
+    let (chosen, storage) = storage_folder(&w.root);
+    let dir = w.rf_dir("rf");
+    let ws = fake_workspace(&storage, "aa", "0123456789abcd");
+    let co = w.root.join("co");
+    std::fs::create_dir_all(&co).unwrap();
+    let (once, app) = ("00000000000000b1", "00000000000000a2");
+    let old = fake_unit(&ws, "once", once);
+    let new = fake_unit(&ws, "app", app);
+    std::fs::write(old.join("out/data"), vec![7u8; 2 * MIB as usize]).unwrap();
+    record(
+        &dir,
+        &ws,
+        Some(&co),
+        &[
+            ("once", once, 1, &[], 6 * HOUR),
+            ("app", app, 2, &[], 3 * HOUR),
+        ],
+    );
+    let budget = (10_000 * MIB).to_string();
+    let r = Rig::start_in(
+        w,
+        &storage_config(&chosen),
+        &[
+            ("MMRC_TEST_OLDER_KEEP_MS", NEVER),
+            ("MMRC_TEST_UNUSED_KEEP_MS", NEVER),
+            ("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget),
+            ("MMRC_TEST_FREE_BYTES", "0"),
+        ],
+    );
+    r.until("the unused unit pruned", || !old.exists());
+    r.wait_budget(1);
+    assert!(new.is_dir(), "the current unit went");
+    let events = r.events();
+    assert_eq!(events[0]["why"], "units no recent build used", "{events:?}");
 }
 
 /// Over budget, superseded units that hold next to nothing stay: pruning them would walk and lock
@@ -1094,7 +1452,10 @@ fn over_budget_units_that_hold_next_to_nothing_stay() {
     let r = Rig::start_in(
         w,
         &storage_config(&chosen),
-        &[("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget.to_string())],
+        &[
+            ("MMRC_TEST_OLDER_KEEP_MS", NEVER),
+            ("MMRC_TEST_STORAGE_BUDGET_BYTES", &budget.to_string()),
+        ],
     );
     r.wait_budget(1);
     r.pass();
@@ -1204,10 +1565,14 @@ fn over_budget_idle_workspace_reclaimed_before_pruning() {
     let r = Rig::start_in(
         w,
         &storage_config(&chosen),
-        &[(
-            "MMRC_TEST_STORAGE_BUDGET_BYTES",
-            &(4 * MIB + MIB / 2).to_string(),
-        )],
+        &[
+            ("MMRC_TEST_OLDER_KEEP_MS", NEVER),
+            ("MMRC_TEST_UNUSED_KEEP_MS", NEVER),
+            (
+                "MMRC_TEST_STORAGE_BUDGET_BYTES",
+                &(4 * MIB + MIB / 2).to_string(),
+            ),
+        ],
     );
     r.until("the old workspace reclaimed", || !old_ws.exists());
     assert!(recent.is_dir(), "the workspace built lately went");
@@ -1221,13 +1586,7 @@ fn over_budget_idle_workspace_reclaimed_before_pruning() {
             )
         })
         .collect();
-    assert_eq!(
-        why,
-        [(
-            old_ws.display().to_string(),
-            "over budget, idle".to_string()
-        )]
-    );
+    assert_eq!(why, [(old_ws.display().to_string(), "idle".to_string())]);
     assert_eq!(r.stat("budget_units_pruned"), 0);
 }
 
@@ -1350,12 +1709,9 @@ fn over_budget_stale_workspaces_reclaimed() {
         .collect();
     why.sort();
     let mut want = vec![
-        (
-            gone.display().to_string(),
-            "over budget, worktree gone".to_string(),
-        ),
-        (stale.display().to_string(), "over budget, idle".to_string()),
-        (slot.display().to_string(), "over budget, idle".to_string()),
+        (gone.display().to_string(), "worktree gone".to_string()),
+        (stale.display().to_string(), "idle".to_string()),
+        (slot.display().to_string(), "idle".to_string()),
     ];
     want.sort();
     assert_eq!(why, want);

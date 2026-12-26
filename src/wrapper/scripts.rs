@@ -30,6 +30,8 @@ pub enum Looked {
     Hit,
     /// Nothing stored: run the script. `store`: send the run when it exits 0.
     Miss { store: bool },
+    /// Others run the same script now: ask again in a while.
+    Wait,
 }
 
 /// The run of the build script `real` as it would start now, if its package is one whose runs
@@ -98,7 +100,8 @@ pub fn lookup(paths: &Paths, run: &ScriptRun, again: bool) -> Looked {
                 Err(_) => Looked::Miss { store: false },
             }
         }
-        Ok(ServerMsg::ScriptMiss { store }) => Looked::Miss { store },
+        Ok(ServerMsg::ScriptMiss { store, wait: false }) => Looked::Miss { store },
+        Ok(ServerMsg::ScriptMiss { wait: true, .. }) => Looked::Wait,
         _ => Looked::Miss { store: false },
     }
 }

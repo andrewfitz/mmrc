@@ -572,7 +572,7 @@ impl Farm {
             slots_in_use,
             slots_stopped: state.slots_stopped(),
             outside_jobs: u32::try_from(state.unmanaged.running().len()).unwrap_or(u32::MAX),
-            slots_outside: state.admission.summary().external,
+            slots_outside: state.slots_outside(),
             queued: u32::try_from(state.admission.waiting()).unwrap_or(u32::MAX),
             local_jobs: u32::try_from(board.iter().filter(|(_, w)| w.is_none()).count())
                 .unwrap_or(u32::MAX),
@@ -601,6 +601,7 @@ impl Farm {
             placement: crate::placement::live::summary_line(state),
             estimates: crate::protocol::accuracy_line(&state.tuning.report()),
             dev: dev.machine.clone().unwrap_or_default().to_string(),
+            tools: state.tools.report(&cfg.skip_tools),
         }
     }
 
@@ -621,6 +622,11 @@ impl Farm {
         let v = crate::net::iface::detect(&peers);
         *n = Some((v.clone(), Instant::now()));
         v
+    }
+
+    /// What peer `node` last said it has of the tools builds need.
+    pub fn tools_of(&self, node: &NodeId) -> Option<Box<crate::buildtools::Tools>> {
+        lock(&self.peers).get(node)?.summary.tools.clone()
     }
 
     fn toolchains(&self) -> Toolchains {
@@ -679,6 +685,15 @@ impl Farm {
                 "disk_low",
                 format!("{} free on the storage drive", super::bytes(free)),
                 "free space, or lower cache_size_gb (mmrc clean empties the cache)",
+            ));
+        }
+        if let Some(low) = state.admission.lowest_drive() {
+            // Says more than that nothing new is cached.
+            problems.retain(|q: &Problem| q.code != "disk_low");
+            problems.push(p(
+                "disk_low",
+                crate::daemon::room::said(&low),
+                crate::daemon::room::FIX,
             ));
         }
         if let Some(m) = state.admission.memory()
@@ -1396,6 +1411,7 @@ impl Farm {
         }
         unique_names(&mut rows);
         version_problems(&mut rows);
+        crate::buildtools::notices(&|| crate::offload::Notes::load(&state.paths.dir), &mut rows);
         FarmView { me: me_name, rows }
     }
 }
@@ -1541,6 +1557,7 @@ fn steady(s: &Summary) -> Summary {
             store_cap: u.store_cap.map(|c| c >> 30),
             pools: u.pools >> 30,
             build: u.build >> 30,
+            outside: u.outside >> 30,
             measured_unix_ms: 0,
             ..u
         }),
@@ -1741,6 +1758,7 @@ fn held_here(wait: Option<&crate::notice::WaitState>, on_memory: bool) -> String
     use crate::notice::WaitState;
     match wait {
         Some(WaitState::Memory { .. }) => super::WAITS_FOR_MEMORY.into(),
+        Some(WaitState::DriveFull { .. }) => super::WAITS_FOR_SPACE.into(),
         // `None`: the queue was busy when asked.
         None | Some(WaitState::Queued { .. }) if on_memory => super::WAITS_FOR_MEMORY.into(),
         Some(WaitState::Queued { position, of, .. }) => format!("queued {position} of {of}"),

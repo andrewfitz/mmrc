@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod idle;
 
@@ -27,6 +27,16 @@ const ZIG_ENV: &str = "CARGO_ZIGBUILD_ZIG_PATH";
 
 /// The exit code of a command whose output nobody reads any more.
 const CLOSED: i32 = 141;
+
+/// Longest a command waits for a machine that is being upgraded or connects again. Building mmrc
+/// there takes minutes, on a busy machine more.
+const COMING: Duration = Duration::from_secs(3600);
+
+/// The same for a command that can be done here, if more slowly.
+const COMING_OR_HERE: Duration = Duration::from_secs(600);
+
+/// How often it looks whether that machine is back.
+const LOOK: Duration = Duration::from_secs(1);
 
 /// How long to try to reach the daemon.
 const REACH: Duration = Duration::from_secs(10);
@@ -174,6 +184,9 @@ impl Job {
         {
             return None;
         }
+        if work == Work::Checks && idle::stays_here(crate::fetch::own(&args)) {
+            return None;
+        }
         let mut targets = platforms::targets_in(crate::fetch::own(&args));
         if targets.is_empty() {
             targets.extend(set("CARGO_BUILD_TARGET").and_then(|t| t.into_string().ok()));
@@ -229,11 +242,38 @@ impl Job {
         }
         let own = self.own_way(target);
         let farm = farm.get_or_insert_with(machines);
-        let mut again = self.work == Work::Builds;
+        let checks = self.work == Work::Checks;
+        let mut again = self.work == Work::Builds || checks;
         let mut request = None;
+        // The machines that did not take it, and the wait for one that is coming back.
+        let mut out = BTreeSet::new();
+        let mut waits: Option<(String, Instant)> = None;
         loop {
             let place = platforms::place(target, &self.host, &runs, own, farm);
             let away = std::env::var_os(AWAY_ENV).is_some();
+            let patience = match place {
+                Place::Cross if self.work != Work::Runs => COMING_OR_HERE,
+                _ => COMING,
+            };
+            let patient = (waits.as_ref()).is_none_or(|(_, since)| since.elapsed() < patience);
+            let awaited = platforms::awaited(&place, target, self.work, farm);
+            if let Some(m) = awaited.filter(|_| patient) {
+                let how = m.coming.as_deref().unwrap_or_default();
+                let line = format!("waiting for {} ({target}), which {how}", m.name);
+                if waits.as_ref().is_none_or(|(said, _)| *said != line) {
+                    eprintln!("mmrc: {line}");
+                    let since = waits.map_or_else(Instant::now, |(_, since)| since);
+                    waits = Some((line, since));
+                }
+                std::thread::sleep(LOOK);
+                *farm = machines_but(&out);
+                continue;
+            }
+            // Cargo here does it with no machine of that platform, its compiles spread over the
+            // farm.
+            if checks && !matches!(place, Place::Native(_)) {
+                return None;
+            }
             let line = platforms::notice(&place, target, self.work, farm);
             if let Some(line) = line.filter(|_| !away) {
                 eprintln!("mmrc: {line}");
@@ -256,19 +296,28 @@ impl Job {
                     // No machine gets it then.
                     Err(why) => {
                         eprintln!("mmrc: not on another machine: {why}");
-                        farm.iter_mut().for_each(|m| m.takes = false);
+                        farm.iter_mut().for_each(Machine::rule_out);
                         continue;
                     }
                 },
             };
             let r = RunRequest { to, ..r };
-            match ask(&r, self.work == Work::Runs && !self.nextest, &mut |_| {}) {
+            match ask(&r, self.work == Work::Runs && !self.nextest, &mut |_, _| {}) {
                 RunEnd::Exit(code) => return Some(code),
                 RunEnd::NotStarted(why) => {
                     eprintln!("mmrc: not there: {why}");
-                    for m in farm.iter_mut().filter(|m| m.name == r.to) {
-                        m.takes = false;
+                    // It may have gone to be upgraded meanwhile.
+                    *farm = machines_but(&out);
+                    let back = farm.iter().any(|m| m.name == r.to && m.coming.is_some());
+                    if !back || !patient {
+                        out.insert(r.to.clone());
+                        (farm.iter_mut().filter(|m| m.name == r.to)).for_each(Machine::rule_out);
                     }
+                }
+                // No machine gets it then.
+                RunEnd::Unread(why) => {
+                    eprintln!("mmrc: not on another machine: {why}");
+                    farm.iter_mut().for_each(Machine::rule_out);
                 }
                 RunEnd::Lost(why) if again => {
                     again = false;
@@ -603,7 +652,7 @@ impl Job {
                 args[i] = format!("-m{}", relative(&self.dir, Path::new(p)));
             }
         }
-        if self.work == Work::Runs || self.nextest {
+        if self.work != Work::Builds || self.nextest {
             return Ok((args, Back::Nothing));
         }
         let mut said = None;
@@ -1099,9 +1148,17 @@ pub(crate) fn machines() -> Vec<Machine> {
     }
 }
 
+/// [`machines`], those in `out` ruled out.
+fn machines_but(out: &BTreeSet<String>) -> Vec<Machine> {
+    let mut farm = machines();
+    (farm.iter_mut().filter(|m| out.contains(&m.name))).for_each(Machine::rule_out);
+    farm
+}
+
 /// Have the daemon run `r` on its machine, its output passed on, and its input if it `reads` any
-/// (else what is piped into this process is left for who comes after). `seen` is shown its stderr.
-fn ask(r: &RunRequest, reads: bool, seen: &mut dyn FnMut(&[u8])) -> RunEnd {
+/// (else what is piped into this process is left for who comes after). `seen` is shown its output,
+/// and whether that is its stderr.
+fn ask(r: &RunRequest, reads: bool, seen: &mut dyn FnMut(&[u8], bool)) -> RunEnd {
     let paths = crate::config::paths();
     let mut s = match crate::wrapper::connect_daemon(&paths, REACH, &|_| {}) {
         Ok((s, _)) => s,
@@ -1118,11 +1175,12 @@ fn ask(r: &RunRequest, reads: bool, seen: &mut dyn FnMut(&[u8])) -> RunEnd {
         let written = match read_frame::<_, ServerMsg>(&mut s) {
             Ok(ServerMsg::Heartbeat) => Ok(()),
             Ok(ServerMsg::Stdout(b)) => {
+                seen(&b, false);
                 let mut o = std::io::stdout().lock();
                 o.write_all(&b).and_then(|()| o.flush())
             }
             Ok(ServerMsg::Stderr(b)) => {
-                seen(&b);
+                seen(&b, true);
                 std::io::stderr().lock().write_all(&b)
             }
             Ok(ServerMsg::Remote { .. }) => {
@@ -1326,6 +1384,7 @@ mod tests {
             host: T.into(),
             runs: vec!["aarch64-unknown-linux-gnu".into()],
             takes: true,
+            coming: None,
             queued: 0,
             slots: 8,
         }];

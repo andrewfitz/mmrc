@@ -130,9 +130,13 @@ fn is_trampoline_process(pid: crate::sys::Pid) -> bool {
 
 /// Whether the cargo of `req` is still this process's, through its `via` when it has one.
 fn cargo_still_mine(req: &AdmitRequest) -> bool {
-    match req.via {
-        None => crate::sys::child_of(req.cargo_pid),
-        Some(via) => crate::sys::child_of(via) && via_runs_for(via, req.cargo_pid),
+    still_mine(req.cargo_pid, req.via)
+}
+
+fn still_mine(cargo: u32, via: Option<u32>) -> bool {
+    match via {
+        None => crate::sys::child_of(cargo),
+        Some(via) => crate::sys::child_of(via) && via_runs_for(via, cargo),
     }
 }
 
@@ -146,6 +150,13 @@ fn via_runs_for(via: u32, cargo: u32) -> bool {
         return false;
     }
     crate::daemon::procwatch::parent_and_start(pid).is_some_and(|(p, _)| p as u32 == cargo)
+}
+
+/// Ends this process once its cargo, that of work of `kind`, has exited, for as long as the watch
+/// lives ([`super::CargoWatch`]).
+pub(crate) fn watch_cargo(kind: AdmitKind) -> super::CargoWatch {
+    let (cargo, via) = cargo_of(kind);
+    super::CargoWatch::start(move || !still_mine(cargo, via))
 }
 
 /// Whether work of `kind` run now would start after its cargo died
@@ -182,6 +193,9 @@ fn admit_asking(
         grant: std::env::var(GRANT_ENV).ok().and_then(|g| g.parse().ok()),
         via,
     };
+    // Until it is answered: the work itself runs on without its cargo, as it would under cargo.
+    let mine = req.clone();
+    let _waits = super::CargoWatch::start(move || !cargo_still_mine(&mine));
     let dir = &paths.dir;
     // The notices of this request, a restart it said it is reconnecting through included: that
     // wait is closed here, by the daemon answering again or by the fallback.
