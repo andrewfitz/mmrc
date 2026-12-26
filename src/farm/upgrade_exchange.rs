@@ -942,9 +942,6 @@ pub(super) fn under_way(e: &str) -> bool {
     e.ends_with(UNDER_WAY)
 }
 
-/// One upgrade of this machine at a time.
-static BUSY: Mutex<()> = Mutex::new(());
-
 /// Whether one is under way here ([`builds_us`]).
 static UPGRADING: AtomicBool = AtomicBool::new(false);
 
@@ -1050,7 +1047,7 @@ fn serve_on(
     if let Some(why) = home_elsewhere(state) {
         return refuse(&mut s, why);
     }
-    let Ok(_busy) = BUSY.try_lock() else {
+    let Ok(_busy) = state.farm.upgrading.try_lock() else {
         // Every admin asks again until it is done.
         crate::log::limited_for("upgrade_under_way", who, |n| {
             tracing::info!(

@@ -3848,6 +3848,9 @@ mod tests {
     #[test]
     fn files_the_sources_name_ship() {
         let (_td, w, t) = layout();
+        // As cargo names them: Windows takes no `/../` in a canonical path.
+        let plain = crate::sys::fs::simplified;
+        let (w, t) = (plain(&w), plain(&t));
         let p = w.join("p");
         for d in ["p/src", "shared/far", "vectors/in", "data/dict"] {
             std::fs::create_dir_all(w.join(d)).unwrap();

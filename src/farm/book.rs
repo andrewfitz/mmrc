@@ -372,6 +372,8 @@ pub struct Farm {
     /// Upgrades this daemon runs, by target name: their progress, and when they ended.
     /// Each upgrade's text and, once it ended, until when it is shown.
     upgrades: Mutex<HashMap<String, (String, Option<Instant>)>>,
+    /// Held while this machine is upgraded: one upgrade at a time.
+    pub upgrading: Mutex<()>,
     /// What a `Load` and an `Alive` carry that touches the disk, from the sampler thread
     /// ([`Farm::publish`]): whether the store takes nothing new, and this machine's summary.
     /// Sessions read it and never wait on a disk (a drive macOS holds behind a permission
@@ -433,6 +435,7 @@ impl Farm {
             history: Mutex::new(HashMap::new()),
             served: Mutex::new(Served::default()),
             upgrades: Mutex::new(HashMap::new()),
+            upgrading: Mutex::new(()),
             pushed: Mutex::new(None),
             sampler: std::sync::atomic::AtomicBool::new(false),
         }

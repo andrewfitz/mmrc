@@ -4168,11 +4168,16 @@ mod tests {
         assert_eq!(adm.summary().local_in_use, 3, "the grant stays, unused");
         let a = (adm.ticket(Kind::Local).wait(&|| false)).expect("the token left over");
         let b = (adm.ticket(Kind::Local).wait(&|| false)).expect("on a granted token taken back");
-        assert_eq!(
-            adm.summary().local_in_use,
-            3,
-            "both idle granted tokens went back"
-        );
+        // They go back one after the other, and the first lets it in.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while adm.summary().local_in_use != 3 {
+            let used = adm.summary().local_in_use;
+            assert!(
+                Instant::now() < deadline,
+                "both idle granted tokens go back: {used} in use"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop((a, b, main));
         assert_eq!(adm.summary().local_in_use, 0);
         assert_eq!(js.available(), 4);

@@ -1846,6 +1846,17 @@ fn behind_a_slow_link(
 /// little more than its own inputs has gone, not a share of every unit's.
 #[test]
 fn over_a_slow_link_the_first_unit_arrives_soonest() {
+    // On a machine too busy to run the peer for two seconds the session moves, and with the
+    // link's speed known by then the units stay here: that is another test's case.
+    let sent = (0..5).find_map(|_| sent_until_the_first_unit_starts());
+    let sent = sent.expect("the session stayed up in one of five builds");
+    // 3 MB of its own; four side by side had 12 on the way.
+    assert!(sent < 7 << 20, "{sent} bytes");
+}
+
+/// What went over a slow link when the first of four units started compiling on the peer;
+/// `None` if the session was lost before.
+fn sent_until_the_first_unit_starts() -> Option<u64> {
     let w = PeerWorld::new();
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let s = started.clone();
@@ -1865,15 +1876,16 @@ fn over_a_slow_link_the_first_unit_arrives_soonest() {
         .cargo(&ws, &hw.root.join("t"), &["build", "-j8"])
         .spawn()
         .unwrap();
+    let mut moved = false;
     c.wait_for("a unit compiles on the peer", || {
-        started.load(Ordering::SeqCst)
+        moved = c.log().contains("connecting again");
+        moved || started.load(Ordering::SeqCst)
     });
     let sent = proxy.moved().0 - before;
     parked.release();
     assert!(build.wait().unwrap().success());
-    println!("sent when the first unit started there: {sent}");
-    // 3 MB of its own; four side by side had 12 on the way.
-    assert!(sent < 7 << 20, "{sent} bytes\n{}", c.log());
+    println!("sent when the first unit started there: {sent}; the session moved: {moved}");
+    (!moved).then_some(sent)
 }
 
 /// A unit whose inputs turn out to take far longer to send than it takes to compile comes back

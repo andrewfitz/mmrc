@@ -283,8 +283,10 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let source = td.path().join("lib.rs");
         let hc = HashCache::new();
+        let package = td.path().join("p");
+        let package = package.to_str().unwrap();
         let var = |k: &str| match k {
-            "CARGO_MANIFEST_DIR" => Some("/w/p"),
+            "CARGO_MANIFEST_DIR" => Some(package),
             "NEAR" => Some("near"),
             "EMPTY" => Some(""),
             _ => None,
@@ -299,7 +301,7 @@ mod tests {
             named(both),
             [
                 (td.path().join("../a"), false),
-                (PathBuf::from("/w/p/../b"), false)
+                (PathBuf::from(format!("{package}/../b")), false)
             ]
         );
         assert_eq!(
