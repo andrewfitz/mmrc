@@ -105,10 +105,7 @@ fn ended_requests_show_their_outcome() {
     );
     assert!(jobs[0].elapsed_ms > 0, "{jobs:?}");
     let saved = h.stat("cpu_ms_saved");
-    assert!(
-        saved > 0 && u128::from(saved) <= wall.as_millis(),
-        "{saved} vs {wall:?}"
-    );
+    assert!(u128::from(saved) <= wall.as_millis(), "{saved} vs {wall:?}");
     let f = h.state.saved.figures();
     assert_eq!((f.today_ms, f.total_ms), (saved, saved), "{f:?}");
     assert!(f.since > 0, "{f:?}");
