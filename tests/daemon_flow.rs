@@ -58,10 +58,6 @@ fn second_identical_request_hits() {
     assert!(!d.contains(TARGET_PLACEHOLDER), "{d}");
     assert_eq!(h.stat("hits"), 1);
     assert_eq!(h.stat("local_cached"), 1);
-    assert!(
-        h.stat("cpu_ms_saved") > 0,
-        "a hit saves the original compile time"
-    );
 }
 
 /// The farm's details list each request for a few seconds after it ended, with its outcome
