@@ -535,7 +535,7 @@ moves, so those leave this machine too.
 
 A command goes when compiles wait here and a new one would wait 10 seconds or more, and a
 connected machine of the same platform has no queue, a third of its slots free and 2 GB of memory
-to spare. Each machine takes one such command per four slots at a time. The command runs there as
+to spare. One that has a copy of the project comes first, then those with the fastest link. Each machine takes one such command per four slots at a time. The command runs there as
 in [builds for other platforms](#builds-for-other-platforms): on a copy of the checkout, with the
 same toolchain. All worktrees of a repository share its copies, and so do copies of a project in
 plain folders beside each other.
@@ -561,8 +561,10 @@ Choose `tests` for a project whose tests need nothing of this machine: no databa
 is missing would pass there without having tested anything.
 
 Files git ignores go along if a source file names them or their folder in a string
-(`"../test-media/a.mov"`). Hidden ones don't, and a project whose sources name an ignored `.env`
-file keeps its tests here.
+(`"../test-media/a.mov"`), and so does what a link leads to outside the checkout. Hidden files that
+git ignores don't, and a project whose sources name an ignored `.env` file keeps its tests here.
+
+`mmrc offload` lists what stays here at the moment and why.
 
 The order: `MMRC_OFFLOAD` for one command, then the deepest folder choice (a worktree also follows
 its main checkout's), then this machine's choice.

@@ -747,14 +747,14 @@ fn environment(
         set(&mut env, k, &v.to_string_lossy());
     }
     if let Some((want, components)) = &spec.toolchain {
-        toolchain(
+        let name = toolchain(
             state,
             want,
             components.as_deref(),
             &spec.commit,
             &spec.target,
         )?;
-        set(&mut env, "RUSTUP_TOOLCHAIN", want);
+        set(&mut env, "RUSTUP_TOOLCHAIN", &name);
     }
     let args: Vec<OsString> = spec.args.iter().map(Into::into).collect();
     let sub = crate::fetch::subcommand(&args).map(|(_, s)| s);
@@ -809,34 +809,67 @@ fn same_commit(me: &str, want: &str, theirs: &str, ours: &str) -> Result<(), Str
     ))
 }
 
+/// A rustup toolchain of this machine.
+struct Installed {
+    name: String,
+    commit: String,
+    sysroot: PathBuf,
+}
+
+/// Which of `have` is `want` by another name: `stable` for `1.95.0`, its rustc of the same known
+/// `commit` and nothing of `components` missing.
+fn same_by_another_name<'a>(
+    have: &'a [Installed],
+    commit: &str,
+    components: Option<&[String]>,
+) -> Option<&'a Installed> {
+    have.iter().find(|t| {
+        let known = crate::toolchain::is_commit_hash(commit) && t.commit == commit;
+        let has = || crate::setup::wanted_components(&t.sysroot);
+        known && components.is_none_or(|w| has().is_some_and(|h| w.iter().all(|c| h.contains(c))))
+    })
+}
+
 /// Have rustup toolchain `want`, whose rustc is of `commit`, here with `components` and the std
-/// for `target`.
+/// for `target`. Returns its name here.
 fn toolchain(
     state: &State,
     want: &str,
     components: Option<&[String]>,
     commit: &str,
     target: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use crate::toolchain::ToolchainOrigin::Rustup;
     let full = format!("{want}-{}", crate::remote::server::host_triple());
+    let have = || -> Vec<Installed> {
+        (crate::setup::local_toolchains().into_iter())
+            .filter_map(|(info, rustc)| {
+                let Rustup { toolchain } = info.origin else {
+                    return None;
+                };
+                Some(Installed {
+                    name: toolchain,
+                    commit: info.id.commit,
+                    sysroot: rustc.parent()?.parent()?.to_path_buf(),
+                })
+            })
+            .collect()
+    };
     let sysroot = || {
-        (crate::setup::local_toolchains().into_iter()).find_map(|(info, rustc)| {
-            let Rustup { toolchain } = info.origin else {
-                return None;
-            };
-            let it = toolchain == want || toolchain == full;
-            let dir = rustc.parent()?.parent()?.to_path_buf();
-            it.then_some((dir, info.id.commit))
-        })
+        let it = (have().into_iter()).find(|t| t.name == want || t.name == full);
+        it.map(|t| (t.sysroot, t.commit))
     };
     let me = state.membership.name();
     let has_std = |s: &Path| s.join("lib/rustlib").join(target).join("lib").is_dir();
     if let Some((dir, theirs)) = sysroot() {
         same_commit(me, want, &theirs, commit)?;
         if has_std(&dir) {
-            return Ok(());
+            return Ok(want.to_string());
         }
+    } else if let Some(t) = same_by_another_name(&have(), commit, components)
+        && has_std(&t.sysroot)
+    {
+        return Ok(t.name.clone());
     }
     if !state.cfg().accept_toolchain_installs() {
         return Err(format!(
@@ -849,13 +882,14 @@ fn toolchain(
         crate::setup::install_toolchain_here(me, want, components)?;
     }
     let Some((dir, theirs)) = sysroot() else {
-        return crate::setup::add_target_here(me, want, target);
+        crate::setup::add_target_here(me, want, target)?;
+        return Ok(want.to_string());
     };
     same_commit(me, want, &theirs, commit)?;
     if !has_std(&dir) {
         crate::setup::add_target_here(me, want, target)?;
     }
-    Ok(())
+    Ok(want.to_string())
 }
 
 /// Run `run` and pass on what it prints, then its exit code and the files it built.
@@ -1719,6 +1753,35 @@ mod tests {
         // A build script or proc macro is the host's.
         assert!(places(line(&["/p/slot-0/debug/libm.so"], None, false)).is_empty());
         assert!(built(b"not json", t).is_empty());
+    }
+
+    #[test]
+    fn a_toolchain_goes_by_another_name() {
+        let td = tempfile::tempdir().unwrap();
+        let commit = "a".repeat(40);
+        let has = |name: &str, commit: &str, components: &str| {
+            let sysroot = td.path().join(name);
+            std::fs::create_dir_all(sysroot.join("lib/rustlib")).unwrap();
+            std::fs::write(sysroot.join("lib/rustlib/components"), components).unwrap();
+            Installed {
+                name: name.into(),
+                commit: commit.into(),
+                sysroot,
+            }
+        };
+        let have = [
+            has("nightly", &"b".repeat(40), "rustc\nclippy-preview\n"),
+            has("bare", &commit, "rustc\n"),
+            has("stable", &commit, "rustc\nclippy-preview\n"),
+        ];
+        let clippy = ["clippy-preview".to_string()];
+        let of = |commit: &str, c: Option<&[String]>| {
+            same_by_another_name(&have, commit, c).map(|t| t.name.as_str())
+        };
+        assert_eq!(of(&commit, Some(&clippy)), Some("stable"));
+        assert_eq!(of(&commit, None), Some("bare"));
+        assert_eq!(of(&"c".repeat(40), None), None);
+        assert_eq!(of("", None), None, "no commit says nothing");
     }
 
     #[test]

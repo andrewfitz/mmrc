@@ -25,6 +25,11 @@ pub trait Choice:
 
     /// What it does, in a sentence.
     fn explain(&self) -> String;
+
+    /// What `mmrc <NAME>` shows below the choices, from state dir `dir`: whole lines.
+    fn more(_dir: &std::path::Path) -> String {
+        String::new()
+    }
 }
 
 /// The mode chosen for the builds under `dir`.

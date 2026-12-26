@@ -78,6 +78,10 @@ impl Choice for Mode {
         }
         .into()
     }
+
+    fn more(dir: &Path) -> String {
+        Notes::load(dir).shown(now())
+    }
 }
 
 impl fmt::Display for Mode {
@@ -115,6 +119,9 @@ const COMPILE_BYTES: u64 = 1 << 30;
 /// A machine takes a command with at least this much memory left for compiles.
 const LEAST_MEMORY_MB: u64 = 2048;
 
+/// The files of a checkout that go to a machine that has no copy yet, about.
+const FIRST_BYTES: u64 = 100 << 20;
+
 /// How long a machine is kept for a command that was told to go there and hasn't come.
 const KEPT_FOR: Duration = Duration::from_secs(30);
 
@@ -128,6 +135,17 @@ struct Inner {
     commands: HashMap<u64, One>,
     /// When a copy was last used on a machine.
     used: HashMap<(String, String), Instant>,
+}
+
+/// A machine that has room for a command.
+#[derive(Clone, Debug)]
+struct Free {
+    machine: String,
+    /// Its free slots, and all it has.
+    free: u32,
+    slots: u32,
+    /// How long [`FIRST_BYTES`] take to get there.
+    moving: Duration,
 }
 
 #[derive(Debug)]
@@ -170,11 +188,11 @@ impl Sent {
         self.lock().come(machine);
     }
 
-    /// The best of `free` (a machine, its free slots and all it has) for the copy `copy`, kept
-    /// for it: one that has the copy, else the one with the largest share of its slots free. A
+    /// The best of `free` for the copy `copy`, kept for it: one that has the copy, else of
+    /// those the files are at soonest the one with the largest share of its slots free. A
     /// machine gets one command per four slots at once, and of one copy no more than it keeps
     /// versions of.
-    fn keep(&self, copy: &str, free: &[(String, u32, u32)], now: Instant) -> Option<String> {
+    fn keep(&self, copy: &str, free: &[Free], now: Instant) -> Option<String> {
         let mut g = self.lock();
         g.commands.retain(|_, c| c.until.is_none_or(|t| now < t));
         let used = |m: &str| g.used.get(&(copy.to_string(), m.to_string())).copied();
@@ -182,13 +200,15 @@ impl Sent {
             let on = g.commands.values().filter(|c| c.machine == m);
             on.filter(|c| only.is_none_or(|o| c.copy == o)).count()
         };
-        let best = (free.iter())
-            .filter(|(m, _, slots)| {
-                count(m, None) < (*slots as usize / 4).max(1)
-                    && count(m, Some(copy)) < crate::remote::run::TREES
-            })
-            .max_by_key(|(m, free, slots)| (used(m), free * 1000 / slots.max(&1)))?;
-        let machine = best.0.clone();
+        let takes = |f: &&Free| {
+            count(&f.machine, None) < (f.slots as usize / 4).max(1)
+                && count(&f.machine, Some(copy)) < crate::remote::run::TREES
+        };
+        let soonest = free.iter().filter(takes).map(|f| f.moving).min()?;
+        let near = |f: &Free| f.moving <= soonest * 2 + Duration::from_secs(2);
+        let best = (free.iter().filter(takes))
+            .max_by_key(|f| (used(&f.machine), near(f), f.free * 1000 / f.slots.max(1)))?;
+        let machine = best.machine.clone();
         g.add(&machine, copy, Some(now + KEPT_FOR));
         Some(machine)
     }
@@ -236,7 +256,7 @@ pub fn room(state: &State, wish: &Wish) -> Option<String> {
     if !rules.is_default() || bad.is_some() {
         return None;
     }
-    let free: Vec<(String, u32, u32)> = (state.peers.connected().iter())
+    let free: Vec<Free> = (state.peers.connected().iter())
         .filter_map(|h| {
             let w = h.welcome();
             let (l, _) = h.load()?;
@@ -245,7 +265,12 @@ pub fn room(state: &State, wish: &Wish) -> Option<String> {
                 && l.free >= (l.slots_total.div_ceil(3)).max(2)
                 && l.mem_headroom_mb >= LEAST_MEMORY_MB;
             let fits = w.takes_commands && w.host_triple == wish.host && (idle || anyway);
-            fits.then(|| (h.host().to_string(), l.free, l.slots_total))
+            fits.then(|| Free {
+                machine: h.host().to_string(),
+                free: l.free,
+                slots: l.slots_total,
+                moving: h.pull_time(FIRST_BYTES),
+            })
         })
         .collect();
     state.offloaded.keep(&wish.copy, &free, Instant::now())
@@ -285,9 +310,14 @@ struct Note {
     /// When it was written.
     #[serde(default)]
     at: u64,
+    /// What stays, and why.
+    #[serde(default)]
+    what: String,
+    #[serde(default)]
+    why: String,
 }
 
-/// What became of the commands that ran elsewhere: by a hash, never by a name or path.
+/// What became of the commands that ran elsewhere, by a hash of each.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notes(BTreeMap<String, Note>);
 
@@ -298,6 +328,8 @@ pub struct Known {
     command: String,
     /// All of its kind in its repository.
     all: String,
+    /// Both in words.
+    named: [String; 2],
 }
 
 impl Known {
@@ -310,16 +342,27 @@ impl Known {
             }
             crate::hashcache::hex(h.finalize().as_bytes())[..24].to_string()
         };
-        let kind: &[u8] = match kind {
-            Kind::Check => b"check",
-            Kind::Tests => b"tests",
+        let words = args.iter().map(|a| a.to_string_lossy());
+        let mut line = format!("cargo {}", words.collect::<Vec<_>>().join(" "));
+        if let Some((at, _)) = line.char_indices().nth(80) {
+            line.truncate(at);
+            line.push('…');
+        }
+        let (kind, all): (&[u8], _) = match kind {
+            Kind::Check => (b"check", "checks"),
+            Kind::Tests => (b"tests", "tests"),
         };
+        let named = [
+            format!("{line} in {}", repo.join(dir).display()),
+            format!("{all} in {}", repo.display()),
+        ];
         let repo = repo.as_os_str().as_encoded_bytes();
         let mut parts: Vec<&[u8]> = vec![repo, kind, dir.as_os_str().as_encoded_bytes()];
         parts.extend(args.iter().map(|a| a.as_encoded_bytes()));
         Known {
             command: name(&parts),
             all: name(&[repo, kind]),
+            named,
         }
     }
 }
@@ -337,6 +380,8 @@ pub enum Outcome {
     Writes,
     /// It did not go: its checkout can't.
     Unfit,
+    /// It did not go, as it was run.
+    Stayed,
 }
 
 impl Notes {
@@ -371,6 +416,7 @@ impl Notes {
             Outcome::Fine => note(&k.all, &|n| n.misses = 0),
             Outcome::SameError => note(&k.all, &|n| n.trusted = true),
             Outcome::Writes => note(&k.command, &|n| n.until = now + WRITES_FOR),
+            Outcome::Stayed => note(&k.command, &|_| {}),
             Outcome::Unfit => note(&k.all, &|n| n.until = n.until.max(now + UNFIT_FOR)),
             Outcome::OnlyThere => {
                 note(&k.command, &|n| n.until = now + FAILED_FOR);
@@ -386,8 +432,26 @@ impl Notes {
         }
     }
 
-    /// Note in state dir `dir` what `k` came to.
-    pub fn note(dir: &Path, k: &Known, what: Outcome) {
+    /// What stays here at `now`, a line each.
+    fn shown(&self, now: u64) -> String {
+        let mut out = String::new();
+        let time = |secs: u64| match secs.div_ceil(60) {
+            m if m < 120 => format!("{m} min"),
+            m => format!("{} h", m / 60),
+        };
+        for n in self.0.values().filter(|n| !n.what.is_empty()) {
+            let when = match now < n.until {
+                true => format!("stays here for {}", time(n.until - now)),
+                false if now < n.at + 3600 => format!("stayed here {} ago", time(now - n.at)),
+                false => continue,
+            };
+            out.push_str(&format!("{when}: {}: {}\n", n.what, n.why));
+        }
+        out
+    }
+
+    /// Note in state dir `dir` what `k` came to, and why.
+    pub fn note(dir: &Path, k: &Known, what: Outcome, why: &str) {
         let _one = crate::pool::open_lock(&dir.join("offload.lock"))
             .ok()
             .inspect(|f| {
@@ -395,7 +459,17 @@ impl Notes {
             });
         let had = Notes::load(dir);
         let mut notes = had.clone();
-        notes.add(k, what, now());
+        let at = now();
+        notes.add(k, what, at);
+        for (name, said) in [&k.command, &k.all].into_iter().zip(&k.named) {
+            if let Some(n) = notes
+                .0
+                .get_mut(name)
+                .filter(|n| n.at == at && (at < n.until || what == Outcome::Stayed))
+            {
+                (n.what, n.why) = (said.clone(), why.to_string());
+            }
+        }
         if what == Outcome::Fine && !had.0.contains_key(&k.all) {
             return;
         }
@@ -438,7 +512,7 @@ mod tests {
     fn a_machine_gets_a_command_per_four_slots() {
         let s = Sent::default();
         let now = Instant::now();
-        let free = [("small".to_string(), 4, 4), ("big".to_string(), 6, 12)];
+        let free = [has("small", 4, 4, 1), has("big", 6, 12, 1)];
         // The larger free share first; then the other.
         assert_eq!(s.keep("a", &free, now).as_deref(), Some("small"));
         assert_eq!(s.keep("b", &free, now).as_deref(), Some("big"));
@@ -457,7 +531,7 @@ mod tests {
     fn a_command_goes_where_its_copy_is() {
         let s = Sent::default();
         let now = Instant::now();
-        let free = [("small".to_string(), 4, 4), ("big".to_string(), 6, 12)];
+        let free = [has("small", 4, 4, 1), has("big", 6, 12, 1)];
         let runs = s.begin("big", "a");
         assert_eq!(s.keep("a", &free, now).as_deref(), Some("big"));
         // What starts there takes the place kept for it.
@@ -468,11 +542,36 @@ mod tests {
         assert_eq!(s.keep("b", &free, now).as_deref(), Some("small"));
     }
 
+    fn has(machine: &str, free: u32, slots: u32, moving: u64) -> Free {
+        Free {
+            machine: machine.into(),
+            free,
+            slots,
+            moving: Duration::from_secs(moving),
+        }
+    }
+
+    #[test]
+    fn a_copy_is_made_where_its_files_get_soon() {
+        let s = Sent::default();
+        let now = Instant::now();
+        let free = [
+            has("far", 16, 16, 50),
+            has("near", 4, 4, 5),
+            has("busy", 6, 12, 7),
+        ];
+        assert_eq!(s.keep("a", &free, now).as_deref(), Some("near"));
+        assert_eq!(s.keep("b", &free, now).as_deref(), Some("busy"));
+        drop(s.begin("far", "c"));
+        assert_eq!(s.keep("c", &free, now).as_deref(), Some("far"), "it has it");
+        assert_eq!(s.keep("d", &free[..1], now).as_deref(), Some("far"));
+    }
+
     #[test]
     fn a_machine_gets_as_many_of_a_copy_as_it_keeps() {
         let s = Sent::default();
         let now = Instant::now();
-        let free = [("big".to_string(), 32, 32)];
+        let free = [has("big", 32, 32, 1)];
         for _ in 0..crate::remote::run::TREES {
             assert!(s.keep("a", &free, now).is_some());
         }
@@ -530,10 +629,25 @@ mod tests {
     fn notes_are_kept_and_forgotten() {
         let td = tempfile::tempdir().unwrap();
         let (a, b) = (known("a"), known("b"));
-        Notes::note(td.path(), &a, Outcome::Fine);
+        Notes::note(td.path(), &a, Outcome::Fine, "");
         assert!(!td.path().join(NOTES).exists(), "nothing to say");
-        Notes::note(td.path(), &a, Outcome::Writes);
+        Notes::note(td.path(), &a, Outcome::Writes, "it writes made.txt");
         let mut n = Notes::load(td.path());
+        assert_eq!(
+            n.shown(now() + WRITES_FOR - 90),
+            format!(
+                "stays here for 2 min: cargo test a in {}: it writes made.txt\n",
+                "/r/d"
+            )
+        );
+        assert_eq!(n.shown(now() + WRITES_FOR), "");
+        Notes::note(td.path(), &b, Outcome::Stayed, "it reads DB");
+        assert!(!Notes::load(td.path()).stays(&b, now()));
+        assert!(
+            Notes::load(td.path())
+                .shown(now())
+                .contains(" ago: cargo test b in ")
+        );
         assert!(n.stays(&a, now()) && !n.stays(&b, now()));
         n.add(&b, Outcome::SameError, now() + WRITES_FOR + FORGET);
         assert_eq!(n.0.len(), 1);

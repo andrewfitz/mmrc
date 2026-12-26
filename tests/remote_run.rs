@@ -496,8 +496,9 @@ fn a_full_machine_leaves_its_commands_to_an_idle_one() {
     let args = ["test", "--test", "it", "--", "--nocapture"];
     let (code, out, err) = said(&mut two.cargo(&ws, &args));
     assert_eq!(code, Some(0), "{out}\n{err}");
-    assert!(err.contains(&sent()), "{err}");
-    assert!(out.contains("away=Ok(\"1\")"), "{out}");
+    let why = run(&mut rf(&two.dir, &["offload"]), "mmrc offload");
+    assert!(err.contains(&sent()), "{err}\n{}", text(&why.stdout));
+    assert!(out.contains("away=Ok(\"1\")"), "{out}\n{err}");
     assert!(out.contains(&format!("in={}\n", ws.display())), "{out}");
     assert!(!ws.join("target").exists(), "nothing was built here");
 
@@ -648,8 +649,10 @@ fn snapshots_share_a_copy_there() {
             (
                 "a/tests/it.rs",
                 "#[test]\nfn it() {\n    \
-                 println!(\"in={}\", std::env::current_dir().unwrap().display());\n}\n",
+                 println!(\"in={}\", std::env::current_dir().unwrap().display());\n    \
+                 println!(\"clip={}\", std::fs::read_to_string(\"../media/clip\").unwrap());\n}\n",
             ),
+            ("../media/clip", "seven"),
             // Read by nobody here.
             (
                 ".agents/x/.cargo/config.toml",
@@ -660,6 +663,14 @@ fn snapshots_share_a_copy_there() {
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(at, text).unwrap();
         }
+        // The large files, once for all of them.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("media"), ws.join("media")).unwrap();
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(ws.join("media")).unwrap();
+            std::fs::write(ws.join("media/clip"), "seven").unwrap();
+        }
         let (code, out, err) = said(&mut two.cargo(&ws.join("a"), &args));
         assert_eq!(code, Some(0), "{out}\n{err}");
         assert!(err.contains(&sent()), "{err}");
@@ -667,6 +678,7 @@ fn snapshots_share_a_copy_there() {
             out.contains(&format!("in={}\n", ws.join("a").display())),
             "{out}"
         );
+        assert!(out.contains("clip=seven"), "{out}");
         assert_eq!(two.copies().len(), 1);
         assert_eq!(err.contains("Compiling a v"), i == 0, "built once: {err}");
     }
@@ -682,8 +694,10 @@ fn worktrees_share_a_copy_there() {
     let args = ["test", "--test", "it", "--", "--nocapture"];
     for (i, name) in ["wt-a", "wt-b"].into_iter().enumerate() {
         let ws = main.with_file_name(name);
-        let at = ws.to_str().unwrap();
-        git(&main, &["worktree", "add", "-q", "--detach", at]);
+        git(
+            &main,
+            &["worktree", "add", "-q", "--detach", &format!("../{name}")],
+        );
         let (code, out, err) = said(&mut two.cargo(&ws, &args));
         assert_eq!(code, Some(0), "{out}\n{err}");
         assert!(err.contains(&sent()), "{err}");

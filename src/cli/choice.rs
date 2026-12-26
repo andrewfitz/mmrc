@@ -98,7 +98,11 @@ pub(super) fn main<M: Choice>(
                 });
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
-                print!("{}", show(&book, mode, &source, config));
+                print!(
+                    "{}{}",
+                    show(&book, mode, &source, config),
+                    M::more(&paths.dir)
+                );
             }
             Ok(0)
         }

@@ -62,19 +62,21 @@ fn everywhere(name: &str) -> bool {
     NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Whether `text` names one of `names` in a string of its own (`"DATABASE_URL"`).
-fn names_one(text: &[u8], names: &BTreeSet<Vec<u8>>) -> bool {
+/// The one of `names` that `text` names in a string of its own (`"DATABASE_URL"`).
+fn names_one<'a>(text: &[u8], names: &'a BTreeSet<Vec<u8>>) -> Option<&'a Vec<u8>> {
     let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     let mut at = 0;
     while let Some(i) = text[at..].iter().position(|b| *b == b'"') {
         let from = at + i + 1;
         let len = text[from..].iter().take_while(|b| word(b)).count();
-        if text.get(from + len) == Some(&b'"') && names.contains(&text[from..from + len]) {
-            return true;
+        if text.get(from + len) == Some(&b'"')
+            && let Some(n) = names.get(&text[from..from + len])
+        {
+            return Some(n);
         }
         at = from;
     }
-    false
+    None
 }
 
 /// What git ignores at `root` that a test may read, by the last part of its path: nothing that is
@@ -176,27 +178,81 @@ fn worktree(root: &Path) -> Option<(PathBuf, String)> {
 
 /// Have `at`, a file or folder git ignores, go with `r` too.
 fn add_ignored(r: &mut RunRequest, at: &Path) -> std::io::Result<()> {
-    let m = at.symlink_metadata()?;
-    // A link's own target may be anywhere.
-    let list = match m.is_dir() {
-        true => crate::away::list_all(at, &Default::default())?,
-        false if m.is_file() => [(String::new(), What::File { executable: false })].into(),
-        false => return Err(std::io::Error::other("it is a link")),
-    };
-    for (p, what) in list {
-        let from = match p.is_empty() {
-            true => at.to_path_buf(),
-            false => at.join(p),
-        };
-        r.spec.files.push(RunFile {
-            path: crate::away::mirrored(&from)?,
-            what,
-            digest: [0; 32],
-            size: 0,
-        });
-        r.sources.push(from);
+    let path = crate::away::mirrored(at)?;
+    if at.is_symlink() {
+        // What it leads to goes in its place: see [`follow_links`].
+        let to = std::fs::read_link(at)?.to_string_lossy().into_owned();
+        add_file(r, path, What::Link(to), at.to_path_buf());
+        return Ok(());
+    }
+    add_all(r, &path, at)
+}
+
+/// Have the file or folder at `from` go with `r` as `path`.
+fn add_all(r: &mut RunRequest, path: &str, from: &Path) -> std::io::Result<()> {
+    let m = from.metadata()?;
+    if m.is_dir() {
+        for (p, what) in crate::away::list_all(from, &Default::default())? {
+            add_file(r, format!("{path}/{p}"), what, from.join(p));
+        }
+    } else if m.is_file() {
+        let executable = crate::away::executable(&m);
+        let what = What::File { executable };
+        add_file(r, path.to_string(), what, from.to_path_buf());
     }
     Ok(())
+}
+
+fn add_file(r: &mut RunRequest, path: String, what: What, from: PathBuf) {
+    r.spec.files.push(RunFile {
+        path,
+        what,
+        digest: [0; 32],
+        size: 0,
+    });
+    r.sources.push(from);
+}
+
+/// Whether the link at `at` that says `to` leads out of the folder `root`.
+fn leads_out(at: &Path, to: &str, root: &Path) -> bool {
+    use std::path::Component;
+    let mut end = at.parent().unwrap_or(at).to_path_buf();
+    for c in Path::new(to).components() {
+        match c {
+            Component::ParentDir => {
+                end.pop();
+            }
+            Component::Normal(n) => end.push(n),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    !end.starts_with(root)
+}
+
+/// Have what the links in `r` that lead out of `root` lead to go in their place: a copy of a
+/// project often has links to the large files of the first one. One that leads nowhere is left
+/// out.
+fn follow_links(r: &mut RunRequest, root: &Path) -> Result<(), Stays> {
+    // What a link leads to may hold links of its own.
+    for _ in 0..4 {
+        let out: Vec<usize> = (r.spec.files.iter().zip(&r.sources).enumerate())
+            .filter(|(_, (f, at))| matches!(&f.what, What::Link(to) if leads_out(at, to, root)))
+            .map(|(i, _)| i)
+            .collect();
+        if out.is_empty() || r.sources.len() > MOST_FILES {
+            return Ok(());
+        }
+        for i in out.into_iter().rev() {
+            let path = r.spec.files.swap_remove(i).path;
+            let at = r.sources.swap_remove(i);
+            if let Ok(from) = at.canonicalize() {
+                add_all(r, &path, &from)
+                    .map_err(|e| Stays::All(format!("{}: {e}", from.display())))?;
+            }
+        }
+    }
+    Err(Stays::All("its links lead to ever more links".into()))
 }
 
 /// Whether `files` are more than `most`, or come to more than `bytes`.
@@ -216,7 +272,6 @@ fn moved(path: &str, from: &str, to: &str) -> Option<String> {
 }
 
 /// Why a command stays here.
-#[derive(Debug, PartialEq)]
 enum Stays {
     /// This one, now.
     Now(String),
@@ -257,10 +312,11 @@ pub(super) fn run(args: &[OsString], plain: bool) -> Option<i32> {
     let request = match idle.request(to.clone()) {
         Ok(r) => r,
         Err(why) => {
-            tracing::debug!("stays here: {why:?}");
-            if matches!(why, Stays::All(_)) {
-                Notes::note(&idle.state, &idle.known, Outcome::Unfit);
-            }
+            let (what, why) = match why {
+                Stays::All(why) => (Outcome::Unfit, why),
+                Stays::Now(why) => (Outcome::Stayed, why),
+            };
+            Notes::note(&idle.state, &idle.known, what, &why);
             let _ = crate::protocol::control(&socket, Control::Unroom(to), ASK);
             return None;
         }
@@ -357,7 +413,8 @@ impl Idle {
         // One with a rustc wrapper of its own is none of mmrc's, there or here.
         super::super::cargo::invocation_args(&args)?;
         // A path of this machine would be another one there.
-        let here = root.to_str()?;
+        let here = crate::sys::fs::simplified(&root);
+        let here = here.to_str()?;
         if args
             .iter()
             .any(|a| a.to_str().is_none_or(|a| a.contains(here)))
@@ -388,7 +445,8 @@ impl Idle {
         let job = &self.job;
         let mut r = job.request(&job.host)?;
         let root = mirrored(&self.root)?;
-        let from_here = (self.root.to_str()).ok_or("its path is no UTF-8".to_string())?;
+        let plain = crate::sys::fs::simplified(&self.root);
+        let from_here = (plain.to_str()).ok_or("its path is no UTF-8".to_string())?;
         if r.spec.roots.len() != 1 || r.spec.roots[0].0 != root {
             return Err(Stays::All("it builds packages outside its checkout".into()));
         }
@@ -424,8 +482,9 @@ impl Idle {
                 let why = format!("{} names a path of this machine", at.display());
                 return Err(Stays::All(why));
             }
-            if source && names_one(&text, &unsent) {
-                let why = format!("{} reads a variable that is set only here", at.display());
+            if source && let Some(n) = names_one(&text, &unsent) {
+                let n = String::from_utf8_lossy(n);
+                let why = format!("{} reads {n}, which is set only here", at.display());
                 return Err(Stays::Now(why));
             }
             if source {
@@ -440,6 +499,7 @@ impl Idle {
             add_ignored(&mut r, &self.root.join(path))
                 .map_err(|e| Stays::All(format!("{path}: {e}")))?;
         }
+        follow_links(&mut r, &self.root)?;
         if too_much(&r.sources, MOST_FILES, MOST_BYTES) {
             return Err(Stays::All("its checkout is too large to copy".into()));
         }
@@ -481,10 +541,10 @@ impl Idle {
         eprintln!("mmrc: on {to}: no slot is free here");
         let mut said = Said::default();
         let end = ask(r, false, &mut |b| said.look(b));
-        let note = |what| Notes::note(&self.state, &self.known, what);
+        let note = |what, why: &str| Notes::note(&self.state, &self.known, what, why);
         match end {
             RunEnd::Exit(0) => {
-                note(Outcome::Fine);
+                note(Outcome::Fine, "");
                 Some(0)
             }
             // What it printed to is gone.
@@ -498,9 +558,12 @@ impl Idle {
                 let here = self.job.run_here();
                 if here == 0 {
                     eprintln!("mmrc: it works here and not on {to}: it stays here for a day");
-                    note(Outcome::OnlyThere);
+                    note(
+                        Outcome::OnlyThere,
+                        &format!("it failed on {to} and not here"),
+                    );
                 } else if no_compile {
-                    note(Outcome::SameError);
+                    note(Outcome::SameError, "");
                 }
                 Some(here)
             }
@@ -514,12 +577,12 @@ impl Idle {
                     "mmrc: it changes files of the checkout ({first}{more}): running it here, \
                      as from now on"
                 );
-                note(Outcome::Writes);
+                note(Outcome::Writes, &format!("it changes {first}{more}"));
                 Some(self.job.run_here())
             }
             RunEnd::NotStarted(why) => {
                 eprintln!("mmrc: not there ({why}): running it here");
-                note(Outcome::OnlyThere);
+                note(Outcome::OnlyThere, &format!("{to}: {why}"));
                 None
             }
             RunEnd::Lost(why) => {
@@ -559,7 +622,7 @@ mod tests {
     #[test]
     fn a_variable_is_named_in_a_string_of_its_own() {
         let names: BTreeSet<Vec<u8>> = [b"DB_URL".to_vec()].into();
-        let has = |t: &str| names_one(t.as_bytes(), &names);
+        let has = |t: &str| names_one(t.as_bytes(), &names).is_some();
         assert!(has(r#"std::env::var("DB_URL")"#));
         assert!(has(r#"x("a b", "DB_URL")"#));
         for no in ["", "DB_URL", r#""DB_URL_2""#, r#""no DB_URL""#, r#"""#] {
@@ -634,6 +697,13 @@ mod tests {
         assert_eq!(of(&["test"], "alone"), Some(td.join("alone")));
         let named = ["test", "--manifest-path", "one/a/Cargo.toml"];
         assert_eq!(of(&named, ""), Some(td.join("one")));
+    }
+
+    #[test]
+    fn links_lead_out_of_a_folder() {
+        let out = |to| leads_out(Path::new("/w/one/a/l"), to, Path::new("/w/one"));
+        assert!(!out("b") && !out("../b/c") && !out("./x/../y"));
+        assert!(out("/w/one/b") && out("../../two/b") && out("../../one-more"));
     }
 
     #[test]

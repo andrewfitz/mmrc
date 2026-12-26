@@ -213,12 +213,12 @@ fn add(dir: &Path, prefix: &str, name: &str, out: &mut BTreeMap<String, What>) -
 }
 
 #[cfg(unix)]
-fn executable(m: &std::fs::Metadata) -> bool {
+pub(crate) fn executable(m: &std::fs::Metadata) -> bool {
     std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o100 != 0
 }
 
 #[cfg(not(unix))]
-fn executable(_: &std::fs::Metadata) -> bool {
+pub(crate) fn executable(_: &std::fs::Metadata) -> bool {
     false
 }
 
