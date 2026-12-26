@@ -2094,6 +2094,8 @@ pub trait RemoteSink {
     /// Bytes received from the peer so far in this job's session (each frame;
     /// notices).
     fn received(&mut self, _bytes: u64) {}
+    /// Its outputs are on their way back: `got` of `of` plaintext bytes came so far.
+    fn bringing(&mut self, _got: u64, _of: u64) {}
     /// Whoever wanted the compile is gone: asked at each frame and each blob
     /// chunk; once true it must stay true. The job is then cancelled.
     fn cancelled(&mut self) -> bool {
@@ -2866,8 +2868,10 @@ fn attempt(
         got.outputs = Some(outputs.clone());
     }
     // Asked at every frame here too.
-    let mut wanted = |bytes| {
+    let coming = std::cell::Cell::new(0);
+    let mut wanted = |bytes, got| {
         sink.received(bytes);
+        sink.bringing(got, coming.get());
         sink.progress();
         !sink.cancelled()
     };
@@ -2884,6 +2888,8 @@ fn attempt(
         }
         let taking = Instant::now();
         let before = session.bytes().1;
+        coming.set(sized.iter().map(|(_, n)| n).sum());
+        wanted(before, 0);
         let took = take_pushed(session, &sized, store, silence, &mut wanted);
         phases.receive += taking.elapsed();
         let moved = session.bytes().1 - before;
@@ -2929,6 +2935,8 @@ fn attempt(
         }
         let pulling = Instant::now();
         let before = session.bytes().1;
+        coming.set(missing.iter().map(|(_, n)| n).sum());
+        wanted(before, 0);
         let pulled = pull_while(session, &missing, store, silence, p.spec.wire, &mut wanted);
         phases.receive += pulling.elapsed();
         let moved = session.bytes().1 - before;

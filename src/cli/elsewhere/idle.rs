@@ -56,8 +56,18 @@ fn for_files_here(name: &str) -> bool {
 fn everywhere(name: &str) -> bool {
     const NAMES: &[&str] = &[
         "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD",
-        "LANG", "TERM", "SHLVL", "HOSTNAME", "RUSTC", "RUSTDOC",
+        "LANG", "TERM", "SHLVL", "HOSTNAME", "RUSTC", "RUSTDOC", "_",
     ];
+    #[rustfmt::skip]
+    const WINDOWS: &[&str] = &[
+        "USERPROFILE", "USERNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+        "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "COMPUTERNAME", "OS",
+    ];
+    // Windows' names count in any case (`Path`).
+    let upper = name.to_ascii_uppercase();
+    if cfg!(windows) && (WINDOWS.contains(&&*upper) || NAMES.contains(&&*upper)) {
+        return true;
+    }
     const PREFIXES: &[&str] = &["LC_", "CARGO", "RUSTUP_", "RUSTC_", "MMRC_"];
     NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
@@ -81,9 +91,12 @@ fn names_one<'a>(text: &[u8], names: &'a BTreeSet<Vec<u8>>) -> Option<&'a Vec<u8
 
 /// What git ignores at `root` that a test may read, by the last part of its path: nothing that is
 /// built (`target_dir`) or installed, and no hidden files, which don't go.
-fn ignored(root: &Path, target_dir: &Path) -> Result<BTreeMap<Vec<u8>, Vec<String>>, Stays> {
+fn ignored(
+    root: &Path,
+    target_dir: &Path,
+    out: &mut BTreeMap<Vec<u8>, Vec<PathBuf>>,
+) -> Result<(), Stays> {
     let list = crate::away::ignored(root).map_err(|e| Stays::All(e.to_string()))?;
-    let mut out: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
     for path in list {
         let path = path.trim_end_matches('/');
         let mut parts = path.split('/');
@@ -97,9 +110,9 @@ fn ignored(root: &Path, target_dir: &Path) -> Result<BTreeMap<Vec<u8>, Vec<Strin
             continue;
         }
         let known = out.entry(name.as_bytes().to_vec()).or_default();
-        known.push(path.to_string());
+        known.push(at);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Whether a file `name` holds the variables of this machine's own setup.
@@ -213,8 +226,8 @@ fn add_file(r: &mut RunRequest, path: String, what: What, from: PathBuf) {
     r.sources.push(from);
 }
 
-/// Whether the link at `at` that says `to` leads out of the folder `root`.
-fn leads_out(at: &Path, to: &str, root: &Path) -> bool {
+/// Whether the link at `at` that says `to` leads out of the folders `roots`.
+fn leads_out(at: &Path, to: &str, roots: &[PathBuf]) -> bool {
     use std::path::Component;
     let mut end = at.parent().unwrap_or(at).to_path_buf();
     for c in Path::new(to).components() {
@@ -227,17 +240,17 @@ fn leads_out(at: &Path, to: &str, root: &Path) -> bool {
             Component::RootDir | Component::Prefix(_) => return true,
         }
     }
-    !end.starts_with(root)
+    !roots.iter().any(|r| end.starts_with(r))
 }
 
-/// Have what the links in `r` that lead out of `root` lead to go in their place: a copy of a
+/// Have what the links in `r` that lead out of `roots` lead to go in their place: a copy of a
 /// project often has links to the large files of the first one. One that leads nowhere is left
 /// out.
-fn follow_links(r: &mut RunRequest, root: &Path) -> Result<(), Stays> {
+fn follow_links(r: &mut RunRequest, roots: &[PathBuf]) -> Result<(), Stays> {
     // What a link leads to may hold links of its own.
     for _ in 0..4 {
         let out: Vec<usize> = (r.spec.files.iter().zip(&r.sources).enumerate())
-            .filter(|(_, (f, at))| matches!(&f.what, What::Link(to) if leads_out(at, to, root)))
+            .filter(|(_, (f, at))| matches!(&f.what, What::Link(to) if leads_out(at, to, roots)))
             .map(|(i, _)| i)
             .collect();
         if out.is_empty() || r.sources.len() > MOST_FILES {
@@ -445,25 +458,38 @@ impl Idle {
         let job = &self.job;
         let mut r = job.request(&job.host)?;
         let root = mirrored(&self.root)?;
-        let plain = crate::sys::fs::simplified(&self.root);
-        let from_here = (plain.to_str()).ok_or("its path is no UTF-8".to_string())?;
-        if r.spec.roots.len() != 1 || r.spec.roots[0].0 != root {
-            return Err(Stays::All("it builds packages outside its checkout".into()));
+        // Its own first, then those of packages it takes by a path (`../core`).
+        let roots: Vec<PathBuf> = (r.spec.roots.iter()).map(|(_, p)| p.into()).collect();
+        if r.spec.roots.first().is_none_or(|(own, _)| *own != root) {
+            return Err(Stays::All("its workspace is in another checkout".into()));
+        }
+        let mut here = Vec::new();
+        for root in &roots {
+            let plain = crate::sys::fs::simplified(root);
+            here.push(
+                (plain.to_str())
+                    .ok_or("its path is no UTF-8".to_string())?
+                    .to_string(),
+            );
+        }
+        let from_here = |text: &str| here.iter().any(|h| text.contains(h));
+        if (job.args.iter()).any(|a| from_here(&a.to_string_lossy())) {
+            return Err(Stays::Now("it is told a path of this machine".into()));
         }
         if r.spec.toolchain.is_none() {
             return Err(Stays::All("its toolchain is not rustup's".into()));
         }
-        if let Some((k, _)) = r.spec.env.iter().find(|(_, v)| v.contains(from_here)) {
+        if let Some((k, _)) = r.spec.env.iter().find(|(_, v)| from_here(v)) {
             return Err(Stays::Now(format!("{k} names a path of this machine")));
         }
         let tests = self.kind == Kind::Tests;
-        let (unsent, ignored) = match tests {
-            false => Default::default(),
-            true => (
-                self.unsent(&r.spec.env),
-                ignored(&self.root, &r.target_dir)?,
-            ),
-        };
+        let (mut unsent, mut left) = (BTreeSet::new(), BTreeMap::new());
+        if tests {
+            unsent = self.unsent(&r.spec.env);
+            for root in &roots {
+                ignored(root, &r.target_dir, &mut left)?;
+            }
+        }
         let mut read_too = BTreeSet::new();
         for (f, at) in r.spec.files.iter().zip(&r.sources) {
             let name = f.path.rsplit('/').next().unwrap_or_default();
@@ -478,7 +504,7 @@ impl Idle {
                 continue;
             }
             let text = std::fs::read(at).map_err(|e| format!("{}: {e}", at.display()))?;
-            if config && String::from_utf8_lossy(&text).contains(from_here) {
+            if config && from_here(&String::from_utf8_lossy(&text)) {
                 let why = format!("{} names a path of this machine", at.display());
                 return Err(Stays::All(why));
             }
@@ -488,18 +514,17 @@ impl Idle {
                 return Err(Stays::Now(why));
             }
             if source {
-                paths_named(&text, &ignored, &mut read_too);
+                paths_named(&text, &left, &mut read_too);
             }
         }
         // A test without the files it looks for may pass without having tested anything.
-        for path in read_too.iter().filter_map(|n| ignored.get(n)).flatten() {
-            if path.rsplit('/').next().is_some_and(is_env) {
-                return Err(Stays::All(format!("its tests read {path}")));
+        for at in read_too.iter().filter_map(|n| left.get(n)).flatten() {
+            if at.file_name().and_then(|n| n.to_str()).is_some_and(is_env) {
+                return Err(Stays::All(format!("its tests read {}", at.display())));
             }
-            add_ignored(&mut r, &self.root.join(path))
-                .map_err(|e| Stays::All(format!("{path}: {e}")))?;
+            add_ignored(&mut r, at).map_err(|e| Stays::All(format!("{}: {e}", at.display())))?;
         }
-        follow_links(&mut r, &self.root)?;
+        follow_links(&mut r, &roots)?;
         if too_much(&r.sources, MOST_FILES, MOST_BYTES) {
             return Err(Stays::All("its checkout is too large to copy".into()));
         }
@@ -621,6 +646,8 @@ mod tests {
 
     #[test]
     fn a_variable_is_named_in_a_string_of_its_own() {
+        // The shell sets it to the command it runs, on every machine.
+        assert!(everywhere("_") && !everywhere("DATABASE_URL"));
         let names: BTreeSet<Vec<u8>> = [b"DB_URL".to_vec()].into();
         let has = |t: &str| names_one(t.as_bytes(), &names).is_some();
         assert!(has(r#"std::env::var("DB_URL")"#));
@@ -701,7 +728,9 @@ mod tests {
 
     #[test]
     fn links_lead_out_of_a_folder() {
-        let out = |to| leads_out(Path::new("/w/one/a/l"), to, Path::new("/w/one"));
+        let roots = ["/w/one".into(), "/w/core".into()];
+        let out = |to| leads_out(Path::new("/w/one/a/l"), to, &roots);
+        assert!(!out("../../core/x"));
         assert!(!out("b") && !out("../b/c") && !out("./x/../y"));
         assert!(out("/w/one/b") && out("../../two/b") && out("../../one-more"));
     }

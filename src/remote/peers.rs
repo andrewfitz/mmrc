@@ -3340,6 +3340,13 @@ impl PeerHandle {
         self.model().per_byte(way.as_ref(), Instant::now())
     }
 
+    /// `bytes` of plaintext outputs came back over `route` in `took`, or were `given_up` then:
+    /// [`PeerModel::came_back`], as slow too if they took far longer than expected.
+    pub fn came_back(&self, route: Route, bytes: u64, took: Duration, given_up: bool) {
+        let slow = given_up || took > self.pull_time(bytes) * 3 + Duration::from_secs(5);
+        (self.model()).came_back(route, bytes, took, slow, Instant::now());
+    }
+
     /// How long `bytes` of outputs take to come back from the peer over the way its control
     /// session takes ([`PeerModel::moving_on`]).
     pub fn pull_time(&self, bytes: u64) -> Duration {

@@ -3049,6 +3049,7 @@ impl Handler<'_> {
             moved: 0,
             plain: 0,
             received,
+            bringing: None,
             reservation: Some(r),
             timing: None,
             route: None,
@@ -3090,6 +3091,12 @@ impl Handler<'_> {
         // queue goes.
         let local_slot = sink.local_slot.take();
         drop(sink.queued.take());
+        if let (Some(b), Some(route)) = (sink.bringing, sink.route) {
+            let given_up = matches!(result, RemoteResult::Cancelled) && local_slot.is_some();
+            if given_up || matches!(result, RemoteResult::Success { .. }) {
+                peer.came_back(route, b.got, b.since.elapsed(), given_up);
+            }
+        }
         if speculative {
             let counter = match (&result, &local_slot) {
                 (RemoteResult::Success { .. }, _) => &st.stats.speculative_won,
@@ -4049,6 +4056,8 @@ struct RemoteLead<'h> {
     plain: u64,
     /// Bytes received from the peer so far (the notices).
     received: Arc<std::sync::atomic::AtomicU64>,
+    /// Its outputs on their way back.
+    bringing: Option<Bringing>,
     /// The job's slot on the peer: told when the peer admits the job.
     reservation: Option<Reservation>,
     /// Where the job's time went, once it succeeded (stored and logged with the outputs).
@@ -4100,7 +4109,28 @@ struct RemoteLead<'h> {
     predicted: u64,
 }
 
-/// How often a job still sending looks whether it is better compiled here.
+/// Outputs on their way back from a peer, in plaintext bytes.
+#[derive(Clone, Copy, Debug)]
+struct Bringing {
+    since: Instant,
+    got: u64,
+    of: u64,
+}
+
+impl Bringing {
+    /// How long the rest takes at the pace of the `elapsed` so far, of a unit that compiles
+    /// `here` here: none too soon to tell, and with nothing there yet only once it took longer
+    /// than that compile.
+    fn left(&self, elapsed: Duration, here: Duration) -> Duration {
+        if elapsed < Duration::from_secs(2) || (self.got == 0 && elapsed <= here) {
+            return Duration::ZERO;
+        }
+        let rest = self.of.saturating_sub(self.got) as f64 / self.got.max(1) as f64;
+        Duration::try_from_secs_f64(elapsed.as_secs_f64() * rest).unwrap_or(Duration::MAX)
+    }
+}
+
+/// How often a job on its way there or back looks whether it is better compiled here.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// A job is not given up for less than this much sooner here.
@@ -4168,10 +4198,13 @@ impl RemoteLead<'_> {
     /// here that no other unit waits for, and compiling takes less than sending what is left
     /// (the slot is taken); or it is done sooner here even after its wait for one.
     fn better_here(&mut self) -> bool {
-        if self.ready.is_some() || self.looked.elapsed() < LOOK_EVERY {
+        if self.looked.elapsed() < LOOK_EVERY {
             return false;
         }
         self.looked = Instant::now();
+        if self.ready.is_some() {
+            return self.comes_back_too_slowly();
+        }
         if self.bound {
             self.still_sending();
             return false;
@@ -4203,6 +4236,38 @@ impl RemoteLead<'_> {
         }
         self.not_worth = !self.worth_going_on();
         self.not_worth
+    }
+
+    /// Whether what is left of its outputs takes longer to come than a compile here, for which a
+    /// slot is free that no other unit waits for (the slot is taken).
+    fn comes_back_too_slowly(&mut self) -> bool {
+        let Some(b) = self.bringing.filter(|_| !self.bound) else {
+            return false;
+        };
+        let left = b.left(b.since.elapsed(), self.here);
+        if left <= self.here + CLEARLY.max(self.here / 4) {
+            return false;
+        }
+        self.local_slot = (self.st.admission).try_acquire_using(
+            Kind::Local,
+            &self.build,
+            self.predicted,
+            Use::Compile,
+        );
+        if self.local_slot.is_none() {
+            return false;
+        }
+        tracing::debug!(
+            "{}: {} of {} bytes came back from {} in {:?}, a compile here takes {:?}: taken back",
+            self.unit.args.crate_name.as_deref().unwrap_or_default(),
+            b.got,
+            b.of,
+            self.peer.host(),
+            b.since.elapsed(),
+            self.here
+        );
+        (self.st.stats.remote_taken_back).fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Whether a job sent to wait for a slot there, its inputs sent, is better compiled here if a
@@ -4359,6 +4424,14 @@ impl RemoteSink for RemoteLead<'_> {
 
     fn received(&mut self, bytes: u64) {
         self.received.store(bytes, Ordering::Relaxed);
+    }
+
+    fn bringing(&mut self, got: u64, of: u64) {
+        let since = match self.bringing {
+            Some(b) if got > 0 => b.since,
+            _ => Instant::now(),
+        };
+        self.bringing = Some(Bringing { since, got, of });
     }
 
     /// The wrapper is gone, or its cargo: the job is abandoned.

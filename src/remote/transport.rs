@@ -2846,12 +2846,12 @@ pub fn pull(
     timeout: Duration,
     wire: Wire,
 ) -> Result<u64, PullError> {
-    pull_while(s, blobs, store, timeout, wire, &mut |_| true)
+    pull_while(s, blobs, store, timeout, wire, &mut |_, _| true)
 }
 
 /// [`pull`], asking `wanted` after each frame (given the bytes the session has received so
-/// far) whether the blobs are still wanted: once it says no, the pull ends at once with
-/// `Io(Interrupted)`. Any `Io` failure poisons the session: the rest of the
+/// far, and the plaintext bytes of `blobs` that came) whether the blobs are still wanted: once
+/// it says no, the pull ends at once with `Io(Interrupted)`. Any `Io` failure poisons the session: the rest of the
 /// request's frames may still come.
 pub fn pull_while(
     s: &mut Session,
@@ -2859,7 +2859,7 @@ pub fn pull_while(
     store: &Store,
     timeout: Duration,
     wire: Wire,
-    wanted: &mut dyn FnMut(u64) -> bool,
+    wanted: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<u64, PullError> {
     let res = pull_frames(s, blobs, store, timeout, Some(wire), wanted);
     if matches!(res, Err(PullError::Io(_))) {
@@ -2875,7 +2875,7 @@ pub fn take_pushed(
     blobs: &[(Digest, u64)],
     store: &Store,
     timeout: Duration,
-    wanted: &mut dyn FnMut(u64) -> bool,
+    wanted: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<u64, PullError> {
     let res = pull_frames(s, blobs, store, timeout, None, wanted);
     if matches!(res, Err(PullError::Io(_))) {
@@ -2892,7 +2892,7 @@ fn pull_frames(
     store: &Store,
     timeout: Duration,
     wire: Option<Wire>,
-    wanted: &mut dyn FnMut(u64) -> bool,
+    wanted: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<u64, PullError> {
     let all = blobs
         .iter()
@@ -2927,7 +2927,7 @@ fn pull_frames(
     let mut missing = None;
     while !incoming.done() {
         let r = s.recv(timeout)?;
-        if !wanted(s.received) {
+        if !wanted(s.received, incoming.plain) {
             return Err(PullError::Io(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "the blobs are no longer wanted",

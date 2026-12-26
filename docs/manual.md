@@ -550,15 +550,18 @@ plain folders beside each other.
 - If the other machine is lost, the command runs here.
 
 **These always stay here:** `build`, `run`, `bench` and `doc`; `--fix`, `--no-run`, `--timings` and
-`--message-format`; commands started by cargo; a build with path dependencies outside the
-checkout, a compiler that is not rustup's, a rustc wrapper of its own or a manifest that names a
-path of this machine; a checkout of more than 1 GB or 50,000 files; builds with a [placement rule](#compile-on), `MMRC_SEND_TO` or
+`--message-format`; commands started by cargo; a build with a compiler that is not
+rustup's, a rustc wrapper of its own or a manifest that names a path of this machine; sources of
+more than 1 GB or 50,000 files; builds with a [placement rule](#compile-on), `MMRC_SEND_TO` or
 `MMRC_LOCAL_COMPILES`; test runs with `UPDATE_EXPECT`, `TRYBUILD`, `INSTA_*` or coverage
 variables; and tests whose sources name a variable that is set here and is not sent.
 
 Choose `tests` for a project whose tests need nothing of this machine: no database or server on
 `localhost`, no device, no files outside the checkout. A test that skips itself when such a thing
 is missing would pass there without having tested anything.
+
+Packages the build takes by a path outside its checkout (`path = "../core"`) go along with the
+checkout they are in.
 
 Files git ignores go along if a source file names them or their folder in a string
 (`"../test-media/a.mov"`), and so does what a link leads to outside the checkout. Hidden files that

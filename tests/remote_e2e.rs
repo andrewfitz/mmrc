@@ -1915,6 +1915,36 @@ fn a_unit_that_crawls_over_the_link_is_taken_back() {
     assert!(sent < 60 << 20, "{sent}");
 }
 
+/// A unit whose outputs come back far slower than it compiles is taken back once a slot here is
+/// free: a link may carry much less one way than the other.
+#[test]
+fn a_unit_whose_outputs_crawl_back_is_taken_back() {
+    let w = PeerWorld::new();
+    let (c, proxy, _peer) = behind_a_slow_link(&w, 20e6, |_| {});
+    let hw = harness::World::new();
+    c.warm(&hw.root, "warm");
+    proxy.down(|q| q.rate = Some(0.25e6));
+    let ws = heavy_workspace(&hw.root, 1, 1, 12 << 20);
+    let parked = Parked::start(&c, &hw.root);
+    let before = proxy.moved().1;
+    let mut build = c
+        .cargo(&ws, &hw.root.join("t"), &["build", "-j8"])
+        .spawn()
+        .unwrap();
+    c.wait_for("its outputs come back", || {
+        proxy.moved().1 - before > 1 << 20
+    });
+    parked.release();
+    assert!(build.wait().unwrap().success());
+    let came = proxy.moved().1 - before;
+    let s = c.stats();
+    println!("came back of 12 MiB: {came}");
+    assert_eq!(n(&s, "remote_taken_back"), 1, "{s}");
+    assert_eq!(n(&s, "remote_compiles"), 0, "{s}");
+    assert_eq!(n(&s, "remote_fallbacks"), 0, "{s}");
+    assert!(came < 8 << 20, "{came}");
+}
+
 /// With the link's speed known, a unit too much to send comes back before any of its inputs
 /// went: the peer says what it lacks first, though its holdings are otherwise known well enough
 /// to send ahead of that.

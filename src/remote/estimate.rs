@@ -83,6 +83,9 @@ struct LinkCosts {
     moved_at: Option<Instant>,
     /// Plaintext bytes of the inputs sent, and what they took on the wire (decayed sums).
     packed: Option<(f64, f64)>,
+    /// Plaintext bytes per second outputs came back at, since some came far too slowly, and
+    /// when: a link may carry far less one way than the other.
+    back: Option<(f64, Instant)>,
     /// `fixed` came from another link: the first one measured here replaces it.
     fixed_seeded: bool,
     /// `moved` came from another link: the first one measured here replaces it.
@@ -228,6 +231,13 @@ impl LinkCosts {
     fn rate_fresh(&self, now: Instant) -> bool {
         !self.moved_seeded
             && (self.moved_at).is_some_and(|at| now.saturating_duration_since(at) < MOVED_FRESH)
+    }
+
+    /// [`LinkCosts::back`] while it is fresh.
+    fn back_rate(&self, now: Instant) -> Option<f64> {
+        (self.back)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < MOVED_FRESH)
+            .map(|(rate, _)| rate)
     }
 
     fn fixed(&self, now: Instant) -> Option<Duration> {
@@ -511,10 +521,33 @@ impl PeerModel {
         })
     }
 
-    /// How long `bytes` of plaintext take to move over `way` (at its measured bandwidth, else
-    /// the model's, else its route's); zero while no job went over it.
+    /// `bytes` of plaintext outputs came back over link `route` in `took`, until `now`. Several
+    /// jobs share a link, so one job's part is no measure of it: it counts only once one came
+    /// far too slowly (`slow`), and while that is fresh.
+    pub fn came_back(
+        &mut self,
+        route: Route,
+        bytes: u64,
+        took: Duration,
+        slow: bool,
+        now: Instant,
+    ) {
+        let link = self.links.entry(route).or_default();
+        let known = link.back_rate(now);
+        if took.is_zero() || (!slow && (known.is_none() || bytes < BANDWIDTH_MIN_BYTES)) {
+            return;
+        }
+        let rate = (bytes as f64 / took.as_secs_f64()).max(1.0);
+        link.back = Some((if slow { rate } else { fold(known, rate) }, now));
+    }
+
+    /// How long `bytes` of plaintext outputs take to come back over `way`: at the rate they
+    /// came lately if some were far too slow ([`PeerModel::came_back`]), else at its measured
+    /// bandwidth, else the model's, else its route's; zero while no job went over it.
     pub fn moving_on(&self, way: Option<&Way>, bytes: u64) -> Duration {
-        let rate = (way.and_then(|w| w.bandwidth.map(|bw| plain_rate_of(bw, w.metered))))
+        let back = self.costs().and_then(|l| l.back_rate(Instant::now()));
+        let rate = back
+            .or_else(|| way.and_then(|w| w.bandwidth.map(|bw| plain_rate_of(bw, w.metered))))
             .or_else(|| self.plain_rate())
             .or_else(|| Some(plain_rate_of(self.assumed()?, false)));
         match rate {
@@ -677,6 +710,29 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// Outputs that came far too slowly make the way back slow for a while; one job's share of
+    /// a link says nothing before that, and later ones bring it up again.
+    #[test]
+    fn outputs_that_crawl_make_the_way_back_slow() {
+        let mut m = PeerModel::default();
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        m.record_fixed(Duration::from_millis(100), now);
+        let usual = m.moving_on(None, 100_000_000);
+        m.came_back(m.route(), 1_000_000, secs(10), false, now);
+        assert_eq!(m.moving_on(None, 100_000_000), usual);
+        m.came_back(m.route(), 1_000_000, secs(10), true, now);
+        assert_eq!(m.moving_on(None, 1_000_000), secs(10));
+        m.came_back(m.route(), 100_000_000, secs(1), false, now);
+        assert!(m.moving_on(None, 1_000_000) < secs(1));
+        let mut m = PeerModel::default();
+        m.record_fixed(Duration::from_millis(100), now);
+        if let Some(long_ago) = now.checked_sub(MOVED_FRESH * 2) {
+            m.came_back(m.route(), 1_000_000, secs(10), true, long_ago);
+            assert_eq!(m.moving_on(None, 100_000_000), usual);
+        }
     }
 
     /// Small jobs measure the fixed cost, large ones the bandwidth; a job's cost is the

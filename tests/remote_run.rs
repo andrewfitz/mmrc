@@ -190,6 +190,21 @@ impl Two {
         text(&o.stdout).to_string()
     }
 
+    /// The files in the copies of checkouts on the peer.
+    fn files_there(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut dirs = self.copies();
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                match e.path().is_dir() {
+                    true => dirs.push(e.path()),
+                    false => out.push(e.path()),
+                }
+            }
+        }
+        out
+    }
+
     /// The copies of checkouts on the peer.
     fn copies(&self) -> Vec<PathBuf> {
         let (p, _) = self.peer.as_ref().unwrap();
@@ -602,6 +617,46 @@ fn a_test_that_reads_a_variable_of_here_stays() {
     assert!(err.contains(&sent()), "{err}\n{}", two.why());
 }
 
+/// A project that takes a package of the checkout beside it goes with it, also where its copies
+/// go by a name of their own.
+#[test]
+fn a_checkout_beside_it_goes_along() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    let core = ws.with_file_name("core");
+    std::fs::create_dir_all(core.join("src")).unwrap();
+    std::fs::write(
+        core.join("Cargo.toml"),
+        "[package]\nname = \"beside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(core.join("src/lib.rs"), "pub const N: u32 = 7;\n").unwrap();
+    git(&core, &["init", "-q"]);
+    let manifest = std::fs::read_to_string(ws.join("Cargo.toml")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        format!("{manifest}\n[dependencies]\nbeside = {{ path = \"../core\" }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn seven() -> u32 { beside::N }\n",
+    )
+    .unwrap();
+    let args = ["test", "--test", "it", "--", "--nocapture"];
+    for plain in [false, true] {
+        if plain {
+            std::fs::rename(ws.join(".git"), ws.with_file_name("app.git")).unwrap();
+        }
+        let (code, out, err) = said(&mut two.cargo(&ws, &args));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(err.contains(&sent()), "{err}\n{}", two.why());
+        assert!(out.contains("away=Ok(\"1\")"), "{out}\n{err}");
+        let cwd = format!("in={}\n", ws.display());
+        assert!(out.contains(&cwd), "{out}\n{err}");
+    }
+}
+
 /// Files git ignores go along where the sources name them; with an `.env` file it stays.
 #[test]
 fn ignored_files_that_tests_read_go_along() {
@@ -619,7 +674,11 @@ fn ignored_files_that_tests_read_go_along() {
     let (code, out, err) = said(&mut two.cargo(&ws, &args));
     assert_eq!(code, Some(0), "{out}\n{err}");
     assert!(err.contains(&sent()), "{err}\n{}", two.why());
-    assert!(out.contains("big=true other=false"), "{out}\n{err}");
+    let there = two.files_there();
+    assert!(
+        out.contains("big=true other=false"),
+        "{out}\n{err}\n{there:#?}"
+    );
 
     std::fs::write(ws.join(".env"), "KEY=1\n").unwrap();
     std::fs::write(

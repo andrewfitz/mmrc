@@ -956,15 +956,15 @@ impl Project {
         let workspace = path(&v["workspace_root"]).ok_or("cargo metadata names no workspace")?;
         let target_dir =
             path(&v["target_directory"]).ok_or("cargo metadata names no target dir")?;
-        let manifests: Vec<PathBuf> = (v["packages"].as_array().into_iter().flatten())
-            .filter(|p| p["source"].is_null())
-            .filter_map(|p| path(&p["manifest_path"]))
-            .collect();
         // As the roots are: without links, but the last name may be one (`target` on another disk).
         let real = |p: PathBuf| match (p.parent().map(Path::canonicalize), p.file_name()) {
             (Some(Ok(d)), Some(n)) => d.join(n),
             _ => p,
         };
+        let manifests: Vec<PathBuf> = (v["packages"].as_array().into_iter().flatten())
+            .filter(|p| p["source"].is_null())
+            .filter_map(|p| path(&p["manifest_path"]).map(real))
+            .collect();
         let asked = crate::pool::flag_value(args, "--target-dir").map(|d| dir.join(d));
         let outputs = [Some(target_dir.clone()), path(&v["build_directory"]), asked];
         let mut sources = Vec::new();
@@ -995,7 +995,7 @@ impl Project {
             {
                 continue;
             }
-            // By another path to one that is there (a link; Windows' `\\\\?\\`), it is no new one.
+            // By another path to one that is there (a link; Windows' `\\?\`), it is no new one.
             let root = root_of(d)?;
             if !roots.contains(&root) {
                 roots.push(root);
@@ -1502,6 +1502,47 @@ mod tests {
             .map(|p| p.replace('\\', "/"))
             .collect();
         assert_eq!(ours, ["Cargo.toml", "src/lib.rs"]);
+    }
+
+    /// A package that cargo names by another path (through a link; without Windows' `\\?\`)
+    /// is in its checkout all the same, and what git ignores there stays here.
+    #[test]
+    fn ignored_files_stay_whatever_the_package_is_called() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap().join("app");
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", ""),
+            (".gitignore", "/target\n/big.bin\nCargo.lock\n"),
+            ("big.bin", ""),
+        ] {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status();
+        assert!(git.unwrap().success());
+        let mut called = vec![crate::sys::fs::simplified(&root)];
+        if cfg!(unix) {
+            let link = root.with_file_name("link");
+            crate::sys::fs::symlink(&root, &link).unwrap();
+            called.push(link);
+        }
+        for by in called {
+            let manifest = by.join("Cargo.toml");
+            let args = os(&["test", "--offline", "--manifest-path"]);
+            let args = [args, vec![manifest.into()]].concat();
+            let files = Project::of(&args, &root).unwrap().files().unwrap();
+            assert!(files.contains_key(&root.join("src/lib.rs")), "{files:?}");
+            assert!(files.keys().all(|p| !p.ends_with("big.bin")), "{files:?}");
+        }
     }
 
     #[cfg(unix)]
