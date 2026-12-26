@@ -19,7 +19,7 @@ exclude = [".superpowers/", "scripts/", "deny.toml"]
 # When this version was released, seconds since the epoch: what a build of the published package
 # gives as its build time (`build.rs`). Set with each new version.
 [package.metadata.released]
-"1.4.0" = 1798278600
+"1.4.0" = 1798279500
 
 [features]
 default = ["discovery"]

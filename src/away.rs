@@ -74,6 +74,13 @@ impl Built {
         sources.any(|(package, s)| s.starts_with(dir) && !package.starts_with(dir))
     }
 
+    /// Whether it builds a package in the directory `dir`.
+    fn uses(&self, dir: &Path) -> bool {
+        self.sources
+            .iter()
+            .any(|(package, _)| package.starts_with(dir))
+    }
+
     /// `names`, as git lists them in `dir`, without build output: what git doesn't track in a
     /// directory cargo builds in, or in one marked as cargo marks its own.
     fn left_out(&self, dir: &Path, mut names: Vec<String>) -> io::Result<Vec<String>> {
@@ -130,6 +137,15 @@ pub fn ignored(root: &Path) -> io::Result<Vec<String>> {
     Ok(git_files(root, &which)?.unwrap_or_default())
 }
 
+/// Whether `dir` is the top of a git worktree that belongs to a checkout elsewhere (a
+/// submodule's `.git` leads to `modules`).
+fn is_worktree(dir: &Path) -> bool {
+    let git = std::fs::read_to_string(dir.join(".git")).unwrap_or_default();
+    let of = (git.lines()).find_map(|l| l.strip_prefix("gitdir:"));
+    of.and_then(|d| Path::new(d.trim()).parent())
+        .is_some_and(|d| d.ends_with("worktrees"))
+}
+
 /// Where absolute path `p` of a machine is in a copy of its files on another: without the root,
 /// a Windows drive as a directory, `/` between components.
 pub fn mirrored(p: &Path) -> io::Result<String> {
@@ -169,6 +185,8 @@ fn list_into(
         }
         let path = dir.join(name);
         match path.symlink_metadata() {
+            // Another worktree kept in this one: work of its own.
+            Ok(m) if m.is_dir() && is_worktree(&path) && !built.uses(&path) => {}
             Ok(m) if m.is_dir() => list_into(&path, &format!("{prefix}{name}/"), built, out)?,
             _ => add(dir, prefix, name, out)?,
         }
@@ -332,6 +350,38 @@ pub fn link_stays_inside(path: &str, to: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Worktrees kept inside a checkout stay out of it, but one the build has a package in.
+    #[test]
+    fn worktrees_inside_a_checkout_stay() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        let git = |args: &[&str]| {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "a"]);
+        git(&["worktree", "add", "-q", "trees/one"]);
+        let ours = list(&root, &Built::default()).unwrap();
+        assert_eq!(ours.keys().collect::<Vec<_>>(), ["src/lib.rs"]);
+        let one = root.join("trees/one");
+        let built = Built {
+            outputs: Vec::new(),
+            sources: vec![(one.clone(), one.join("src/lib.rs"))],
+        };
+        let all = list(&root, &built).unwrap();
+        assert!(all.contains_key("trees/one/src/lib.rs"), "{all:?}");
+    }
 
     struct Dir(PathBuf);
 
