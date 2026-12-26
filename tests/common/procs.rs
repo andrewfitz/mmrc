@@ -147,7 +147,8 @@ fn from_proc() -> Vec<Proc> {
 }
 
 /// Stop process `pid` where it is, as a hung process: SIGSTOP on Unix; on Windows each of its
-/// threads suspended (twice over, for threads started meanwhile). False if it could not be.
+/// threads suspended, until a look finds none that ran on (one may start another before it is
+/// stopped). False if it could not be.
 pub fn pause(pid: Pid) -> bool {
     #[cfg(unix)]
     {
@@ -156,9 +157,16 @@ pub fn pause(pid: Pid) -> bool {
     }
     #[cfg(windows)]
     {
-        let first = threads::each(pid, threads::suspend);
-        threads::each(pid, threads::suspend);
-        first
+        (0..1000).any(|_| {
+            let mut ran = false;
+            let all = threads::each(pid, |h| {
+                threads::suspended(h) || {
+                    ran = true;
+                    threads::suspend(h)
+                }
+            });
+            all && !ran
+        })
     }
 }
 
@@ -205,16 +213,21 @@ pub fn paused(pid: Pid) -> bool {
 #[cfg(windows)]
 mod threads {
     use mmrc::sys::Pid;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+        THREAD_SYNCHRONIZE, WaitForSingleObject,
     };
 
-    /// `f` on each thread of `pid`: true if there was one and `f` held for every one.
-    pub fn each(pid: Pid, f: fn(HANDLE) -> bool) -> bool {
+    /// `f` on each thread of `pid` that has not ended: true if there was one and `f` held for
+    /// every one.
+    pub fn each(pid: Pid, mut f: impl FnMut(HANDLE) -> bool) -> bool {
         // SAFETY: returns a new snapshot handle or INVALID_HANDLE_VALUE.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == INVALID_HANDLE_VALUE {
@@ -230,10 +243,24 @@ mod threads {
         while ok {
             if e.th32OwnerProcessID == pid as u32 {
                 // SAFETY: a new handle to the thread, or null.
-                let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, e.th32ThreadID) };
+                let h = unsafe {
+                    OpenThread(
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SYNCHRONIZE,
+                        0,
+                        e.th32ThreadID,
+                    )
+                };
                 if !h.is_null() {
-                    any = true;
-                    all &= f(h);
+                    // SAFETY: the handle opened above; it is signaled once the thread ended.
+                    let ended = || unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
+                    if !ended() {
+                        let held = f(h);
+                        // One that ended meanwhile refuses what `f` asks of it.
+                        if held || !ended() {
+                            any = true;
+                            all &= held;
+                        }
+                    }
                     // SAFETY: the handle opened above.
                     unsafe { CloseHandle(h) };
                 }
@@ -246,14 +273,37 @@ mod threads {
         any && all
     }
 
+    /// Room for a thread's registers, aligned as the system asks for.
+    #[repr(C, align(16))]
+    struct Registers(CONTEXT);
+
+    /// Suspend the thread, and wait until it is: `SuspendThread` only asks for it, and a thread
+    /// in the kernel then runs on for a while. Its registers are given once it stands still.
     pub fn suspend(h: HANDLE) -> bool {
+        use windows_sys::Win32::System::Diagnostics::Debug as debug;
         // SAFETY: a thread handle with THREAD_SUSPEND_RESUME.
-        unsafe { SuspendThread(h) != u32::MAX }
+        if unsafe { SuspendThread(h) } == u32::MAX {
+            return false;
+        }
+        // SAFETY: an all-zero CONTEXT is valid; its flags name what is asked for.
+        let mut r: Registers = unsafe { std::mem::zeroed() };
+        r.0.ContextFlags = if cfg!(target_arch = "aarch64") {
+            debug::CONTEXT_CONTROL_ARM64
+        } else {
+            debug::CONTEXT_CONTROL_AMD64
+        };
+        // SAFETY: a thread handle with THREAD_GET_CONTEXT, and room for this machine's CONTEXT.
+        unsafe { GetThreadContext(h, &mut r.0) != 0 }
     }
 
     pub fn resume(h: HANDLE) -> bool {
-        // SAFETY: as above; the count it returns is the one before this call.
-        while unsafe { ResumeThread(h) } > 1 {}
+        // How often it was suspended before the call; `u32::MAX` is a failure.
+        // SAFETY: as above.
+        let suspended = || match unsafe { ResumeThread(h) } {
+            u32::MAX => 0,
+            n => n,
+        };
+        while suspended() > 1 {}
         true
     }
 

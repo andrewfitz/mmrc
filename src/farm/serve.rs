@@ -336,33 +336,70 @@ fn view_has_no(state: &State, name: &str) -> bool {
     !state.farm.view(state).rows.iter().any(|r| r.name == name)
 }
 
+/// Machines an action on every one goes to at once.
+const ACTING_AT_ONCE: usize = 64;
+
+/// `f` of each of `items`, in their order, on at most `most` threads; `None` for one whose
+/// call panicked, or that no thread could start for.
+fn for_each<T: Sync, R: Send>(
+    items: &[T],
+    most: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..most.min(items.len()))
+            .filter_map(|_| {
+                let (next, f, tx) = (&next, &f, tx.clone());
+                let work = move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        let _ = tx.send((i, f(item)));
+                    }
+                };
+                std::thread::Builder::new().spawn_scoped(s, work).ok()
+            })
+            .collect();
+        for t in threads {
+            let _ = t.join();
+        }
+    });
+    drop(tx);
+    let mut out: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    for (i, r) in rx {
+        out[i] = Some(r);
+    }
+    out
+}
+
 /// Do `action` on this machine and on every one it may act on, a line each. Refused if one
 /// failed, with the others done.
 fn on_every(state: &State, action: &super::Action, from: &str) -> FarmControlReply {
     let view = state.farm.view(state);
-    let done: Vec<(String, FarmControlReply)> = std::thread::scope(|s| {
-        let asked: Vec<_> = (view.rows.iter())
-            .filter(|r| r.manageable || r.link == super::book::Link::Me)
-            .map(|r| {
-                let machine = match r.link {
-                    super::book::Link::Me => "local".to_string(),
-                    _ => r.name.clone(),
-                };
-                let act = FarmControl::Act {
-                    machine,
-                    action: action.clone(),
-                    from: from.to_string(),
-                };
-                (r.name.clone(), s.spawn(move || answer(state, act)))
-            })
-            .collect();
-        (asked.into_iter())
-            .map(|(name, t)| {
-                let gone = |_| FarmControlReply::Refused("it did not answer".into());
-                (name, t.join().unwrap_or_else(gone))
-            })
-            .collect()
+    let rows: Vec<_> = (view.rows.iter())
+        .filter(|r| r.manageable || r.link == super::book::Link::Me)
+        .collect();
+    let answers = for_each(&rows, ACTING_AT_ONCE, |r| {
+        let machine = match r.link {
+            super::book::Link::Me => "local".to_string(),
+            _ => r.name.clone(),
+        };
+        let act = FarmControl::Act {
+            machine,
+            action: action.clone(),
+            from: from.to_string(),
+        };
+        answer(state, act)
     });
+    let done: Vec<(String, FarmControlReply)> = (rows.iter().zip(answers))
+        .map(|(r, a)| {
+            let gone = || FarmControlReply::Refused("it did not answer".into());
+            (r.name.clone(), a.unwrap_or_else(gone))
+        })
+        .collect();
     let failed = (done.iter()).any(|(_, r)| !matches!(r, FarmControlReply::Done(_)));
     let lines: Vec<String> = (done.into_iter())
         .map(|(name, r)| match r {
@@ -748,6 +785,26 @@ fn came_back(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every item gets its own answer, in order, on no more threads than allowed; one that
+    /// panics loses only its own.
+    #[test]
+    fn many_items_take_few_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..500).collect();
+        let got = for_each(&items, 4, |i| {
+            peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::yield_now();
+            now.fetch_sub(1, Ordering::SeqCst);
+            assert_ne!(*i, 7, "this one panics");
+            i * 2
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        let want: Vec<Option<usize>> = (items.iter()).map(|i| (*i != 7).then_some(i * 2)).collect();
+        assert_eq!(got, want);
+        assert!(for_each(&[] as &[u8], 4, |_| ()).is_empty());
+    }
 
     /// A machine counts as upgraded once its daemon answers with the new build, not when it
     /// said it would.

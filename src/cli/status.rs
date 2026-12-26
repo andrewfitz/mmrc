@@ -882,8 +882,9 @@ pub(super) fn stats() -> anyhow::Result<i32> {
     stats_at(&config::paths())
 }
 
-/// The daemon's counters; if no daemon runs, the last saved ones. A daemon of another version,
-/// or one that does not answer in time, is an error, not a reason to show stale counters.
+/// The daemon's counters; if no daemon runs, the last saved ones (a file that holds none, cut
+/// short or damaged, counts as nothing saved). A daemon of another version, or one that does
+/// not answer in time, is an error, not a reason to show stale counters.
 fn stats_at(paths: &config::Paths) -> anyhow::Result<i32> {
     stats_within(paths, super::CONTROL_TIMEOUT)
 }
@@ -901,8 +902,13 @@ fn stats_within(paths: &config::Paths, timeout: std::time::Duration) -> anyhow::
             let Ok(text) = std::fs::read_to_string(&saved) else {
                 return Err(not_running(&paths.socket, &e));
             };
-            let v: Value = serde_json::from_str(&text)
-                .with_context(|| format!("parsing {}", saved.display()))?;
+            let v: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(why) => {
+                    eprintln!("mmrc: no saved counters in {}: {why}", saved.display());
+                    return Err(not_running(&paths.socket, &e));
+                }
+            };
             eprintln!(
                 "mmrc: daemon not running; last saved counters from {}",
                 saved.display()
@@ -1499,6 +1505,24 @@ mod tests {
         crate::cli::fake::mismatched(&paths.socket);
         let e = stats_at(&paths).unwrap_err();
         assert_eq!(e.to_string(), mismatch_message());
+    }
+
+    /// A saved file that holds no counters reads as none saved: the daemon is what is missing.
+    #[test]
+    fn damaged_saved_counters_read_as_none() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = config::Paths {
+            dir: d.path().join("state"),
+            socket: d.path().join("d.sock"),
+            config_file: d.path().join("none.toml"),
+        };
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let none = stats_at(&paths).unwrap_err().to_string();
+        assert!(none.contains("start it with"), "{none}");
+        for text in ["", "{\"hits\": 3", "not json"] {
+            std::fs::write(paths.dir.join("stats.json"), text).unwrap();
+            assert_eq!(stats_at(&paths).unwrap_err().to_string(), none, "{text:?}");
+        }
     }
 
     /// A daemon that accepts the connection but does not answer in time is not

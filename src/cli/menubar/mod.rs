@@ -365,7 +365,8 @@ fn placed(list: &[PlacementControl], said: Vec<String>) -> String {
 
 /// The alerts of `s` not shown yet (newer than `seen`), claimed from the daemon on `socket`:
 /// each the menu bar item is to show, as title and body. `seen` (the daemon's pid and the
-/// newest id) moves past them; a daemon started since numbers its alerts from 1 again.
+/// newest id) moves past them once the daemon answered; a daemon started since numbers its
+/// alerts from 1 again.
 pub(super) fn claim_alerts(
     socket: &Path,
     s: &model::Snapshot,
@@ -391,12 +392,13 @@ pub(super) fn claim_alerts(
     if fresh.is_empty() {
         return Vec::new();
     }
-    *seen = Some((st.pid, newest.unwrap_or(last)));
     let c = Control::Placement(PlacementControl::Claim(fresh));
     let granted = match super::control_within(socket, c, FETCH_TIMEOUT) {
         Ok(ControlReply::Placement(PlacementReply::Claimed(ids))) => ids,
+        // Claimed again at the next look; the daemon shows what nobody claims.
         _ => return Vec::new(),
     };
+    *seen = Some((st.pid, newest.unwrap_or(last)));
     alerts
         .iter()
         .filter(|a| granted.contains(&a.id))
@@ -761,6 +763,36 @@ mod tests {
         assert!(titles(snap(5, 10)).is_empty());
         assert_eq!(titles(snap(6, 1)), ["alert 1"], "another daemon's first");
         assert!(titles(snap(6, 1)).is_empty());
+    }
+
+    /// Alerts the daemon did not answer the claim of are claimed again at the next look.
+    #[test]
+    fn an_unanswered_claim_is_made_again() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("d.sock");
+        let snap = |id: u64| {
+            let mut s = demo::snapshot("solo").unwrap();
+            s.status.as_mut().unwrap().rules.alerts = vec![crate::placement::live::Alert {
+                id,
+                title: format!("alert {id}"),
+                body: String::new(),
+                unix: 0,
+                waiting: true,
+            }];
+            s
+        };
+        let mut seen = None;
+        let mut shown = |s| claim_alerts(&sock, &s, &mut seen).len();
+        assert_eq!(shown(snap(1)), 0, "from before this item ran");
+        assert_eq!(shown(snap(2)), 0, "no daemon answers");
+        super::super::fake::daemon(
+            &sock,
+            Some(ServerMsg::Control(ControlReply::Placement(
+                PlacementReply::Claimed(vec![2]),
+            ))),
+        );
+        assert_eq!(shown(snap(2)), 1);
+        assert_eq!(shown(snap(2)), 0, "claimed");
     }
 
     /// Two commands never share a script file.

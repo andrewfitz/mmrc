@@ -51,7 +51,9 @@ asks the daemon on this machine, which:
    stored and shared.
 
 If the daemon is missing, restarting or confused, the wrapper runs rustc itself (unmanaged:
-uncached, at most one per core) and the build carries on.
+uncached, at most one per core) and the build carries on. The wrappers count those compiles
+through files in the state dir: while it can't be written, they run as plain cargo runs them,
+without that limit.
 
 # Commands
 
@@ -959,10 +961,10 @@ at once to fill every machine.
 | `sending off` | this machine sends no work to peers now | `mmrc farm` has sending switched off here |
 | `came back` | it came back from a peer: its compile failed there, or peers refused it or were lost with it several times | it compiles here; one a peer refuses, can't take in time or is lost with goes to any other machine first |
 | `no peer` | no chosen peer is connected; one that connects while the unit waits takes it | no peer, or none that `send_to` or a rule allows |
-| `stays here` | no peer may compile a target JSON, a link with a custom `-C linker`, an incremental compile, `-C target-cpu=native`, a dynamic library on a macOS peer, inputs over `remote_max_ship_mb` (for an hour), a `--remap-path-prefix` of the user's, a codegen backend (Cranelift, say) or LLVM plugin, a macro that asks git (`git_version!`), sources outside its checkout or package dir, a unit for another target (`--target`) that loads a proc-macro, … | this compile can't produce the same output elsewhere |
+| `stays here` | no peer may compile a target JSON, a link with a custom `-C linker`, an incremental compile, `-C target-cpu=native`, a dynamic library on a macOS peer, inputs over `remote_max_ship_mb` (for an hour), a `--remap-path-prefix` of the user's, a codegen backend (Cranelift, say) or LLVM plugin, a macro that asks git (`git_version!`), sources outside its checkout or package dir (a file its code names by `../..` still goes along), a unit for another target (`--target`) that loads a proc-macro, … | this compile can't produce the same output elsewhere |
 | `kept here` | this same compile failed its checks on a peer, or put its own paths in its output here; its output on a peer named the peer's paths; its last compile here put its own paths in its output; its link failed on every chosen peer; it failed on a peer and nothing new would ship | a peer tried this kind of unit before and it didn't work, or its output holds a path a peer can't write as it is here (`env!("OUT_DIR")` kept as a string, or `env!("CARGO_MANIFEST_DIR")` in a crate that also reads files by it or uses a macro that may); it stays here for a while, or until a compile here holds none |
 | `no toolchain` | no connected peer can have its toolchain and target; `desktop: its toolchain there: syncing` | see [mixed farms](#mixed-farms) |
-| `links here` | its linker can't be matched on a peer | see [the linking rule](#the-linking-rule) |
+| `links here` | its linker can't be matched on a peer; it names a library that only the linker's own folders hold | see [the linking rule](#the-linking-rule) |
 | `store full`, `no store` | its store has no room for the result, or can't be opened | the result could not be kept |
 | `started here` | it printed output here already | a compile that took over from a stopped one stays |
 | `on a grant` | it runs on the tokens of the build script or test that started it | a compile run by a build script or test (trybuild, say) |
@@ -1004,7 +1006,8 @@ that is here; for WebAssembly, bare metal and Android, which build alike everywh
 
 **On the other machine** the command runs on a copy of the checkout, with that machine's own
 linker and mmrc, and the toolchain you build with here (which rustup installs there if
-`accept_toolchain_installs` lets it). `cargo-nextest` is installed there too when a command needs
+`accept_toolchain_installs` lets it). An undated `nightly` or `beta` of another day there is
+refused, and the command goes on as if that machine were not there. `cargo-nextest` is installed there too when a command needs
 it (not with `auto_install = false`).
 
 - **What goes:** the files git tracks or would add, of the checkout and of path dependencies
@@ -1074,7 +1077,14 @@ version, its `link.exe` and its Windows SDK's version. A compile whose environme
 locally, as does a link in an MSVC developer prompt.
 
 A linker chosen by link arguments (`-C link-arg=-fuse-ld=…`, `-B<dir>`, `--ld-path=…`) is
-keyed by the contents of the linker it runs, and such a unit links locally. Options only a link
+keyed by the contents of the linker it runs, and such a unit links locally. So does one that
+names a native library (its own build script's `rustc-link-lib`, a `-l` link argument) found in
+no `-L` folder but in the linker's own (`/usr/lib`, `/usr/local/lib`, the compiler's; not the
+SDK): it is keyed by that library's contents. A library that a dependency names is not on the
+command line of the final link: one in an `-L` folder is keyed by its contents (`.a`) or by what
+its link leads to (`.so`, `.dylib`), one in the linker's own folders is not keyed. After such a
+system library changed its version name (`libfoo.so.2` to `libfoo.so.3`), a program that still
+asks for the old one needs one build from scratch with `MMRC_DISABLE=1`. Options only a link
 reads (`-C linker`, `-C link-arg`, `-C linker-flavor`, …) are keyed only for units that link,
 so a library built with another linker is the same unit. `rustflags` differ: cargo puts them
 into every unit's `-C extra-filename`, so a linker chosen through `rustflags` shares nothing
@@ -1149,7 +1159,9 @@ runs the next `cargo` on `PATH` (normally rustup's), so `+toolchain` and
 - `--config target.<host>.runner = ["…/mmrc", "run"]` and `--config build.rustdoc`, so test
   binaries and rustdoc share the machine's slots. Only on cargo 1.63 or newer, and only when
   nothing else sets a runner or rustdoc; setup writes neither into any config file. A project
-  that sets its own runner keeps it, and `doctor` says its tests run unadmitted.
+  that sets its own runner for this machine's target (by its triple, or a `cfg(..)` that may
+  hold for it) keeps it, and `doctor` says its tests run unadmitted; one for another target
+  (`wasm32-unknown-unknown`, say) changes nothing for the tests that run here.
 - **While another cargo holds the checkout's build or target dir**, plain `cargo check`,
   `clippy`, `test`, `bench`, `run` and `nextest run`, and aliases of them (`cargo xtask`),
   build in a free pool slot instead of waiting, and say so, also when a config file or
@@ -1368,7 +1380,8 @@ fd7a:115c:a1e0::/48, ZeroTier's ranges). Every minute and after a network change
 reads what each VPN's own command lists (`tailscale status --json`, `netbird status --json`,
 `zerotier-cli -j listnetworks` and `listpeers`) and asks each online machine it does not know
 yet, over the farm's TLS, whether it is a member; only a machine that proves a member's key is
-recorded. WireGuard, Nebula and the others list no peers to a user: their members are reached at
+recorded. On a VPN with many machines a look asks for about 30 s, and the next one goes on with
+the rest. WireGuard, Nebula and the others list no peers to a user: their members are reached at
 the addresses they tell.
 
 **Direct cables.** A macOS interface whose provider is Thunderbolt IP (or a bridge made only of

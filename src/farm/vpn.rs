@@ -29,6 +29,9 @@ const ASKED_FOR: Duration = Duration::from_secs(600);
 const NEW_FOR: Duration = Duration::from_secs(300);
 /// Machines asked at once.
 const ASKING_AT_ONCE: usize = 8;
+/// A look starts asking no more machines of a VPN after this long: the next look goes on with
+/// the rest.
+const ASKING_FOR: Duration = Duration::from_secs(30);
 /// How often the looking thread checks whether a look is due.
 const TICK: Duration = Duration::from_secs(1);
 /// The VPNs whose commands list the machines on them, in the order their names are taken.
@@ -62,7 +65,7 @@ pub struct Vpn {
     known: Arc<Known>,
     /// The VPNs it is on.
     on: Mutex<Vec<On>>,
-    /// Addresses asked lately at which no member answered, and when.
+    /// Addresses asked in the last [`ASKED_FOR`] at which no member answered, and when.
     asked: Mutex<HashMap<SocketAddr, Instant>>,
     /// The other members at the last look, and when one of them was new.
     others: Mutex<(HashSet<PublicKey>, Option<Instant>)>,
@@ -298,24 +301,50 @@ fn find(state: &State, l: &Look) {
         .collect();
     let known: HashSet<SocketAddr> = others.iter().flat_map(|k| m.addresses_of(k)).collect();
     let asked_for = state.vpn.asked_for(others, Instant::now());
-    let list = {
-        let mut asked = lock(&state.vpn.asked);
-        asked.retain(|_, at| at.elapsed() < asked_for);
-        let list = to_ask(l, &ports(state), &known, &asked);
-        let now = Instant::now();
-        for (_, at) in &list {
-            for a in at {
-                asked.insert(*a, now);
-            }
-        }
-        list
-    };
+    let asked = &state.vpn.asked;
+    let list = ask_now(l, &ports(state), &known, &mut lock(asked), asked_for);
+    ask_all(&list, ASKING_FOR, asked, &|n, at| {
+        let _ = at.iter().any(|a| ask_one(state, l.kind, n, *a));
+    });
+}
+
+/// The machines of `l` to ask now ([`to_ask`]), those asked within `asked_for` left out: first
+/// those not `asked` yet, then those asked longest ago.
+fn ask_now(
+    l: &Look,
+    ports: &[u16],
+    known: &HashSet<SocketAddr>,
+    asked: &mut HashMap<SocketAddr, Instant>,
+    asked_for: Duration,
+) -> Vec<(Node, Vec<SocketAddr>)> {
+    asked.retain(|_, at| at.elapsed() < ASKED_FOR);
+    let mut lately = asked.clone();
+    lately.retain(|_, at| at.elapsed() < asked_for);
+    let mut list = to_ask(l, ports, known, &lately);
+    list.sort_by_key(|(_, at)| at.iter().filter_map(|a| asked.get(a)).max().copied());
+    list
+}
+
+/// `ask` the machines of `list`, [`ASKING_AT_ONCE`] at once, for about `limit`; each counts as
+/// `asked` from when its turn comes.
+fn ask_all(
+    list: &[(Node, Vec<SocketAddr>)],
+    limit: Duration,
+    asked: &Mutex<HashMap<SocketAddr, Instant>>,
+    ask: &(dyn Fn(&Node, &[SocketAddr]) + Sync),
+) {
+    let began = Instant::now();
     for chunk in list.chunks(ASKING_AT_ONCE) {
+        let now = Instant::now();
+        lock(asked).extend(chunk.iter().flat_map(|(_, at)| at).map(|a| (*a, now)));
         std::thread::scope(|sc| {
             for (n, at) in chunk {
-                sc.spawn(move || at.iter().any(|a| ask_one(state, l.kind, n, *a)));
+                sc.spawn(move || ask(n, at));
             }
         });
+        if began.elapsed() >= limit {
+            return;
+        }
     }
 }
 
@@ -458,6 +487,37 @@ mod tests {
                 ("asked".into(), vec![at("100.64.0.5:5000")]),
             ]
         );
+    }
+
+    /// A look at a VPN with many machines ends in time; the next ones go on where it stopped,
+    /// also while a new member has every machine asked again.
+    #[test]
+    fn a_long_list_is_asked_over_several_looks() {
+        let nodes: Vec<Node> = (1..=3 * ASKING_AT_ONCE)
+            .map(|i| node(&format!("n{i}"), &[&format!("100.64.1.{i}")], true))
+            .collect();
+        let me = node("me", &["100.64.0.1"], true);
+        let l = look_of(Kind::Tailscale, me, nodes, None);
+        let asked = Mutex::new(HashMap::new());
+        let look = |asked_for: Duration, limit: Duration| {
+            let list = ask_now(&l, &[47811], &HashSet::new(), &mut lock(&asked), asked_for);
+            let got = Mutex::new(HashSet::new());
+            ask_all(&list, limit, &asked, &|n, _| {
+                lock(&got).insert(n.host.clone());
+            });
+            got.into_inner().unwrap()
+        };
+        let all: HashSet<String> = l.peers.iter().map(|n| n.host.clone()).collect();
+        for asked_for in [Duration::ZERO, ASKED_FOR] {
+            lock(&asked).clear();
+            let looks = [(); 3].map(|()| look(asked_for, Duration::ZERO));
+            assert!(looks.iter().all(|g| g.len() == ASKING_AT_ONCE));
+            let seen: HashSet<String> = looks.into_iter().flatten().collect();
+            assert_eq!(seen, all, "each once in three looks");
+        }
+        let hour = Duration::from_secs(3600);
+        assert!(look(ASKED_FOR, hour).is_empty(), "all asked lately");
+        assert_eq!(look(Duration::ZERO, hour), all);
     }
 
     /// A machine is asked again at every look for a while after a member is new here, and one

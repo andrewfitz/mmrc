@@ -1768,7 +1768,7 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
         "cargo",
     );
     let link = lease.dir.with_extension(OVERLAY_LINK);
-    let real = crate::fetch::real_cargo_home(&crate::fetch::env);
+    let real = crate::fetch::real_cargo_home_in(&run_dir(&args), &crate::fetch::env);
     repair_link(&link, &real);
     if let Some(o) = &mut overlay
         && let Err(e) = o.link_at(&link)

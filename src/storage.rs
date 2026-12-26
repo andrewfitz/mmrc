@@ -494,7 +494,7 @@ pub(crate) fn mountinfo_points(text: &str) -> Vec<PathBuf> {
 }
 
 /// A mount table path with its `\ooo` octal escapes decoded.
-fn unescape_mount(s: &str) -> PathBuf {
+pub(crate) fn unescape_mount(s: &str) -> PathBuf {
     use crate::sys::fs::OsStringExt;
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());

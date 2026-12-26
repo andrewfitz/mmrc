@@ -372,14 +372,6 @@ fn toolchain_file(cwd: &Path) -> Option<(PathBuf, Option<Digest>)> {
     None
 }
 
-fn mtime_ns(m: &std::fs::Metadata) -> u128 {
-    m.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
 /// Where a toolchain was installed from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolchainOrigin {
@@ -1441,22 +1433,16 @@ fn push_stat(out: &mut Vec<u8>, name: &[u8], stamp: Option<Stamp>) {
     }
 }
 
-/// The start of [`snapshot`]: (size, mtime) of `<sysroot>/bin/rustc`, if it is there.
+/// The start of [`snapshot`]: `<sysroot>/bin/rustc` ([`push_stat`]), if it is there.
 fn rustc_stamp(sysroot: &Path) -> Vec<u8> {
     let mut out = Vec::new();
-    match std::fs::metadata(exe_path(&sysroot.join("bin/rustc"))) {
-        Ok(m) => {
-            out.push(1);
-            out.extend_from_slice(&m.len().to_le_bytes());
-            out.extend_from_slice(&mtime_ns(&m).to_le_bytes());
-        }
-        Err(_) => out.push(0),
-    }
+    let rustc = exe_path(&sysroot.join("bin/rustc"));
+    push_stat(&mut out, b"rustc", Stamp::of_path(&rustc).ok());
     out
 }
 
-/// Bytes describing a toolchain on disk, cheap to recompute: (size, mtime) of
-/// `<sysroot>/bin/rustc`, every file of the std lib dir ([`push_stat`]), each of [`drivers`],
+/// Bytes describing a toolchain on disk, cheap to recompute: [`push_stat`] of
+/// `<sysroot>/bin/rustc`, every file of the std lib dir, each of [`drivers`],
 /// every file under `lib/rustlib/<host>/bin/**`, and each of `deps` (by its path and the file it
 /// leads to, so a retargeted symlink is seen). Equal snapshots mean a memoized answer about the toolchain still holds (the daemon's [`ToolchainCache`] and the
 /// wrapper's rustc-info memo both check it).
@@ -3893,6 +3879,17 @@ fi
             assert!(!seen.contains(&now), "{} not seen", p.display());
             seen.push(now);
         }
+        // Another rustc of the same size and mtime.
+        let rustc = sysroot.join("bin/rustc");
+        let m = std::fs::metadata(&rustc).unwrap();
+        let other = sysroot.join("bin/other");
+        std::fs::write(&other, vec![b'x'; m.len() as usize]).unwrap();
+        let f = std::fs::File::options().write(true).open(&other).unwrap();
+        f.set_modified(m.modified().unwrap()).unwrap();
+        std::fs::rename(&other, &rustc).unwrap();
+        let now = snap();
+        assert!(!seen.contains(&now), "replaced rustc not seen");
+        seen.push(now);
         // Retarget the dep symlink to a same-size, same-mtime file elsewhere.
         let dep2 = dir.path().join("libdep.1.1.dylib");
         std::fs::write(&dep2, b"dep2").unwrap();

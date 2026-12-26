@@ -517,9 +517,22 @@ fn bounded_makeflags(current: &str, flags: &str) -> Option<String> {
     if !opts.split_ascii_whitespace().any(|t| jobs(&t)) {
         return None;
     }
-    // The first word may be make's short options without a dash: kept first.
-    let kept = opts.split_ascii_whitespace().filter(|t| !jobs(t));
-    let mut out = kept.chain([flags]).collect::<Vec<_>>().join(" ");
+    // The first word may be make's short options without a dash: kept first. A number apart from
+    // its option (`-j 8`) goes with it.
+    let mut words = opts.split_ascii_whitespace().peekable();
+    let mut kept = Vec::new();
+    while let Some(t) = words.next() {
+        if !jobs(&t) {
+            kept.push(t);
+        } else if matches!(t, "-j" | "--job" | "--jobs") {
+            words.next_if(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        }
+    }
+    let mut out = kept
+        .into_iter()
+        .chain([flags])
+        .collect::<Vec<_>>()
+        .join(" ");
     if let Some(v) = vars {
         out.push_str(" -- ");
         out.push_str(v);
@@ -834,6 +847,13 @@ mod tests {
         assert_eq!(
             f("--jobs=4 -s").as_deref(),
             Some("-s -j --jobserver-auth=7,8")
+        );
+        for s in ["-j 8", "--jobs 4", "-j8 -j 2"] {
+            assert_eq!(f(s).as_deref(), Some(ours), "{s}");
+        }
+        assert_eq!(
+            f("-j 8 -s -l 4 -- 8=x").as_deref(),
+            Some("-s -l 4 -j --jobserver-auth=7,8 -- 8=x")
         );
     }
 

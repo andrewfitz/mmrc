@@ -16,7 +16,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::process::ExitStatus;
 
 #[cfg(windows)]
@@ -277,15 +276,8 @@ fn collect_within(
     // Read on a thread of its own: a grandchild may hold the pipes after the child is gone.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(read_both(stdout, stderr)));
-    let left = || end.saturating_duration_since(std::time::Instant::now());
-    let read = rx.recv_timeout(left());
-    let status = loop {
-        match child.try_wait()? {
-            Some(st) => break Some(st),
-            None if left().is_zero() => break None,
-            None => std::thread::sleep(std::time::Duration::from_millis(5)),
-        }
-    };
+    let read = rx.recv_timeout(limit);
+    let status = ended_by(&mut child, end)?;
     let (Some(status), Ok(read)) = (status, read) else {
         #[cfg(unix)]
         if session && status.is_none() {
@@ -308,6 +300,17 @@ fn collect_within(
         stdout,
         stderr,
     })
+}
+
+/// `child`'s status once it has exited, `None` if it still runs at `end`.
+fn ended_by(child: &mut LongChild, end: std::time::Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        match child.try_wait()? {
+            Some(st) => return Ok(Some(st)),
+            None if std::time::Instant::now() >= end => return Ok(None),
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
 }
 
 /// Read `out` and `err` to their ends, whichever has data first (`poll`), so that a child
@@ -790,34 +793,29 @@ mod forked {
 }
 
 /// [`output_from`], in a session of its own; the child and what it started are killed once it
-/// has run for `limit` (`None` then; on Windows the child alone).
+/// has run for `limit` (`None` then; on Windows the child alone). What it started and is not
+/// killed with it may hold its output open for as long as it likes: at the limit that is left
+/// unread.
 pub fn output_or_kill(
     spec: &Spec,
     stdin: Io,
     limit: std::time::Duration,
 ) -> io::Result<Option<std::process::Output>> {
-    use std::sync::mpsc;
+    let end = std::time::Instant::now() + limit;
     let mut child = spawn_long_lived(spec, [stdin, Io::Pipe, Io::Pipe], &[], true)?;
-    let pid = child.id() as crate::sys::Pid;
     let (out, err) = (child.stdout.take(), child.stderr.take());
-    let (done, ended) = mpsc::channel::<()>();
-    let (read, killed) = std::thread::scope(|s| {
-        // The child is reaped only once this ends, so its pid is no other process's.
-        let watch = s.spawn(move || {
-            let late = ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
-            if late {
-                crate::sys::signal(pid, crate::sys::SIGKILL, true);
-            }
-            late
-        });
-        let read = read_both(out, err);
-        drop(done);
-        (read, watch.join().unwrap_or(false))
-    });
-    let status = child.wait()?;
-    if killed {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(read_both(out, err)));
+    // It is reaped only once its output ended, so its pid is no other process's below.
+    let ended = match rx.recv_timeout(limit) {
+        Ok(read) => ended_by(&mut child, end)?.map(|status| (read, status)),
+        Err(_) => None,
+    };
+    let Some((read, status)) = ended else {
+        crate::sys::signal(child.id() as crate::sys::Pid, crate::sys::SIGKILL, true);
+        child.wait()?;
         return Ok(None);
-    }
+    };
     let (stdout, stderr) = read?;
     Ok(Some(std::process::Output {
         status,
@@ -930,6 +928,65 @@ mod tests {
             (&o.stdout[..], &o.stderr[..]),
             (&b"out\n"[..], &b"err\n"[..])
         );
+    }
+
+    const DETACHES_ENV: &str = "MMRC_SPAWN_TEST_DETACHES";
+
+    /// [`output_or_kill`] returns at its limit, also when what the child started holds its
+    /// output open in a session of its own, or the child closed its output and runs on.
+    #[test]
+    fn output_or_kill_ends_at_its_limit() {
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        env.push((DETACHES_ENV.into(), "1".into()));
+        let detaches = Spec {
+            program: std::env::current_exe().unwrap(),
+            args: ["--exact", "spawn::tests::detaching_child", "--ignored"]
+                .map(OsString::from)
+                .to_vec(),
+            env,
+            cwd: None,
+        };
+        let silent = Spec {
+            args: vec!["-c".into(), "exec sleep 60 >/dev/null 2>&1".into()],
+            ..spec("/bin/sh")
+        };
+        for (what, s) in [("detached", detaches), ("silent", silent)] {
+            let started = std::time::Instant::now();
+            let out = output_or_kill(&s, Io::Null, std::time::Duration::from_secs(3)).unwrap();
+            let took = started.elapsed();
+            assert!(out.is_none(), "{what}: {out:?}");
+            assert!(
+                took < std::time::Duration::from_secs(45),
+                "{what}: {took:?}"
+            );
+        }
+        let ends = Spec {
+            args: vec!["-c".into(), "echo out; echo err >&2; exit 3".into()],
+            ..spec("/bin/sh")
+        };
+        let o = output_or_kill(&ends, Io::Null, std::time::Duration::from_secs(60))
+            .unwrap()
+            .expect("it ends by itself");
+        assert_eq!(o.status.code(), Some(3));
+        assert_eq!(
+            (&o.stdout[..], &o.stderr[..]),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+    }
+
+    /// The child of [`output_or_kill_ends_at_its_limit`]: it leaves a process in a session of
+    /// its own with its output, and ends.
+    #[test]
+    #[ignore = "run by output_or_kill_ends_at_its_limit"]
+    fn detaching_child() {
+        if std::env::var_os(DETACHES_ENV).is_none() {
+            return;
+        }
+        let sleep = Spec {
+            args: vec!["60".into()],
+            ..spec("/bin/sleep")
+        };
+        spawn_long_lived(&sleep, [Io::Null, Io::Inherit, Io::Inherit], &[], true).unwrap();
     }
 
     const LOW_KEEP_ENV: &str = "MMRC_SPAWN_TEST_LOW_KEEP";

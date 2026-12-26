@@ -120,6 +120,16 @@ type SdkKey = (
 /// `/usr/bin/cc` shim dispatches to ([`crate::remote::linkid::mac_stamp`]).
 type VersionKey = (PathBuf, u64, u128, Option<String>, DeveloperStamp);
 
+/// A compiler driver, and what else its library search dirs depend on: the flags it is asked
+/// with, the working dir if there are any (they may name dirs relative to it), and
+/// [`DRIVER_DIRS_ENV`]'s values.
+type DriverKey = (
+    VersionKey,
+    Vec<String>,
+    Option<PathBuf>,
+    Vec<Option<String>>,
+);
+
 /// The state of the developer dirs' tools and SDKs, on macOS.
 pub type DeveloperStamp = Option<crate::remote::linkid::Stamp>;
 
@@ -129,13 +139,15 @@ pub fn developer_stamp(env: &[(String, String)]) -> DeveloperStamp {
 }
 
 /// Link facts for keys, per request environment: the host's SDK and OS build for
-/// the request's `DEVELOPER_DIR`/`SDKROOT`, and linker versions. Both memos are bounded
+/// the request's `DEVELOPER_DIR`/`SDKROOT`, linker versions, and the library search dirs of
+/// compiler drivers. The memos are bounded
 /// ([`LINK_MEMO_CAP`] entries, least recently used first out).
 #[derive(Debug, Default)]
 pub struct LinkMemo {
     hosts: Mutex<Lru<HostKey, Arc<HostLinkInfo>>>,
     sdks: Mutex<Lru<SdkKey, String>>,
     linkers: Mutex<Lru<VersionKey, String>>,
+    drivers: Mutex<Lru<DriverKey, Vec<PathBuf>>>,
     /// Tests: the host info every request gets (no host tools run).
     #[cfg(test)]
     fixed: Option<Arc<HostLinkInfo>>,
@@ -288,14 +300,7 @@ impl LinkMemo {
         env: &[(String, String)],
         stamp: &DeveloperStamp,
     ) -> Option<String> {
-        let m = std::fs::metadata(linker).ok()?;
-        let key: VersionKey = (
-            linker.to_path_buf(),
-            m.len(),
-            mtime_ns(&m),
-            lookup(env, "DEVELOPER_DIR").map(str::to_string),
-            stamp.clone(),
-        );
+        let key = version_key(linker, env, stamp)?;
         if let Some(v) = self
             .linkers
             .lock()
@@ -325,6 +330,68 @@ impl LinkMemo {
             .insert(key, v.clone());
         Some(v)
     }
+
+    /// The dirs compiler driver `driver` has its linker look for libraries in by itself, as
+    /// `-print-search-dirs` answers with `flags`, run in `cwd` with exactly `env`; memoized by
+    /// [`DriverKey`]. None for a linker that does not answer it.
+    fn driver_dirs(
+        &self,
+        driver: &Path,
+        flags: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Vec<PathBuf> {
+        let Some(version) = version_key(driver, env, &developer_stamp(env)) else {
+            return Vec::new();
+        };
+        let vars = DRIVER_DIRS_ENV.map(|v| lookup(env, v).map(str::to_string));
+        let key: DriverKey = (
+            version,
+            flags.to_vec(),
+            (!flags.is_empty()).then(|| cwd.to_path_buf()),
+            vars.to_vec(),
+        );
+        let memo = || self.drivers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(dirs) = memo().get(&key) {
+            return dirs;
+        }
+        let out = Command::new(driver)
+            .args(flags)
+            .arg("-print-search-dirs")
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let dirs = match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("libraries: ="))
+                .map(|l| std::env::split_paths(l).map(|d| cwd.join(d)).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        memo().insert(key, dirs.clone());
+        dirs
+    }
+}
+
+/// The [`VersionKey`] of `linker` for a request with environment `env` and its
+/// [`developer_stamp`]; `None` if it can't be stat'ed.
+fn version_key(
+    linker: &Path,
+    env: &[(String, String)],
+    stamp: &DeveloperStamp,
+) -> Option<VersionKey> {
+    let m = std::fs::metadata(linker).ok()?;
+    Some((
+        linker.to_path_buf(),
+        m.len(),
+        mtime_ns(&m),
+        lookup(env, "DEVELOPER_DIR").map(str::to_string),
+        stamp.clone(),
+    ))
 }
 
 /// Tagged, length-prefixed BLAKE3 feeding.
@@ -1769,6 +1836,12 @@ pub fn prekey_at(
             && let Some(driver) = linker_identity(&mut h, args, &default, env, hc, link)?
         {
             driver_ld(&mut h, &driver, args, env, &specs, hc)?;
+            if !msvc {
+                for (name, file) in default_libs(&driver, args, target, &specs, env, link) {
+                    h.str("default-lib", &name);
+                    h.bytes("default-lib-hash", &hc.hash_file(&file)?);
+                }
+            }
         }
         for var in LINKER_ENV {
             h.str("linker-env-name", var);
@@ -2776,7 +2849,7 @@ pub(crate) fn link_arg_libs(args: &RustcArgs) -> Vec<(String, Vec<PathBuf>)> {
 /// The libraries the `-l` options among linker arguments `pieces` ask for (`-lfoo`,
 /// `-l foo`, `-l:<file>`), each with every existing candidate file in the native, all and
 /// framework search dirs of `args` and the `-L` dirs of `pieces`. None found: a library in the
-/// linker's own dirs (a system library), as for a `-l` flag.
+/// linker's own dirs ([`default_libs`]), as for a `-l` flag.
 fn piece_libs(pieces: &[String], args: &RustcArgs) -> Vec<(String, Vec<PathBuf>)> {
     let mut dirs: Vec<PathBuf> = args
         .lib_paths
@@ -2801,14 +2874,7 @@ fn piece_libs(pieces: &[String], args: &RustcArgs) -> Vec<(String, Vec<PathBuf>)
             Some(n) => n,
             None => continue,
         };
-        let candidates = match name.strip_prefix(':') {
-            Some(file) => vec![file.to_string()],
-            None => ["a", "so", "dylib", "tbd", "dll.a"]
-                .iter()
-                .map(|ext| format!("lib{name}.{ext}"))
-                .chain([format!("{name}.lib")])
-                .collect(),
-        };
+        let candidates = piece_lib_names(name);
         let files = dirs
             .iter()
             .flat_map(|d| candidates.iter().map(move |c| d.join(c)))
@@ -2817,6 +2883,18 @@ fn piece_libs(pieces: &[String], args: &RustcArgs) -> Vec<(String, Vec<PathBuf>)
         out.push((name.to_string(), files));
     }
     out
+}
+
+/// The file names the library `name` of a linker's `-l<name>` option may have in a search dir.
+fn piece_lib_names(name: &str) -> Vec<String> {
+    match name.strip_prefix(':') {
+        Some(file) => vec![file.to_string()],
+        None => ["a", "so", "dylib", "tbd", "dll.a"]
+            .iter()
+            .map(|ext| format!("lib{name}.{ext}"))
+            .chain([format!("{name}.lib")])
+            .collect(),
+    }
 }
 
 /// Whether the linker looks for native libraries in a `-L` dir of this kind.
@@ -3056,6 +3134,134 @@ fn native_libs(
         }
     }
     Ok(())
+}
+
+/// The variables that change what a compiler driver says of its library search dirs, or which
+/// driver a wrapper called by that name runs.
+const DRIVER_DIRS_ENV: [&str; 4] = ["PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "LIBRARY_PATH"];
+
+/// Where Apple's linker looks for libraries and frameworks outside the SDK, whose version is in
+/// the key.
+const APPLE_LIB_DIRS: [&str; 2] = ["/usr/local/lib", "/Library/Frameworks"];
+
+/// The dirs a link for `target` with compiler driver `driver` looks for libraries in with no `-L`
+/// naming them: those the driver tells ([`LinkMemo::driver_dirs`], asked with the link args that
+/// change them), the `/usr/local/lib` twin of each `/usr/lib` one, which GNU `ld` adds by itself,
+/// and [`APPLE_LIB_DIRS`].
+fn default_lib_dirs(
+    driver: &Path,
+    args: &RustcArgs,
+    target: &str,
+    specs: &[serde_json::Value],
+    env: &[(String, String)],
+    link: &LinkMemo,
+) -> Vec<PathBuf> {
+    let pieces = all_link_pieces(args, specs);
+    let mut flags = piece_linker_choices(&pieces);
+    flags.retain(|f| f.starts_with("-B"));
+    let mut it = pieces.iter();
+    while let Some(p) = it.next() {
+        if ["-m32", "-m64", "-mx32"].contains(&p.as_str())
+            || ["--sysroot=", "--target="].iter().any(|f| p.starts_with(f))
+        {
+            flags.push(p.clone());
+        } else if p == "--sysroot" || p == "-target" {
+            flags.extend(
+                it.next()
+                    .map(|v| [p.clone(), v.clone()])
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    // rustc has the driver link with it for them.
+    let x86 = |t: &str| t.starts_with('i') && t[1..].starts_with(|c: char| c.is_ascii_digit());
+    if x86(target) && !target.contains("windows") && !target.contains("apple") {
+        flags.insert(0, "-m32".to_string());
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in link.driver_dirs(driver, &flags, &args.cwd, env) {
+        // gcc spells them `/usr/lib/gcc/<triple>/<version>/../../..`.
+        let named = crate::remote::job_server::collapse(&d).unwrap_or_default();
+        let twin = (named.strip_prefix("/usr").ok())
+            .filter(|rest| rest.as_os_str().as_encoded_bytes().starts_with(b"lib"))
+            .map(|rest| Path::new("/usr/local").join(rest));
+        dirs.push(d);
+        dirs.extend(twin);
+    }
+    if target.contains("-apple-") {
+        dirs.extend(APPLE_LIB_DIRS.map(PathBuf::from));
+    }
+    dirs
+}
+
+/// Every file, by name and path, that a `-l` flag or linker argument of a unit linking for
+/// `target` with compiler driver `driver` may resolve to in the [`default_lib_dirs`], for those
+/// that no other search dir serves (a `static` one: with an archive). A file reached through two
+/// dirs, one a link to the other, comes once.
+fn default_libs(
+    driver: &Path,
+    args: &RustcArgs,
+    target: &str,
+    specs: &[serde_json::Value],
+    env: &[(String, String)],
+    link: &LinkMemo,
+) -> Vec<(String, PathBuf)> {
+    let native = (args.lib_paths.iter()).filter(|(kind, _)| is_native(*kind));
+    let mut dirs: Vec<PathBuf> = native.map(|(_, d)| d.clone()).collect();
+    dirs.extend(linker_dirs_with(args, env, specs));
+    let mut unserved: Vec<Vec<String>> = Vec::new();
+    for lib in &args.native_libs {
+        let serve = match lib.kind.as_deref() {
+            Some("static") => static_lib_names(&lib.name),
+            _ => native_lib_names(&lib.name),
+        };
+        if !(dirs.iter()).any(|d| serve.iter().any(|n| d.join(n).is_file())) {
+            unserved.push(native_lib_names(&lib.name));
+        }
+    }
+    for (name, files) in piece_libs(&all_link_pieces(args, specs), args) {
+        if files.is_empty() {
+            unserved.push(piece_lib_names(&name));
+        }
+    }
+    if unserved.is_empty() {
+        return Vec::new();
+    }
+    // [`piece_libs`] leaves out `LIBRARY_PATH`.
+    let mut dirs = env_dirs(env, "LIBRARY_PATH", &args.cwd);
+    dirs.extend(default_lib_dirs(driver, args, target, specs, env, link));
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for name in unserved.into_iter().flatten() {
+        for dir in &dirs {
+            let p = dir.join(&name);
+            if p.is_file() && seen.insert(std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone())) {
+                out.push((name.clone(), p));
+            }
+        }
+    }
+    out
+}
+
+/// Whether linking unit `args` names a library that the linker finds in dirs of its own
+/// ([`default_libs`]), which the key has by its contents: another machine may have another
+/// version of it there.
+pub fn links_default_libs(
+    args: &RustcArgs,
+    env: &[(String, String)],
+    tc: &Toolchain,
+    link: &LinkMemo,
+) -> bool {
+    let target = args.target.as_deref().unwrap_or(&tc.host);
+    if target.ends_with("-windows-msvc") || links_with_own_lld(args, tc) {
+        return false;
+    }
+    let specs = spec_values(args, env, tc).unwrap_or_default();
+    let name = (args.linker.clone())
+        .unwrap_or_else(|| PathBuf::from(default_linker(args, target, &specs, env)));
+    resolve_program(&name, &args.cwd, env)
+        .is_some_and(|d| !default_libs(&d, args, target, &specs, env, link).is_empty())
 }
 
 /// Resolve a program the way `Command` would for rustc: paths against cwd, bare names on PATH.
@@ -6840,7 +7046,7 @@ mod tests {
 
     /// A library a link arg asks for (`-lfoo`, `-l foo`, `-l:file`, `-lqux` as `qux.lib`) is
     /// keyed by the contents of its candidates in the search dirs, outside the target dir and
-    /// checkout too; one in no search dir (a system library) is not looked for.
+    /// checkout too; one that is nowhere is no error.
     #[cfg(unix)]
     #[test]
     fn link_arg_libraries_change_prekey() {
@@ -6880,6 +7086,130 @@ mod tests {
         assert_ne!(k3, k4);
         write(&qux, "qux v2");
         assert_ne!(k4, f.key(&a, &e));
+    }
+
+    /// A library that a `-l` flag or link arg names and only the compiler driver's own dirs hold
+    /// is keyed by its contents, wherever those dirs are, and such a unit links here only; one
+    /// that nothing names, or that a `-L` dir serves, is not looked for there.
+    #[cfg(unix)]
+    #[test]
+    fn libraries_in_the_drivers_own_dirs_change_prekey() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let memo = link();
+        let w = checkout(&f.root, "w");
+        let t = target_new(&f.root, "t");
+        let drv = f.root.join("bin/drv");
+        let asked = f.root.join("asked");
+        write(
+            &drv,
+            "#!/bin/sh\ncase \"$*\" in\n*-print-search-dirs) echo >>\"$ASKED\"\n\
+             echo install: /x\necho \"libraries: =/nowhere:$COMPILER_PATH\" ;;\n\
+             *) echo drv 1.0 ;;\nesac\n",
+        );
+        fs::set_permissions(&drv, fs::Permissions::from_mode(0o755)).unwrap();
+        let (own, twin) = (f.root.join("own"), f.root.join("twin"));
+        for d in [&own, &twin] {
+            write(&d.join("libmmrcfoo.a"), "foo v1");
+            write(&d.join("libmmrcbar.so"), "bar v1");
+        }
+        let unit = |extra: &[&str]| {
+            let mut v = vec!["--crate-type".into(), "bin".into()];
+            v.push(format!("-Clinker={}", s(&drv)));
+            v.extend(extra.iter().map(|x| x.to_string()));
+            lib_args(&w, &t, &v)
+        };
+        // `COMPILER_PATH` keys by its text: the dirs' place is told from it alone.
+        let e = |dir: &Path| {
+            let mut e = env(&w, &t);
+            set(&mut e, "COMPILER_PATH", &s(dir));
+            set(&mut e, "ASKED", &s(&asked));
+            e
+        };
+        let here = |a: &RustcArgs| links_default_libs(a, &e(&own), &f.tc, &memo);
+        let key = |a: &RustcArgs| prekey(&f.tc, a, &e(&own), &[], false, &f.hc, &memo).unwrap();
+        for (extra, lib) in [
+            (&["-l", "static=mmrcfoo"][..], "libmmrcfoo.a"),
+            (&["-l", "mmrcbar"], "libmmrcbar.so"),
+            (&["-Clink-arg=-Wl,-lmmrcfoo"], "libmmrcfoo.a"),
+        ] {
+            let a = unit(extra);
+            assert!(here(&a), "{extra:?}");
+            let k1 = key(&a);
+            assert_eq!(k1, key(&a));
+            write(&own.join(lib), &format!("after {extra:?}"));
+            assert_ne!(k1, key(&a), "{extra:?}");
+        }
+        let times = fs::read_to_string(&asked).unwrap().lines().count();
+        assert_eq!(times, 1, "asked once for all units");
+
+        let files = |dir: &Path| {
+            let a = unit(&["-l", "mmrcfoo"]);
+            default_libs(&drv, &a, "x86_64-unknown-linux-gnu", &[], &e(dir), &memo)
+        };
+        assert_eq!(files(&own).len(), 1);
+        assert_eq!(files(&own)[0].0, files(&twin)[0].0);
+
+        // Named by nothing, or served by a `-L` dir.
+        let plain = unit(&[]);
+        let served = format!("native={}", s(&twin));
+        let served = unit(&["-l", "mmrcbar", "-L", &served]);
+        for a in [&plain, &served] {
+            assert!(!here(a));
+            let k = key(a);
+            write(&own.join("libmmrcbar.so"), &format!("bar {k:?}"));
+            assert_eq!(k, key(a));
+        }
+        // Its shared library serves no `static` one.
+        fs::remove_file(twin.join("libmmrcfoo.a")).unwrap();
+        write(&twin.join("libmmrcfoo.so"), "shared");
+        let native = format!("native={}", s(&twin));
+        assert!(here(&unit(&["-l", "static=mmrcfoo", "-L", &native])));
+    }
+
+    /// The `/usr/local/lib` twins of a driver's `/usr/lib` dirs, which GNU `ld` adds, are looked
+    /// in too, and the driver is asked with the args that change its dirs.
+    #[cfg(unix)]
+    #[test]
+    fn a_drivers_dirs_asked_for_as_it_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let memo = link();
+        let w = checkout(&f.root, "w");
+        let t = target_new(&f.root, "t");
+        let drv = f.root.join("bin/drv");
+        write(
+            &drv,
+            "#!/bin/sh\nd=/usr/lib/gcc/t/13/../../../t\n[ \"$1\" = -m32 ] && d=/usr/lib32\n\
+             echo \"libraries: =$d:/lib:/opt/$*\"\n",
+        );
+        fs::set_permissions(&drv, fs::Permissions::from_mode(0o755)).unwrap();
+        let a = lib_args(&w, &t, &["-Clink-args=-O1 --sysroot=/s -lfoo".into()]);
+        let e = env(&w, &t);
+        let dirs = |target: &str| -> Vec<String> {
+            (default_lib_dirs(&drv, &a, target, &[], &e, &memo).iter())
+                .map(|d| s(d))
+                .collect()
+        };
+        assert_eq!(
+            dirs("x86_64-unknown-linux-gnu"),
+            [
+                "/usr/lib/gcc/t/13/../../../t",
+                "/usr/local/lib/t",
+                "/lib",
+                "/opt/--sysroot=/s -print-search-dirs"
+            ]
+        );
+        assert_eq!(
+            dirs("i686-unknown-linux-gnu"),
+            [
+                "/usr/lib32",
+                "/usr/local/lib32",
+                "/lib",
+                "/opt/-m32 --sysroot=/s -print-search-dirs"
+            ]
+        );
+        assert!(dirs("aarch64-apple-darwin").contains(&"/usr/local/lib".to_string()));
     }
 
     #[test]

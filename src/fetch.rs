@@ -73,8 +73,14 @@ pub fn env(k: &str) -> Option<OsString> {
 /// The `CARGO_HOME` cargo uses: `$CARGO_HOME` (relative to the cwd if relative), else
 /// `$HOME/.cargo`.
 pub fn real_cargo_home(getenv: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    real_cargo_home_in(&std::env::current_dir().unwrap_or_default(), getenv)
+}
+
+/// [`real_cargo_home`] of a cargo that runs in `dir` ([`crate::pool::run_dir`]): with `-C dir`,
+/// cargo reads a relative `$CARGO_HOME` there.
+pub(crate) fn real_cargo_home_in(dir: &Path, getenv: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
     match getenv("CARGO_HOME").filter(|v| !v.is_empty()) {
-        Some(h) => std::env::current_dir().unwrap_or_default().join(h),
+        Some(h) => dir.join(h),
         None => (crate::fsutil::cargos_home(getenv).unwrap_or_default()).join(".cargo"),
     }
 }
@@ -509,7 +515,7 @@ pub fn net_and_overlay(
     // Ok(overlay) if cargo resolves offline in it; Err(true) if it didn't, Err(false) if there
     // is no overlay to try.
     let resolving = || -> Result<Overlay, bool> {
-        let real = real_cargo_home(getenv);
+        let real = real_cargo_home_in(&crate::pool::run_dir(args), getenv);
         let locked = locked_packages(&ws_root.join("Cargo.lock")).map_err(|_| false)?;
         match overlay(&real, state_dir, &locked, cargo_minor().ok_or(false)?) {
             Ok(Some(o)) if resolves_offline_in(ws_root, cargo, args, Some(&o.dir)) => Ok(o),
@@ -782,11 +788,20 @@ fn relink(link: &Path, target: &Path) -> io::Result<()> {
     let mut tmp = link.as_os_str().to_owned();
     tmp.push(format!(".tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
+    let _ = crate::sys::fs::remove_link(&tmp);
     crate::sys::fs::symlink(target, &tmp)?;
-    std::fs::rename(&tmp, link).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::sys::fs::rename(&tmp, link)
+        .or_else(|e| {
+            // Some Windows volumes replace no directory, which a link to one is there.
+            if !cfg!(windows) || std::fs::read_link(link).is_err() {
+                return Err(e);
+            }
+            crate::sys::fs::remove_link(link)?;
+            std::fs::rename(&tmp, link)
+        })
+        .inspect_err(|_| {
+            let _ = crate::sys::fs::remove_link(&tmp);
+        })
 }
 
 /// Whether cargo finds package dir `dir` extracted: its `.cargo-ok` says so ([`CARGO_OK`]).
@@ -2291,6 +2306,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(second.dir, ov.dir, "a new <n> each time");
+    }
+
+    /// A relative `CARGO_HOME` is relative to the dir cargo runs in, an absolute one to none.
+    #[test]
+    fn a_relative_cargo_home_starts_where_cargo_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let home = |v: PathBuf| {
+            real_cargo_home_in(t.path(), &|k| {
+                (k == "CARGO_HOME").then(|| v.clone().into_os_string())
+            })
+        };
+        assert_eq!(home("home".into()), t.path().join("home"));
+        assert_eq!(home(t.path().join("x")), t.path().join("x"));
     }
 
     /// The stable path cargo gets points at the overlay while it lives, then at the real

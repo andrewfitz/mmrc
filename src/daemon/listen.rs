@@ -1,9 +1,9 @@
 //! The farm's TCP listener: every interface, `farm_port` (a free port when it is taken).
-//! Each connection gets 5 s for the TLS handshake and the client's identity proof, with at most
-//! 64 connections in their handshake at once, 8 from one address; the others wait their turn
-//! (at most 1024, 256 from one address), within the same 5 s from their accept. A join, token
-//! or question exchange keeps its turn until it ends, within [`EXCHANGE_TIME`] of its proof. A proven
-//! member's peer session is relayed into the daemon
+//! Each connection gets [`PROOF_TIME`] for the TLS handshake and the client's identity proof,
+//! with at most 64 connections in their handshake at once, 8 from one address; the others wait
+//! their turn (at most 1024, 256 from one address), within the same time from their accept. A
+//! join, token or question exchange keeps its turn until it ends, within [`EXCHANGE_TIME`] of
+//! its proof. A proven member's peer session is relayed into the daemon
 //! ([`crate::daemon::control::handle_relayed`]); the other intents go to their exchanges. The
 //! listener closes when the daemon starts draining.
 //!
@@ -24,8 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// Time for the TLS handshake and the identity proof.
-pub const PROOF_TIME: Duration = Duration::from_secs(5);
+/// Time for the TLS handshake and the identity proof: what the member at the other end gives
+/// them. Cut earlier, a machine too busy to answer at once would look down to its members.
+pub const PROOF_TIME: Duration = crate::daemon::server::PEER_CONNECT;
 /// Time for a join, token or question exchange after the proof, which it holds its
 /// handshake's turn for.
 pub const EXCHANGE_TIME: Duration = Duration::from_secs(15);
@@ -1082,6 +1083,25 @@ mod tests {
         let u = unproven.lock().unwrap();
         assert_eq!((u.total, u.open.len()), (0, 0));
         assert!(u.per_ip.is_empty());
+    }
+
+    /// A client that takes seconds to begin its handshake (a machine busy with builds) is
+    /// still answered, not cut off.
+    #[test]
+    fn a_slow_client_is_answered() {
+        let td = tempfile::tempdir().unwrap();
+        let p = crate::test_util::state_paths(td.path());
+        std::fs::create_dir_all(&p.dir).unwrap();
+        let opts = crate::daemon::server::Options::for_paths(&p);
+        let st = Arc::new(State::new(&p, crate::config::Config::default(), opts));
+        let port = start(&st, 0).unwrap();
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        std::thread::sleep(Duration::from_secs(7));
+        let stranger = crate::net::identity::Identity::generate();
+        let e = tls::connect_over(tcp, &stranger, Intent::Peer, Duration::from_secs(60))
+            .expect_err("a stranger is refused");
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        close(&st);
     }
 
     /// Whether a connection to 127.0.0.1 at `l`'s port is accepted by `l` within a second.

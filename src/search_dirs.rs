@@ -11,6 +11,7 @@ use crate::hashcache::HashCache;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// What a search looks at in a dir.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -173,15 +174,31 @@ struct Found {
     mtime: i128,
 }
 
+/// The dirs a search of a large dir went through, each with its mtime before it was read.
+pub type Walked = Vec<(PathBuf, Option<SystemTime>)>;
+
+fn changed(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
+/// Whether no file was put in, taken out of or renamed over in any of `walked` since. One
+/// written in place is not seen.
+pub fn unchanged(walked: &Walked) -> bool {
+    walked.iter().all(|(d, at)| changed(d) == *at)
+}
+
 /// What the search of `kind` in `dir` finds, as an identity: "absent" if there is no such dir.
+/// With it the dirs gone through, `None` for a small dir, which is quick to look at again.
 /// An error if it holds too much to look at, or a file can't be read.
-pub fn identity(kind: Kind, dir: &Path, hc: &HashCache) -> io::Result<String> {
+pub fn identity(kind: Kind, dir: &Path, hc: &HashCache) -> io::Result<(String, Option<Walked>)> {
     if !dir.is_dir() {
-        return Ok("absent".into());
+        return Ok(("absent".into(), None));
     }
     let mut files = BTreeMap::new();
+    let mut walked = Walked::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        walked.push((d.clone(), changed(&d)));
         let list = match std::fs::read_dir(&d) {
             Ok(l) => l,
             // Nor can a compiler look there.
@@ -237,7 +254,10 @@ pub fn identity(kind: Kind, dir: &Path, hc: &HashCache) -> io::Result<String> {
             h.update(&f.mtime.to_le_bytes());
         }
     }
-    Ok(h.finalize().to_hex().to_string())
+    Ok((
+        h.finalize().to_hex().to_string(),
+        (!small).then_some(walked),
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -322,7 +342,7 @@ mod tests {
     fn an_identity_follows_what_is_found() {
         let td = tempfile::tempdir().unwrap();
         let hc = HashCache::new();
-        let id = |k: Kind, d: &str| identity(k, &td.path().join(d), &hc).unwrap();
+        let id = |k: Kind, d: &str| identity(k, &td.path().join(d), &hc).unwrap().0;
         let write = |p: &str, b: &str| {
             let p = td.path().join(p);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

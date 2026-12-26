@@ -3007,6 +3007,13 @@ fn rmeta_part(
     }
     whole.extend_from_slice(&part);
     if (whole.len() as u64) < size {
+        // Such parts could follow one another without end.
+        if part.is_empty() {
+            return Err(Fail::from((
+                FallbackReason::Transfer,
+                format!("an empty part of the streamed {path}"),
+            )));
+        }
         got.streaming = Some((path, dep_info, size, whole));
         return Ok(());
     }
@@ -5022,6 +5029,36 @@ const O: &str = include_str!({:?});"#,
         // One of them isn't there: nothing is left out on a guess.
         std::fs::remove_file(deps.join("libleaf-1.rmeta")).unwrap();
         assert_eq!(listed().len(), 503);
+    }
+
+    /// A streamed rmeta's part that brings nothing fails the job, first or later: a peer sending
+    /// them would keep it going for good. An empty rmeta is one empty part.
+    #[test]
+    fn an_empty_part_of_a_streamed_rmeta_is_refused() {
+        let (td, w, t) = layout();
+        let (unit, d_path, _) = lib_unit(&w, &t, &[]);
+        let p = prepare(&unit, None, &tc(), &HashCache::new(), None, &[], 1 << 30).unwrap();
+        let store = Store::open(&td.path().join("store"), u64::MAX).unwrap();
+        let src = s(&w.join("src/lib.rs"));
+        let dep = format!("{}: {src}\n\n{src}:\n", s(&d_path)).into_bytes();
+        // Whether each part of an rmeta of `size` bytes is taken, and whether it is whole then.
+        let take = |size: u64, parts: &[&[u8]]| -> (Vec<bool>, bool) {
+            let mut got = Got {
+                streaming: Some(("x.rmeta".into(), dep.clone(), size, Vec::new())),
+                ..Got::default()
+            };
+            let (mut sink, mut phases) = (Taken::default(), Phases::default());
+            let mut part = |b: &[u8]| {
+                let data = b.to_vec();
+                rmeta_part(&p, &store, &mut sink, &mut phases, &mut got, Enc::Raw, data).is_ok()
+            };
+            let taken = parts.iter().map(|b| part(b)).collect();
+            (taken, got.rmeta)
+        };
+        assert_eq!(take(4, &[b""]), (vec![false], false));
+        assert_eq!(take(4, &[b"ab", b""]), (vec![true, false], false));
+        assert_eq!(take(4, &[b"ab", b"cd"]), (vec![true, true], true));
+        assert_eq!(take(0, &[b""]), (vec![true], true));
     }
 
     /// The rmeta the peer streamed is stored from the bytes it came with

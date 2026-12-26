@@ -945,7 +945,8 @@ struct Peer {
     /// What a job here costs beyond its compile, and its speed against this machine
     /// ([`PeerModel`]; a leaf lock).
     model: Mutex<PeerModel>,
-    /// When a job sent here was last lost with it ([`PeerHandle::lost_lately`]; a leaf lock).
+    /// When a job sent here was last lost with it, or its session went silent
+    /// ([`PeerHandle::lost_lately`]; a leaf lock).
     lost_job: Mutex<Option<Instant>>,
     /// When a unit last went here whatever the planner said ([`PeerHandle::try_probe`]; a
     /// leaf lock).
@@ -1217,6 +1218,9 @@ struct PeerState {
     down_at: Option<Instant>,
     /// Control sessions lost so far.
     losses: u64,
+    /// The last control session was left for being silent while another way to the peer was up,
+    /// and nothing has answered or failed to since ([`Peer::answered`]).
+    left_silent: bool,
     /// The session's effective `peer_stale` and the `Load` jitters it comes from.
     stale: Option<Duration>,
     jitters: std::collections::VecDeque<Duration>,
@@ -1449,6 +1453,7 @@ impl Peer {
             let mut state = link.state();
             while matches!(state, LinkState::Down { .. }) {
                 came_up = true;
+                self.answered(false);
                 match link.wait_change(&state, None) {
                     Some(s) => state = s,
                     None => return,
@@ -1464,6 +1469,7 @@ impl Peer {
                 self.open_ahead();
             }
             let res = link.connect(Purpose::Control, self.node, self.t.connect);
+            self.answered(matches!(res, Ok(_) | Err(ConnectError::Refused(_))));
             let healthy = match res {
                 Err(ConnectError::Refused(Refusal::Protocol { peer, build, time })) => {
                     if let Some(done) = self.on_protocol_refusal(peer, &build, time) {
@@ -1824,6 +1830,7 @@ impl Peer {
                 link.observe_stall(a, wait);
                 link.moved();
                 moving = true;
+                self.lock().left_silent = true;
                 break io::Error::other(format!("nothing came over {a} for {} s", wait.as_secs()));
             }
             match got {
@@ -2021,13 +2028,29 @@ impl Peer {
             );
             self.shared.end_served(n);
         }
-        if why.kind() == io::ErrorKind::TimedOut
-            && let Some(l) = self.link()
-        {
+        let hung = why.kind() == io::ErrorKind::TimedOut;
+        if hung && !stopping {
+            // Not on EOF: a peer that restarts (an upgrade) loses no jobs by it.
+            self.went_silent();
+        }
+        if hung && let Some(l) = self.link() {
             l.drop_ahead();
         }
-        let hung = why.kind() == io::ErrorKind::TimedOut;
         healthy && (!hung || began.elapsed() >= self.t.backoff_max)
+    }
+
+    /// The peer answered a new session, or did not. A session left for a silence on its way
+    /// ended with that way alone if the peer answers on another, else with a silent peer.
+    fn answered(&self, did: bool) {
+        let left = std::mem::take(&mut self.lock().left_silent);
+        if left && !did {
+            self.went_silent();
+        }
+    }
+
+    /// A job was lost with it, or its session went silent ([`PeerHandle::lost_lately`]).
+    fn went_silent(&self) {
+        *self.lost_job.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     }
 
     /// Counts the farm-record bytes a session carries (test builds only).
@@ -2585,10 +2608,11 @@ impl std::fmt::Debug for PeerHandle {
     }
 }
 
-/// How long a peer that a job was lost with counts as one that may lose the next: its rmetas
-/// come with the rest of their outputs, never ahead of them. A crate given to cargo ahead and
-/// then compiled again elsewhere may come out with another hash: rustc notes in it whether it
-/// could read the sources of the macros it uses, which are on one machine and not on another.
+/// How long a peer that a job was lost with, or whose session went silent, counts as one that
+/// may lose the next: its rmetas come with the rest of their outputs, never ahead of them. A
+/// crate given to cargo ahead and then compiled again elsewhere may come out with another hash:
+/// rustc notes in it whether it could read the sources of the macros it uses, which are on one
+/// machine and not on another.
 pub const LOST_LATELY: Duration = Duration::from_secs(60 * 60);
 
 /// `Load`s that must come after the peer admitted a job before one surely counts it: the first
@@ -3695,10 +3719,19 @@ impl PeerHandle {
 
     /// A job was lost with the peer: it went silent or broke off (a crash, a bad network).
     pub fn lost_job(&self) {
-        *(self.peer.lost_job.lock()).unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        self.peer.went_silent();
     }
 
-    /// Whether a job was lost with the peer in the last [`LOST_LATELY`]: the next may be too.
+    /// No session for a job could be opened: the next may be lost if the peer still counts as up
+    /// (a bad network). One whose control session ended restarts or left.
+    pub fn no_job_session(&self) {
+        if self.peer.lock().up {
+            self.lost_job();
+        }
+    }
+
+    /// Whether a job was lost with the peer, or its session went silent, in the last
+    /// [`LOST_LATELY`]: the next job may be lost too.
     pub fn lost_lately(&self) -> bool {
         (*(self.peer.lost_job.lock()).unwrap_or_else(|p| p.into_inner()))
             .is_some_and(|at| at.elapsed() < LOST_LATELY)
@@ -6672,13 +6705,29 @@ pub(crate) mod tests {
         let p = bare("hangs", quick);
         let (t, mut peer) = session(&p, 1);
         push_load(&mut peer);
+        let lost = |p: &Peer| p.lost_job.lock().unwrap().take().is_some();
         assert!(!t.join().unwrap(), "hung after a Load: back off");
+        assert!(lost(&p), "a silent session counts as a lost job");
         drop(peer);
 
         let (t, mut peer) = session(&p, 1);
         push_load(&mut peer);
+        let h = p.handle().unwrap();
+        h.no_job_session();
+        assert!(lost(&p), "no job session to one that is up");
         drop(peer);
         assert!(t.join().unwrap(), "left: reconnect at once");
+        h.no_job_session();
+        assert!(!lost(&p), "one that left lost nothing");
+
+        // Left for being silent on its way: the peer hung unless it answers on another.
+        for answers in [true, false] {
+            p.lock().left_silent = true;
+            p.answered(answers);
+            assert_eq!(lost(&p), !answers);
+            p.answered(false);
+            assert!(!lost(&p), "told once");
+        }
 
         let long = Timeouts {
             backoff_max: Duration::ZERO,

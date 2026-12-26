@@ -1330,7 +1330,9 @@ fn running(pid: Pid) -> bool {
 
 /// A stop sent to the daemon while it hands over (its successor started, not yet accepting)
 /// reaches the successor once it accepts: the successor stops too, the chain ends, and the
-/// supervisor starts a daemon again.
+/// supervisor starts a daemon again. (On Windows, where the old daemon keeps no place for the
+/// new one, it would start daemons that find the new one still there and end, any number of
+/// them: the next is started here, once both are gone.)
 #[test]
 fn a_stop_during_the_handoff_reaches_the_new_daemon() {
     let _one = heavy();
@@ -1347,10 +1349,19 @@ fn a_stop_during_the_handoff_reaches_the_new_daemon() {
         daemon_pid(&b.dir).is_some_and(|p| p != old)
     });
     let new = daemon_pid(&b.dir).unwrap();
+    if cfg!(windows) {
+        daemon.no_restart();
+    }
     assert!(daemon.terminate());
     std::thread::sleep(Duration::from_millis(300));
     std::fs::write(&gate, "").unwrap();
     wait_for("the new daemon stopped", || !running(new));
+    if cfg!(windows) {
+        wait_for("the old daemon gone", || daemon.pid().is_none());
+        let next = b.supervised(&bin, &[]);
+        assert_eq!(next.starts(), 1, "no daemon was left holding the lock");
+        return;
+    }
     second_daemon(&b.dir, &daemon);
     drop(daemon);
 }

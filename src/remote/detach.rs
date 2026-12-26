@@ -155,8 +155,20 @@ impl Kept {
             more: Condvar::new(),
         });
         sweep();
-        lock(&KEPT).insert(job, k.clone());
+        let earlier = lock(&KEPT).insert(job, k.clone());
+        // The client sent the job again as this one started: it gave this one's session up.
+        if let Some(e) = earlier.filter(|e| e.client == client) {
+            e.cancel();
+        }
         k
+    }
+
+    /// Take it out of the kept jobs, unless a later job of its id is there.
+    fn forget(&self) {
+        let mut kept = lock(&KEPT);
+        if (kept.get(&self.job)).is_some_and(|k| std::ptr::eq(Arc::as_ptr(k), self)) {
+            kept.remove(&self.job);
+        }
     }
 
     /// The job `job` of `client`, if it is kept.
@@ -223,7 +235,7 @@ impl Kept {
         drop(i);
         self.more.notify_all();
         if ended {
-            lock(&KEPT).remove(&self.job);
+            self.forget();
         }
     }
 
@@ -275,7 +287,7 @@ impl Kept {
         let over = i.over;
         drop(i);
         if over {
-            lock(&KEPT).remove(&self.job);
+            self.forget();
         }
     }
 
@@ -530,6 +542,22 @@ mod tests {
         assert!(Kept::find(&[3; 16], &[1; 16]).is_none());
     }
 
+    /// A job sent again while its first session was just starting it: the first ends, and its
+    /// end leaves the second one kept.
+    #[test]
+    fn a_job_sent_again_replaces_the_first() {
+        let first = Kept::register([11; 16], [1; 16], DETACH_GRACE);
+        let second = Kept::register([11; 16], [1; 16], DETACH_GRACE);
+        assert!(first.abandoned());
+        assert!(!second.abandoned());
+        first.ended();
+        let found = Kept::find(&[11; 16], &[1; 16]).expect("the second stays");
+        assert!(Arc::ptr_eq(&found, &second));
+        second.finish();
+        second.ended();
+        assert!(Kept::find(&[11; 16], &[1; 16]).is_none());
+    }
+
     fn part() -> PeerReply {
         PeerReply::RmetaMore {
             enc: crate::remote::proto::Enc::Raw,
@@ -702,13 +730,16 @@ mod tests {
     /// at a sweep then with no other job starting; one served after it ended goes at once.
     #[test]
     fn ended_jobs_go_after_their_grace() {
-        let k = Kept::register([5; 16], [1; 16], DETACH_GRACE);
+        let k = Kept::register([12; 16], [1; 16], DETACH_GRACE);
         k.ended();
         sweep();
-        assert!(Kept::find(&[5; 16], &[1; 16]).is_some(), "within the grace");
+        assert!(
+            Kept::find(&[12; 16], &[1; 16]).is_some(),
+            "within the grace"
+        );
         lock(&k.inner).grace = Duration::ZERO;
         sweep();
-        assert!(Kept::find(&[5; 16], &[1; 16]).is_none());
+        assert!(Kept::find(&[12; 16], &[1; 16]).is_none());
         let k = Kept::register([6; 16], [1; 16], DETACH_GRACE);
         k.ended();
         k.finish();

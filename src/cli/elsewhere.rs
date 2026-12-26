@@ -433,6 +433,7 @@ impl Job {
             roots.push((mirrored(r)?, r.display().to_string()));
         }
         let (args, back) = self.args_there(target)?;
+        let (toolchain, commit) = self.toolchain().unzip();
         let cfg = crate::config::Config::load_or_last_good(&crate::config::paths()).0;
         let allow = crate::remote::job_client::env_allow(&cfg);
         let mut env: Vec<(String, String)> = (std::env::vars_os())
@@ -450,7 +451,8 @@ impl Job {
                 cwd: mirrored(&self.dir)?,
                 args,
                 env,
-                toolchain: self.toolchain(),
+                toolchain,
+                commit: commit.unwrap_or_default(),
                 target: target.to_string(),
                 target_dir: target_dir.display().to_string(),
                 back,
@@ -460,14 +462,17 @@ impl Job {
         })
     }
 
-    /// The rustup toolchain cargo uses here, and its components.
-    fn toolchain(&self) -> Option<(String, Option<Vec<String>>)> {
+    /// The rustup toolchain cargo uses here and its components, and the commit of its rustc.
+    #[allow(clippy::type_complexity)]
+    fn toolchain(&self) -> Option<((String, Option<Vec<String>>), String)> {
         let (toolchain, p) = self.rustup_toolchain()?;
         let release = crate::toolchain::field(&p.vv, "release:")?;
-        Some((
+        let named = (
             crate::setup::want_for(&toolchain, &release),
             crate::setup::wanted_components(&p.sysroot),
-        ))
+        );
+        let commit = crate::toolchain::field(&p.vv, "commit-hash:");
+        Some((named, commit.unwrap_or_default()))
     }
 
     /// The toolchain cargo uses here, if it is rustup's: its name, and what its rustc says.

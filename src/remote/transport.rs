@@ -33,7 +33,7 @@ use crate::remote::xfer::{Frame, Incoming, Want};
 use crate::store::Store;
 use crate::sys::net::UnixStream;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, SocketAddrV6, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -610,8 +610,9 @@ fn tcp_refused_again(
 
 /// Try `t` until `deadline` as `me` for `intent`, wanting member `want` (a name: each VPN
 /// address it resolves to that is not in `skip`), unless `attempts` ends first. Failed
-/// addresses are noted in `shared`. An address that refuses is tried again while another
-/// attempt may still prove the member ([`tcp_refused_again`]).
+/// addresses are noted in `shared`. Each of a name's addresses has its share of the time to
+/// connect, and the first that refuses goes after the others. The last one, if it refuses, is
+/// tried again while another attempt may still prove the member ([`tcp_refused_again`]).
 #[allow(clippy::too_many_arguments)]
 fn attempt(
     t: &Target,
@@ -630,21 +631,37 @@ fn attempt(
     let (addrs, via): (Vec<SocketAddr>, Option<u32>) = match t {
         Target::Addr(a) => (vec![*a], None),
         Target::Via(a, i) => (vec![*a], Some(*i)),
-        Target::Name(n, p) => match (n.as_str(), *p).to_socket_addrs() {
-            Ok(found) => (name_targets(found, skip), None),
+        Target::Name(n, p) => match resolve(n, *p) {
+            Ok(found) => (name_targets(found.into_iter(), skip), None),
             Err(e) => return Tried::Failed(format!("{t}: {e}")),
         },
     };
     let mut last = format!("{t}: no address");
     let mut refused = None;
-    for a in addrs {
+    let mut addrs = VecDeque::from(addrs);
+    let mut later = None;
+    while let Some(a) = addrs.pop_front().or_else(|| later.take()) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || attempts.over() {
             break;
         }
         // Only the member's answer refuses: a TCP connection or interface binding this machine
         // was not allowed to make is a failed address.
-        let tcp = tcp_refused_again(a, via, deadline, attempts, &mut live);
+        let others = addrs.len() + usize::from(later.is_some());
+        let tcp = if others == 0 {
+            tcp_refused_again(a, via, deadline, attempts, &mut live)
+        } else {
+            let share = left / (others as u32 + 1);
+            tcp_to(a, via, share, &|| attempts.over())
+        };
+        if others > 0
+            && let Err(e) = &tcp
+            && e.kind() == io::ErrorKind::ConnectionRefused
+        {
+            last = format!("{a}: {e}");
+            later.get_or_insert(a);
+            continue;
+        }
         let cable = tcp.as_ref().map_or(0, |(_, c)| *c);
         let tls = tcp.and_then(|(tcp, _)| {
             let held = attempts.hold(&tcp).ok_or_else(over)?;
@@ -668,6 +685,19 @@ fn attempt(
     }
     refused.map_or(Tried::Failed(last), Tried::Refused)
 }
+
+/// The addresses the system resolves `name` to, at `port`.
+fn resolve(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some((_, to)) = (NAMED_HERE.lock().unwrap().iter()).find(|(n, _)| n == name) {
+        return Ok(to.clone());
+    }
+    Ok((name, port).to_socket_addrs()?.collect())
+}
+
+/// Names that resolve to these addresses (tests).
+#[cfg(test)]
+static NAMED_HERE: Mutex<Vec<(String, Vec<SocketAddr>)>> = Mutex::new(Vec::new());
 
 /// An attempt cut short: its dial is over.
 fn over() -> io::Error {
@@ -3691,6 +3721,38 @@ mod tests {
         );
         let took = began.elapsed();
         assert!(took < Duration::from_secs(15), "{took:?}");
+    }
+
+    /// A name that resolves to addresses where nothing listens and to the member's: the member
+    /// is proved at its own while another attempt of the dial still waits for an answer.
+    #[cfg(all(unix, feature = "test-hooks"))]
+    #[test]
+    fn a_names_address_that_refuses_holds_up_none_of_its_others() {
+        let member = Identity::generate();
+        let run = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let there = l.local_addr().unwrap();
+        serve_as(member.clone(), l, run.clone());
+        let name = "refuses-first.example.ts.net";
+        (NAMED_HERE.lock().unwrap()).push((name.into(), vec![refusing(), refusing(), there]));
+        let shared = Shared {
+            inner: Mutex::new(Inner::new()),
+            cv: Condvar::new(),
+        };
+        // This attempt and one that never ends.
+        let attempts = Attempts::of(2);
+        let tried = attempt(
+            &Target::Name(name.into(), there.port()),
+            &Identity::generate(),
+            tls::Intent::Peer,
+            Instant::now() + Duration::from_secs(20),
+            &member.public(),
+            &[],
+            &shared,
+            &attempts,
+        );
+        run.store(false, Ordering::Relaxed);
+        assert!(matches!(tried, Tried::Proved(_, at, _) if at == there));
     }
 
     /// A machine of another farm at an address the member had once refuses every connection:

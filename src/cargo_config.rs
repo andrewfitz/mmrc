@@ -717,6 +717,7 @@ fn edited(
     edits: &[&Edit],
 ) -> io::Result<Option<toml_edit::DocumentMut>> {
     let mut changed = false;
+    let mut files = Vec::new();
     for e in edits {
         let (key, to) = match e {
             Edit::Present => continue,
@@ -734,7 +735,7 @@ fn edited(
                 to,
                 ..
             } => {
-                replace(file, text)?;
+                files.push((file, text));
                 if from.as_ref() == Some(to) {
                     continue;
                 }
@@ -743,6 +744,10 @@ fn edited(
         };
         set(&mut doc, key, typed(key, to)?)?;
         changed = true;
+    }
+    // Once every edit can be made: a refused one leaves no file behind.
+    for (file, text) in files {
+        replace(file, text)?;
     }
     Ok(changed.then_some(doc))
 }
@@ -846,13 +851,14 @@ pub fn configured_rustdoc(cargo_home: &Path) -> Option<PathBuf> {
 // ---- Per invocation: the runner and rustdoc as `--config` ----
 
 /// The config files cargo reads in `cwd`, highest precedence first: the one of `.cargo/` in
-/// `cwd` and each ancestor ([`config_file_in`]), then `<cargo_home>`'s (each file once).
+/// `cwd` and each ancestor ([`config_file_in`]), then `<cargo_home>`'s (each file once), which
+/// cargo takes relative to `cwd`.
 pub fn config_chain(cwd: &Path, cargo_home: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     let dirs = cwd
         .ancestors()
         .map(|d| d.join(".cargo"))
-        .chain([cargo_home.to_path_buf()]);
+        .chain([cwd.join(cargo_home)]);
     for f in dirs.filter_map(|d| config_file_in(&d)) {
         if !v.contains(&f) {
             v.push(f);
@@ -1075,14 +1081,60 @@ pub(crate) fn with_includes(file: &Path) -> Vec<(PathBuf, toml_edit::DocumentMut
     out
 }
 
-/// Whether `doc` sets a runner for any target (`target.<triple>` or `target.'cfg(..)'`).
+/// Whether `doc` sets a runner for this machine's own target: `target.<host>`, or a
+/// `target.'cfg(..)'` that may hold here ([`may_hold_here`]), which [`runner_key`] would beat.
 fn sets_runner(doc: &toml_edit::DocumentMut) -> bool {
+    let host = crate::remote::server::host_triple();
+    let here = |name: &str| {
+        let cfg = name.trim().strip_prefix("cfg(");
+        match cfg.and_then(|c| c.strip_suffix(')')) {
+            Some(cfg) => may_hold_here(cfg),
+            None => name == host,
+        }
+    };
     doc.get("target")
         .and_then(toml_edit::Item::as_table_like)
         .is_some_and(|t| {
-            t.iter()
-                .any(|(_, v)| v.as_table_like().is_some_and(|t| t.get("runner").is_some()))
+            t.iter().any(|(name, v)| {
+                v.as_table_like().is_some_and(|t| t.get("runner").is_some()) && here(name)
+            })
         })
+}
+
+/// Whether the `cfg(..)` expression `e` may hold for this machine's own target: always, unless
+/// it names only what is known without asking rustc (the system and the processor) and is false.
+fn may_hold_here(e: &str) -> bool {
+    use std::env::consts::{ARCH, FAMILY, OS};
+    const KNOWN: &[&str] = &[
+        "all",
+        "any",
+        "not",
+        "unix",
+        "windows",
+        "target_family",
+        "target_os",
+        "target_arch",
+        "target_pointer_width",
+        "target_endian",
+    ];
+    // Every second part is in quotes.
+    let known = (e.split('"').step_by(2))
+        .flat_map(|p| p.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+        .all(|w| w.is_empty() || KNOWN.contains(&w));
+    let endian = if cfg!(target_endian = "big") {
+        "big"
+    } else {
+        "little"
+    };
+    let cfgs = [
+        FAMILY.to_string(),
+        format!("target_family=\"{FAMILY}\""),
+        format!("target_os=\"{OS}\""),
+        format!("target_arch=\"{ARCH}\""),
+        format!("target_pointer_width=\"{}\"", usize::BITS),
+        format!("target_endian=\"{endian}\""),
+    ];
+    !known || cfg_holds(e, &cfgs) != Some(false)
 }
 
 /// What `cargo <args>` run in `cwd` is configured with, highest precedence first: its
@@ -1399,10 +1451,8 @@ pub fn invocation(
             from: from.clone(),
         };
     }
-    let runner_var = env.iter().find_map(|(k, _)| {
-        let k = k.to_str()?;
-        (k.starts_with("CARGO_TARGET_") && k.ends_with("_RUNNER")).then(|| Source::Env(k.into()))
-    });
+    let own = target_var(&crate::remote::server::host_triple(), "RUNNER");
+    let runner_var = var(&own).map(|_| Source::Env(own));
     let runner = runner_var.or_else(|| {
         docs.iter()
             .find(|(_, d)| sets_runner(d))
@@ -2037,6 +2087,19 @@ mod tests {
         std::fs::write(d.path().join("config.toml"), "[build]\njobs = 9\n").unwrap();
         let rec = d.path().join(RECORD_FILE);
         assert_eq!(migrate_jobs(d.path(), &rec, Path::new(JF)).unwrap(), None);
+    }
+
+    /// A config whose `include` can't be set (a table) is refused with no include file made.
+    #[test]
+    fn a_refused_include_leaves_no_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "[include]\nx = 1\n").unwrap();
+        let include = include_plan(&p, Path::new(JF)).unwrap();
+        assert!(matches!(include, Edit::Include { .. }), "{include:?}");
+        assert!(apply(&p, &[&include]).is_err());
+        assert!(!include_file(&p).exists());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     /// The `build.jobs` setup wrote, as its record says, is taken out so the jobs file's
@@ -2824,25 +2887,21 @@ mod tests {
         ));
         std::fs::remove_file(&pc).unwrap();
         // The environment and --config.
-        let e = env(&[
-            ("CARGO_HOME", h),
-            ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", "r"),
-            ("RUSTDOC", "/d"),
-        ]);
+        let host = crate::remote::server::host_triple();
+        let own = target_var(&host, "RUNNER");
+        let e = env(&[("CARGO_HOME", h), (&own, "r"), ("RUSTDOC", "/d")]);
         assert_eq!(
             invocation(&[], &sub, &e),
             admit(
-                Some(Source::Env(
-                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".into()
-                )),
+                Some(Source::Env(own.clone())),
                 Some(Source::Env("RUSTDOC".into())),
                 true
             )
         );
-        let arg = "target.x.runner=[\"r\"]";
+        let arg = format!("target.{host}.runner=[\"r\"]");
         assert_eq!(
-            invocation(&os(&["test", "--config", arg]), &sub, &env(&base)),
-            admit(Some(Source::Arg(arg.into())), None, true)
+            invocation(&os(&["test", "--config", &arg]), &sub, &env(&base)),
+            admit(Some(Source::Arg(arg)), None, true)
         );
         let arg = "build.rustc-wrapper=\"sccache\"";
         assert!(matches!(
@@ -2854,6 +2913,56 @@ mod tests {
             invocation(&os(&["run", "--", "--config", arg]), &sub, &env(&base)),
             admit(None, None, true)
         );
+    }
+
+    /// A runner set for another target only leaves the tests that run here to mmrc's; one that
+    /// is, or may be, this machine's own target's is kept.
+    // The temp dir is in the home dir on Windows, whose config cargo reads there too.
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_for_another_target_is_not_this_machines() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("cargo-home");
+        let dot = d.path().join("proj/.cargo");
+        std::fs::create_dir_all(&dot).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let home = ("CARGO_HOME", home.to_str().unwrap());
+        let file = dot.join("config.toml");
+        let runner =
+            |vars: &[(&str, &str)]| match invocation(&[], dot.parent().unwrap(), &env(vars)) {
+                Invocation::Admit { runner, .. } => runner,
+                other => panic!("{other:?}"),
+            };
+        for (target, kept) in [
+            ("wasm32-unknown-unknown", false),
+            (
+                "cfg(all(target_arch = \"arm\", target_os = \"none\"))",
+                false,
+            ),
+            ("cfg(not(any(unix, windows)))", false),
+            ("cfg(not(target_arch = \"wasm32\"))", true),
+            // Only rustc knows these.
+            ("cfg(all(unix, target_feature = \"crt-static\"))", true),
+            ("cfg(target_env = \"another\")", true),
+        ] {
+            std::fs::write(&file, format!("[target.'{target}']\nrunner = \"r\"\n")).unwrap();
+            let want = kept.then(|| Source::File(file.clone()));
+            assert_eq!(runner(&[home]), want, "{target}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        let other = ("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "r");
+        assert_eq!(runner(&[home, other]), None);
+    }
+
+    /// A relative `CARGO_HOME` is relative to the dir cargo runs in (`-C dir`), not to mmrc's.
+    #[test]
+    fn a_relative_cargo_home_is_read_where_cargo_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("proj/home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        let chain = config_chain(&d.path().join("proj"), Path::new("home"));
+        assert_eq!(chain.last(), Some(&home.join("config.toml")));
     }
 
     #[test]

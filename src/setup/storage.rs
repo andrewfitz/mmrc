@@ -112,10 +112,14 @@ impl Setup {
         let Some(cfg) = self.loaded_config() else {
             return;
         };
-        let pending = match storage::pending(&self.paths.dir) {
+        let mut pending = match storage::pending(&self.paths.dir) {
             Ok(p) => p,
             Err(e) => return self.refuse(LOCAL, &format!("storage: {e}")),
         };
+        // A setup that ended between recording a move and naming its folder in the config leaves
+        // the places in force recorded: nothing of theirs is to be moved.
+        let now = places(&cfg);
+        pending.retain(|p| moves(p, &now));
         let home = crate::fsutil::home_dir();
         let typed = match self.args.storage.clone() {
             Some(d) => Some(d),

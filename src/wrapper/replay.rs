@@ -156,7 +156,11 @@ fn fingerprints(out: &Path, package: &str) -> std::io::Result<Vec<PathBuf>> {
         };
         dirs.extend(
             rd.flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .filter(|e| {
+                    // The hash after it holds no `-`; another package's longer name does.
+                    (e.file_name().to_string_lossy().strip_prefix(&prefix))
+                        .is_some_and(|hash| !hash.contains('-'))
+                })
                 .map(|e| e.path()),
         );
     }
@@ -235,8 +239,11 @@ mod tests {
             t.join(".fingerprint/my-pkg-0123/output-lib-my_pkg"),
             t.join("build/my-pkg/4567/fingerprint/output-lib-my_pkg"),
         ];
-        let other = t.join(".fingerprint/other-0123/output-lib-other");
-        for f in files.iter().chain([&other]) {
+        let others = [
+            t.join(".fingerprint/other-0123/output-lib-other"),
+            t.join(".fingerprint/my-pkg-two-0123/output-lib-my_pkg_two"),
+        ];
+        for f in files.iter().chain(&others) {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, kept).unwrap();
         }
@@ -261,7 +268,9 @@ mod tests {
             assert_eq!(v, serde_json::json!({ "artifact": "" }));
             assert_eq!(lines[1..], kept.lines().collect::<Vec<_>>()[1..]);
         }
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), kept);
+        for f in &others {
+            assert_eq!(std::fs::read_to_string(f).unwrap(), kept);
+        }
         let left = std::fs::read_dir(state.join(NOTICES_DIR).join(STORED_DIR)).unwrap();
         assert_eq!(left.count(), 0, "nothing left to do");
     }

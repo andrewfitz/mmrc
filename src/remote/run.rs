@@ -363,7 +363,10 @@ impl Relabel {
         }
         // A root inside another goes first.
         pairs.sort_by_key(|(at, _)| std::cmp::Reverse(at.len()));
-        let json = |s: &str| s.replace('\\', "\\\\").into_bytes();
+        let json = |s: &str| {
+            let s = serde_json::Value::from(s).to_string();
+            s.as_bytes()[1..s.len() - 1].to_vec()
+        };
         Relabel {
             in_json: pairs.iter().map(|(a, t)| (json(a), json(t))).collect(),
             pairs: (pairs.into_iter())
@@ -652,7 +655,13 @@ fn environment(
         set(&mut env, k, &v.to_string_lossy());
     }
     if let Some((want, components)) = &spec.toolchain {
-        toolchain(state, want, components.as_deref(), &spec.target)?;
+        toolchain(
+            state,
+            want,
+            components.as_deref(),
+            &spec.commit,
+            &spec.target,
+        )?;
         set(&mut env, "RUSTUP_TOOLCHAIN", want);
     }
     let args: Vec<OsString> = spec.args.iter().map(Into::into).collect();
@@ -692,11 +701,29 @@ fn subcommand_program(state: &State, e: &crate::extras::Extra) -> Result<(), Str
         .map_err(|why| format!("{me} has no {}, and {why}", e.name))
 }
 
-/// Have rustup toolchain `want` here with `components` and the std for `target`.
+/// Whether toolchain `want` of machine `me`, whose rustc is of commit `theirs`, is the client's,
+/// of commit `ours`; `Err` says how to make it so. One that names no commit counts as the same.
+fn same_commit(me: &str, want: &str, theirs: &str, ours: &str) -> Result<(), String> {
+    let known = |c: &str| crate::toolchain::is_commit_hash(c);
+    if theirs == ours || !known(theirs) || !known(ours) {
+        return Ok(());
+    }
+    let short = |c: &str| c[..c.len().min(9)].to_string();
+    Err(format!(
+        "rust {want} on {me} is another one ({}, here {}): `rustup update {want}` on both, or \
+         name one by its date (`nightly-2026-01-01`) in rust-toolchain.toml",
+        short(theirs),
+        short(ours)
+    ))
+}
+
+/// Have rustup toolchain `want`, whose rustc is of `commit`, here with `components` and the std
+/// for `target`.
 fn toolchain(
     state: &State,
     want: &str,
     components: Option<&[String]>,
+    commit: &str,
     target: &str,
 ) -> Result<(), String> {
     use crate::toolchain::ToolchainOrigin::Rustup;
@@ -708,14 +735,17 @@ fn toolchain(
             };
             let it = toolchain == want || toolchain == full;
             let dir = rustc.parent()?.parent()?.to_path_buf();
-            it.then_some(dir)
+            it.then_some((dir, info.id.commit))
         })
     };
-    let has_std = |s: &Path| s.join("lib/rustlib").join(target).join("lib").is_dir();
-    if sysroot().is_some_and(|s| has_std(&s)) {
-        return Ok(());
-    }
     let me = state.membership.name();
+    let has_std = |s: &Path| s.join("lib/rustlib").join(target).join("lib").is_dir();
+    if let Some((dir, theirs)) = sysroot() {
+        same_commit(me, want, &theirs, commit)?;
+        if has_std(&dir) {
+            return Ok(());
+        }
+    }
     if !state.cfg().accept_toolchain_installs() {
         return Err(format!(
             "{me} lacks rust {want} for {target} and installs none for other machines: \
@@ -726,7 +756,11 @@ fn toolchain(
     if sysroot().is_none() {
         crate::setup::install_toolchain_here(me, want, components)?;
     }
-    if !sysroot().is_some_and(|s| has_std(&s)) {
+    let Some((dir, theirs)) = sysroot() else {
+        return crate::setup::add_target_here(me, want, target);
+    };
+    same_commit(me, want, &theirs, commit)?;
+    if !has_std(&dir) {
         crate::setup::add_target_here(me, want, target)?;
     }
     Ok(())
@@ -1408,6 +1442,17 @@ mod tests {
         assert_eq!(r.push(b"name? "), b"name? ");
     }
 
+    /// `nightly` of another day is another toolchain; one that says no commit passes.
+    #[test]
+    fn a_toolchain_of_the_same_name_is_told_apart() {
+        let same = |theirs, ours| same_commit("b", "nightly", theirs, ours);
+        assert_eq!(same("0a1b2c3d4e5f", "0a1b2c3d4e5f"), Ok(()));
+        assert_eq!(same("", "0a1b2c3d4e5f"), Ok(()));
+        assert_eq!(same("0a1b2c3d4e5f", "unknown"), Ok(()));
+        let why = same("0a1b2c3d4e5f", "ffff2c3d4e5f").unwrap_err();
+        assert!(why.contains("0a1b2c3d4, here ffff2c3d4"), "{why}");
+    }
+
     /// A path of a Windows client goes into a line of JSON as JSON writes it, and into any
     /// other line as it is.
     #[test]
@@ -1422,6 +1467,16 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(v["file"], format!("{theirs}/a.rs"));
         assert_eq!(text, format!("at {theirs}/a.rs\n"));
+
+        // Also a name JSON must escape, on either side.
+        let theirs = "/w/a\"b\tc";
+        let roots = [("w/a\"b\tc".to_string(), theirs.to_string())];
+        let mut r = Relabel::new(Path::new("/m/t"), &roots);
+        let line = serde_json::json!({ "file": "/m/t/w/a\"b\tc/a.rs" }).to_string();
+        let mut out = r.push(line.as_bytes());
+        out.extend(r.end());
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["file"], format!("{theirs}/a.rs"));
     }
 
     /// A program names its directory as the system does, without the links that lead to it.
@@ -1663,6 +1718,7 @@ mod tests {
             args: vec![],
             env: vec![],
             toolchain: None,
+            commit: String::new(),
             target: "t".into(),
             target_dir: "/p/target".into(),
             back: Back::Nothing,

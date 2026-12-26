@@ -380,10 +380,7 @@ pub fn tool_name(name: &str) -> &str {
     if !cfg!(windows) {
         return name;
     }
-    (name
-        .strip_suffix(".cmd")
-        .or_else(|| name.strip_suffix(".bat")))
-    .unwrap_or_else(|| without_exe(name))
+    without_ext(name, &[".exe", ".cmd", ".bat"])
 }
 
 /// Whether `path` is a local socket (followed through a symlink on Unix). Windows: an AF_UNIX
@@ -1335,8 +1332,15 @@ pub fn program_name(argv0: &std::ffi::OsStr) -> Option<&str> {
 
 /// File name `name` without its `.exe`, in any case, unless that is all of it.
 fn without_exe(name: &str) -> &str {
+    without_ext(name, &[".exe"])
+}
+
+/// File name `name` without the one of `exts` (four bytes each) it ends in, in any case, unless
+/// that is all of it.
+fn without_ext<'a>(name: &'a str, exts: &[&str]) -> &'a str {
+    let is_one = |ext: &str| exts.iter().any(|e| ext.eq_ignore_ascii_case(e));
     match (name.len().checked_sub(4)).and_then(|n| name.split_at_checked(n)) {
-        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case(".exe") => stem,
+        Some((stem, ext)) if !stem.is_empty() && is_one(ext) => stem,
         _ => name,
     }
 }
@@ -1492,6 +1496,12 @@ mod tests {
         ] {
             assert_eq!(without_exe(name), stem);
         }
+        // A tool's scripts too, on Windows only.
+        for name in ["cc.cmd", "cc.CMD", "cc.Bat", "cc.EXE"] {
+            assert_eq!(without_ext(name, &[".exe", ".cmd", ".bat"]), "cc");
+            assert_eq!(tool_name(name), if cfg!(windows) { "cc" } else { name });
+        }
+        assert_eq!(without_exe("cc.cmd"), "cc.cmd");
     }
 
     /// Extents marked shared count nothing; the rest their length.

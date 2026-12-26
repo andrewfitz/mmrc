@@ -1647,6 +1647,13 @@ impl Handler<'_> {
         if !unit.args.links_executable() || crate::key::links_with_own_lld(&unit.args, &unit.tc) {
             return Ok(Route { wants, link: None });
         }
+        // Which files there have those names is no part of a link identity.
+        if crate::key::links_default_libs(&unit.args, &unit.env, &unit.tc, &st.link) {
+            return Err(kept(
+                "links here",
+                "it names a library that only the linker's own folders hold",
+            ));
+        }
         st.opts.hooks.count("link_identity");
         let link = crate::remote::platform::unit_link_identity(
             crate::remote::platform::current(),
@@ -3016,10 +3023,8 @@ impl Handler<'_> {
             looked: began,
             broke: false,
             not_worth: false,
-            unsettled: peer.lost_lately()
-                || job_client::hides_macros(&unit.args)
-                    && !(self.admit.class.as_ref())
-                        .is_some_and(|c| st.class_notes.hint(c).is_some()),
+            unsettled: job_client::hides_macros(&unit.args)
+                && !(self.admit.class.as_ref()).is_some_and(|c| st.class_notes.hint(c).is_some()),
             bound: kept_off || st.opts.hooks.always_send(),
             here: self
                 .expected()
@@ -3211,8 +3216,10 @@ impl Handler<'_> {
                 _
             )
         );
-        if lost {
-            peer.lost_job();
+        match &result {
+            RemoteResult::Failed(FallbackReason::Connect, _) => peer.no_job_session(),
+            _ if lost => peer.lost_job(),
+            _ => {}
         }
         let waits = matches!(result, RemoteResult::Busy) || (lost && retry.lost < LOST_MAX);
         if kept_off && nothing_out && local_slot.is_none() && waits {
@@ -4033,8 +4040,7 @@ struct RemoteLead<'h> {
     /// Given up while it sent: it is done sooner here ([`RemoteLead::worth_going_on`]).
     not_worth: bool,
     /// Its rmeta waits for the rest: a macro hidden from the peer may yet belie one streamed
-    /// early ([`job_client::hides_macros`]), and no compile of its class showed otherwise; or
-    /// the peer lost a job lately ([`PeerHandle::lost_lately`]).
+    /// early ([`job_client::hides_macros`]), and no compile of its class showed otherwise.
     unsettled: bool,
     /// It compiles there however long sending it takes.
     bound: bool,
@@ -4264,8 +4270,9 @@ impl RemoteSink for RemoteLead<'_> {
                 path.display()
             )));
         }
-        // It comes with the outputs.
-        if self.unsettled {
+        // It comes with the outputs: also when the peer went silent, or lost a job, while this
+        // one ran.
+        if self.unsettled || self.peer.lost_lately() {
             return Ok(());
         }
         ingest::write_atomic(path, data, 0o644)?;

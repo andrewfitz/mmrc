@@ -33,9 +33,11 @@ pub(super) const OPEN_EVERY: Duration = Duration::from_secs(2);
 pub(super) const CLOSED_EVERY: Duration = Duration::from_secs(15);
 /// How long the notice of a command's result stays.
 const NOTICE_FOR: Duration = Duration::from_secs(60);
-/// On Linux, how long after its about-to-show the menu counts as open, unless clicked before.
+/// On Linux, how long after its about-to-show the menu counts as open, unless clicked before:
+/// longer than anyone reads it. Nothing says that it closed, and a panel may ask only once, as
+/// it starts, so it does not count as open for good.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) const OPEN_HOLD: Duration = Duration::from_secs(30);
+pub(super) const OPEN_HOLD: Duration = Duration::from_secs(300);
 
 /// Run the tray icon until it is quit. `lock` (the menu bar item's single-instance lock) is
 /// held meanwhile, and the process id is in [`crate::service::MENUBAR_PID`].

@@ -343,8 +343,11 @@ pub fn install(exe: &Path) -> anyhow::Result<()> {
         // second daemon ends at the first one's lock.
         if !answers(&paths) {
             schtasks(&["/Run", "/TN", TASK])?;
-            wait_answering(&paths.socket, super::SETTLE);
             println!("mmrc: started the {TASK} task: no daemon answered");
+            // Registered all the same: it starts at the next logon.
+            if let Err(e) = wait_answering(&paths.socket, super::SETTLE) {
+                println!("mmrc: warning: {e:#}");
+            }
         }
         std::fs::write(paths.dir.join(super::STAMP), super::binary_stamp(exe))?;
         println!(
@@ -379,8 +382,15 @@ pub fn install(exe: &Path) -> anyhow::Result<()> {
         let (_, def) = files.last().expect("the task definition");
         register(TASK, def, &service_file())?;
         schtasks(&["/Run", "/TN", TASK])?;
-        wait_answering(&paths.socket, super::SETTLE);
-        println!("mmrc: registered and started the {TASK} task (Task Scheduler, at logon)");
+        match wait_answering(&paths.socket, super::SETTLE) {
+            Ok(()) => {
+                println!("mmrc: registered and started the {TASK} task (Task Scheduler, at logon)")
+            }
+            // Not run without a desktop session (over ssh), say: it starts at the next logon.
+            Err(e) => println!(
+                "mmrc: warning: registered the {TASK} task (Task Scheduler, at logon), but {e:#}"
+            ),
+        }
         anyhow::Ok(())
     })();
     if let Err(e) = loaded {
@@ -418,13 +428,16 @@ fn stop_daemon(paths: &config::Paths) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Wait (up to `limit`) until a daemon answers on `socket`: the task's process starts it, then
-/// exits.
-fn wait_answering(socket: &Path, limit: std::time::Duration) {
+/// Wait until a daemon answers on `socket`: the task's process starts it, then exits. An error
+/// if none did within `limit`.
+fn wait_answering(socket: &Path, limit: std::time::Duration) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    while started.elapsed() < limit {
-        if crate::cli::control(socket, crate::protocol::Control::Status).is_ok() {
-            return;
+    loop {
+        let Err(e) = crate::cli::control(socket, crate::protocol::Control::Status) else {
+            return Ok(());
+        };
+        if started.elapsed() >= limit {
+            anyhow::bail!("no daemon answered within {} s: {e}", limit.as_secs());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -486,8 +499,7 @@ pub fn restart() -> anyhow::Result<()> {
     stop_daemon(&paths)?;
     let _ = schtasks(&["/End", "/TN", TASK]);
     schtasks(&["/Run", "/TN", TASK])?;
-    wait_answering(&paths.socket, super::SETTLE);
-    Ok(())
+    wait_answering(&paths.socket, super::SETTLE)
 }
 
 /// The dir of the copies the daemon runs from: `<state dir>\bin`.
@@ -704,6 +716,19 @@ pub fn fake_schtasks(args: &[String]) -> Option<Result<Vec<String>, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wait for the task's daemon ends with an error when none came up.
+    #[test]
+    fn a_daemon_that_never_answers_is_an_error() {
+        use crate::protocol::{ControlReply, ServerMsg};
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("d.sock");
+        let e = wait_answering(&sock, std::time::Duration::from_millis(200)).unwrap_err();
+        assert!(e.to_string().contains("no daemon answered"), "{e}");
+        let ok = ServerMsg::Control(ControlReply::Done);
+        crate::cli::fake::daemon(&sock, Some(ok));
+        wait_answering(&sock, std::time::Duration::from_secs(60)).unwrap();
+    }
 
     #[test]
     fn quoting_round_trips() {

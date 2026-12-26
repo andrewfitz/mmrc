@@ -402,7 +402,15 @@ pub fn render_ending(n: &Notice, end: Ending) -> Option<String> {
             tail(why)
         ),
     };
-    Some(format!("mmrc: {}: {body}", tail(&n.krate)))
+    Some(one_line(&format!("mmrc: {}: {body}", tail(&n.krate))))
+}
+
+/// `s` as one line safe for a terminal: control characters (a path or a machine's name may hold
+/// a newline or an escape sequence) become `?`.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// One line (no newline): starts `mmrc: `, names the crate and the wait, carries the
@@ -678,7 +686,7 @@ pub fn render(n: &Notice) -> String {
             format!("waited {w} s for {machines} (placement rule)")
         }
     };
-    format!("mmrc: {}: {body}", tail(&n.krate))
+    one_line(&format!("mmrc: {}: {body}", tail(&n.krate)))
 }
 
 /// `bytes` in GiB with one decimal (`12.0 GiB`).
@@ -1584,6 +1592,44 @@ mod tests {
         let b = missing.bounded();
         crate::protocol::write_frame(&mut Vec::new(), &b).unwrap();
         assert_eq!(render(&b), shown);
+    }
+
+    /// A path or a machine's name with an escape sequence or a newline in it neither reaches the
+    /// terminal as one nor makes a second line.
+    #[test]
+    fn a_notice_is_one_line_without_control_characters() {
+        let bad = "a\u{1b}[2J\r\nb\u{9b}c";
+        let states = [
+            WaitState::Following {
+                leader_dir: bad.into(),
+                leader_peer: Some(bad.into()),
+                leader_cpu_secs: 1,
+                no_progress_secs: None,
+                demoted_in_secs: None,
+            },
+            WaitState::Remote {
+                peer: bad.into(),
+                bytes_received: 0,
+            },
+            WaitState::PeerFlight { peer: bad.into() },
+        ];
+        let safe = |line: String| {
+            assert!(!line.contains(char::is_control), "{line:?}");
+            assert!(line.contains("a?[2J??b?c"), "{line:?}");
+        };
+        for s in states {
+            for closing in [false, true] {
+                safe(render(&n(s.clone(), 9, closing)));
+            }
+            if !matches!(s, WaitState::Following { .. }) {
+                safe(render_ending(&n(s, 9, false), Ending::RunsHere).unwrap());
+            }
+        }
+        let why = Notice {
+            krate: bad.into(),
+            ..n(WaitState::Predecessor, 9, false)
+        };
+        safe(render_ending(&why, Ending::Silent).unwrap());
     }
 
     /// A notice's strings are bounded before it travels; paths keep their tail.

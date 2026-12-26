@@ -256,6 +256,23 @@ mod tests {
         assert!(c.ended(1, &time).is_empty(), "no longer followed");
     }
 
+    /// b feeds a and c, and c feeds a too: b's tail goes the longer way, over c, whichever unit
+    /// the walk starts from (the maps' order differs from run to run).
+    #[test]
+    fn a_tail_goes_the_longer_of_two_ways_to_one_unit() {
+        for _ in 0..50 {
+            let c = Critical::default();
+            let now = Instant::now();
+            c.seen(1, id("b"), class("b"), vec![], None, now);
+            c.seen(1, id("c"), class("c"), vec![id("b")], None, now);
+            c.seen(1, id("a"), class("a"), vec![id("b"), id("c")], None, now);
+            let t: HashMap<String, Duration> = (c.ended(1, &|_| Some(s(1))).into_iter())
+                .map(|(k, d)| (k.krate, d))
+                .collect();
+            assert_eq!((t["a"], t["c"], t["b"]), (s(1), s(2), s(3)));
+        }
+    }
+
     /// A unit's slack is the longest pending tail less its own; a done unit no longer counts.
     #[test]
     fn slack_is_the_longest_pending_tail_less_the_units() {

@@ -699,10 +699,12 @@ impl Daemon {
             {
                 tracing::warn!("writing {}: {e}", file.display());
             }
-            // Without the lock again, another daemon came up meanwhile and keeps the farm's files.
+            // Without the lock again, another daemon came up meanwhile and keeps the farm's files
+            // and the socket path.
             #[cfg(windows)]
             if let Some(f) = lock {
                 if !lock_exclusive(&f).unwrap_or(false) {
+                    st.handoff.set_superseded();
                     return Err(e);
                 }
                 st.handoff.set_lock(Some(f));
@@ -746,8 +748,9 @@ impl Daemon {
     }
 
     /// Drain, accepting already stopped: new connections go to the next daemon
-    /// (an owned socket path is removed, so wrappers retry until the next daemon binds it; an
-    /// activated socket queues them in the service manager's backlog). `drain.until` tells
+    /// (an owned socket path is removed, so wrappers retry until the next daemon binds it,
+    /// unless that daemon has bound it already ([`crate::daemon::handoff::Handoff::superseded`]);
+    /// an activated socket queues them in the service manager's backlog). `drain.until` tells
     /// wrappers how long to wait for that daemon. Queued requests, and followers that have
     /// relayed nothing, get `GiveUp(Restarting)` and resubmit to it. Then wait until no
     /// request connection remains, or `drain_max`.
@@ -756,7 +759,7 @@ impl Daemon {
         // Another daemon may run on this state dir now: it does the janitor's work.
         st.stores.stop_janitor();
         st.saved.save();
-        if owns_socket(st.started_by.get().copied()) {
+        if owns_socket(st.started_by.get().copied()) && !st.handoff.superseded() {
             let _ = std::fs::remove_file(&st.paths.socket);
         }
         drop(listener);
@@ -2298,8 +2301,8 @@ impl ScanPace {
 /// and units saved (and with `remove_socket` the socket path removed), on a thread of their
 /// own given [`EXIT_SAVE_MAX`]; then the process exits whether they are done or not.
 fn exit_now(state: &Arc<State>, save: bool, remove_socket: bool) -> ! {
-    // After a handoff the socket is the successor's.
-    let remove_socket = remove_socket && !state.handoff.handing();
+    // After a handoff the socket is the successor's, or that of the daemon that came up instead.
+    let remove_socket = remove_socket && !state.handoff.handing() && !state.handoff.superseded();
     let st = state.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -3567,6 +3570,25 @@ mod tests {
             "the connection was closed, not outlived"
         );
         drop(held);
+    }
+
+    /// A daemon that drains because its handoff failed leaves the socket path alone once
+    /// another daemon has it, and removes it otherwise.
+    #[test]
+    fn a_drain_leaves_another_daemons_socket() {
+        for superseded in [false, true] {
+            let td = tempfile::tempdir().unwrap();
+            let p = paths(td.path());
+            let (_lock, listener) = bind_single(&p, false).unwrap().unwrap();
+            let d = Daemon::new(&p, Config::default(), Options::for_paths(&p));
+            if superseded {
+                d.state().handoff.set_superseded();
+            }
+            std::fs::remove_file(&p.socket).unwrap();
+            let _other = UnixListener::bind(&p.socket).unwrap();
+            d.drain(listener);
+            assert_eq!(UnixStream::connect(&p.socket).is_ok(), superseded);
+        }
     }
 
     /// A connection no thread can serve reads as our hello's acceptance and then

@@ -298,15 +298,41 @@ mod macos {
 
 #[cfg(windows)]
 fn query(_local: Option<IpAddr>, peer: Option<SocketAddr>) -> Option<bool> {
+    static ASKING: LazyLock<Arc<()>> = LazyLock::new(Arc::default);
     let peer = peer?;
-    std::thread::Builder::new()
-        .name("mmrc-netcost".into())
-        .spawn(move || crate::sys::windows::connection_cost(peer))
-        .ok()?
-        .join()
-        .ok()
+    let ask = move || crate::sys::windows::connection_cost(peer);
+    answer_within(&ASKING, Duration::from_secs(2), ask)
         .flatten()
         .map(windows_cost_metered)
+}
+
+/// Most questions [`answer_within`] has under way.
+#[cfg(any(windows, test))]
+const ASKING_MAX: usize = 8;
+
+/// What `ask` gives on a thread of its own, if it does within `limit`. A question that takes
+/// longer goes on by itself: `asking` counts those under way, and with [`ASKING_MAX`] of them
+/// nothing is asked.
+#[cfg(any(windows, test))]
+fn answer_within<T: Send + 'static>(
+    asking: &Arc<()>,
+    limit: Duration,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let mine = asking.clone();
+    if Arc::strong_count(asking) > ASKING_MAX + 1 {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("mmrc-netcost".into())
+        .spawn(move || {
+            let answer = ask();
+            drop(mine);
+            let _ = tx.send(answer);
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok()
 }
 
 #[cfg(test)]
@@ -352,6 +378,30 @@ mod tests {
             }
         });
         assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    /// A system that never answers holds up no session, and gets no thread per question.
+    #[test]
+    fn a_question_without_an_answer_is_given_up() {
+        let asking = Arc::new(());
+        let soon = Duration::from_millis(1);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(answer_within(&asking, hour, || 7), Some(7));
+        let mut hung = Vec::new();
+        for _ in 0..ASKING_MAX {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            hung.push(go);
+            assert_eq!(answer_within(&asking, soon, move || wait.recv()), None);
+        }
+        assert_eq!(answer_within(&asking, hour, || 7), None, "not asked");
+        assert_eq!(Arc::strong_count(&asking), ASKING_MAX + 1);
+        drop(hung);
+        let until = Instant::now() + Duration::from_secs(60);
+        while Arc::strong_count(&asking) > 1 {
+            assert!(Instant::now() < until, "a question goes on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(answer_within(&asking, hour, || 7), Some(7));
     }
 
     #[test]

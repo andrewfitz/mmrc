@@ -275,6 +275,25 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
     }
 
+    /// [`super::super::output_or_kill`] returns at its limit though a process the child
+    /// started, which outlives it, holds its output open.
+    #[test]
+    fn output_or_kill_ends_at_its_limit() {
+        let spec = Spec {
+            program: "cmd.exe".into(),
+            args: ["/c", "start", "/b", "ping", "-n", "60", "127.0.0.1"]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
+            env: std::env::vars_os().collect(),
+            cwd: None,
+        };
+        let started = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(3);
+        let out = super::super::output_or_kill(&spec, Io::Null, limit).unwrap();
+        assert!(out.is_none(), "{out:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(45));
+    }
+
     #[test]
     fn missing_program_is_an_error() {
         let spec = Spec {

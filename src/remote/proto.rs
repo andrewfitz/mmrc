@@ -316,6 +316,9 @@ pub struct RunSpec {
     pub env: Vec<(String, String)>,
     /// The rustup toolchain (without its host) and its components the client builds with.
     pub toolchain: Option<(String, Option<Vec<String>>)>,
+    /// The commit that toolchain's rustc was built from (`rustc -vV`), empty if it says none:
+    /// `nightly` names another one on every machine.
+    pub commit: String,
     /// The target it builds for.
     pub target: String,
     /// The client's target dir, as it writes it: cargo's messages name the files built there.

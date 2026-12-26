@@ -191,6 +191,9 @@ pub struct Handoff {
     counted: Mutex<Option<BTreeMap<String, u64>>>,
     /// Its successor accepts: it only drains.
     handed: AtomicBool,
+    /// No successor came up, and another daemon took `daemon.lock` meanwhile (Windows, where
+    /// the lock is let go for the successor): the socket path is that daemon's.
+    superseded: AtomicBool,
     /// Its locked `daemon.lock`, if it holds one (handed to the successor).
     lock: Mutex<Option<File>>,
     /// Its predecessor, while that drains.
@@ -230,6 +233,17 @@ impl Handoff {
         let _g = lock(&self.stop);
         self.handing.store(false, Ordering::Relaxed);
         *lock(&self.counted) = None;
+    }
+
+    /// Another daemon holds `daemon.lock` in this one's place.
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_superseded(&self) {
+        self.superseded.store(true, Ordering::Relaxed);
+    }
+
+    /// The socket path is another daemon's: this one leaves it.
+    pub(crate) fn superseded(&self) -> bool {
+        self.superseded.load(Ordering::Relaxed)
     }
 
     /// A stop was asked of this daemon: remembered, and sent on to its successor if it has

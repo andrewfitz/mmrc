@@ -1270,6 +1270,13 @@ impl<'s> Incoming<'s> {
                 hex(&digest)
             )));
         }
+        // Such frames could follow one another without end.
+        if !last && plain_len(enc, &data) == 0 {
+            return Err(invalid(format!(
+                "blob {} came as an empty frame that does not end it",
+                hex(&digest)
+            )));
+        }
         let against = match enc {
             Enc::Ref { base, .. } | Enc::Delta { base, .. } => Some(base),
             _ => None,
@@ -1381,6 +1388,9 @@ impl<'s> Incoming<'s> {
     ) -> io::Result<Vec<Digest>> {
         if self.cur.is_some() || self.dropping.is_some() {
             return Err(invalid("a batch of blobs inside a blob".into()));
+        }
+        if items.is_empty() {
+            return Err(invalid("a batch of no blobs".into()));
         }
         let wants = self
             .list
@@ -1725,6 +1735,54 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// A frame that moves nothing on is refused, also while its blob is being dropped: a peer
+    /// sending them would hold the transfer for good. An empty blob is one empty frame, its last.
+    #[test]
+    fn a_frame_that_brings_nothing_is_refused() {
+        let (_td, s) = store();
+        let want = |b: &[u8]| Want {
+            digest: digest(b),
+            size: b.len() as u64,
+            from: 0,
+        };
+        let part = |w: Want, enc, last| Frame::Blob {
+            digest: w.digest,
+            offset: 0,
+            enc,
+            data: vec![],
+            last,
+        };
+        let refused = |inc: &mut Incoming, f: Frame| {
+            let e = inc.take(f).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        };
+        let w = want(b"aaaa");
+        let mut inc = Incoming::new(&s, vec![w]);
+        let batch = Frame::Blobs {
+            enc: Enc::Raw,
+            items: vec![],
+            data: vec![],
+        };
+        refused(&mut inc, batch);
+        refused(&mut inc, part(w, Enc::Raw, false));
+
+        let of_base = |len| Enc::Ref {
+            base: [9; 32],
+            at: 0,
+            len,
+        };
+        let mut inc = Incoming::new(&s, vec![w]).against(HashSet::new());
+        assert!(inc.take(part(w, of_base(4), false)).unwrap().is_empty());
+        assert_eq!(inc.dropped, [w.digest]);
+        refused(&mut inc, part(w, of_base(0), false));
+
+        let none = want(b"");
+        let mut inc = Incoming::new(&s, vec![none]);
+        let got = inc.take(part(none, Enc::Raw, true)).unwrap();
+        assert_eq!(got, [none.digest]);
+        assert!(inc.done());
     }
 
     #[test]

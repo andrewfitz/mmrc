@@ -285,8 +285,15 @@ impl Membership {
         };
         let local_file = dir.join(LOCAL_FILE);
         let local = match read_json::<Local>(&local_file) {
+            // Saving it here would drop what this mmrc does not know of it.
+            Ok(Some(l)) if l.format > FORMAT => return Err(newer_format(&local_file, l.format)),
             Ok(l) => l.unwrap_or_default(),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                if let Ok(Some(f)) = read_json::<Format>(&local_file)
+                    && f.format > FORMAT
+                {
+                    return Err(newer_format(&local_file, f.format));
+                }
                 set_aside(
                     &local_file,
                     &e,
@@ -1247,6 +1254,30 @@ mod tests {
             std::fs::write(&p, cut).unwrap();
             Membership::open(td.path(), Some("a")).unwrap();
             assert_eq!(std::fs::read(td.path().join(aside)).unwrap(), cut);
+        }
+    }
+
+    /// What a newer mmrc keeps about the other members is not saved over without the parts
+    /// this one does not know, whether or not the rest of it parses here.
+    #[test]
+    fn a_newer_local_file_stays_as_it_is() {
+        let td = tempfile::tempdir().unwrap();
+        drop(Membership::open(td.path(), Some("a")).unwrap());
+        let p = td.path().join(LOCAL_FILE);
+        for newer in [
+            "{\"format\": 2, \"disabled\": [], \"later\": {\"a\": 1}}",
+            "{\"format\": 2, \"disabled\": {\"a\": \"why\"}}",
+        ] {
+            std::fs::write(&p, newer).unwrap();
+            let e = Membership::open(td.path(), Some("a")).unwrap_err();
+            assert!(e.to_string().contains(LOCAL_FILE), "{e}");
+            assert!(e.to_string().contains("format 2"), "{e}");
+            let alone = Membership::open_or_alone(td.path(), None);
+            assert!(alone.unsaved().is_some());
+            alone.set_local(|l| {
+                l.disabled.insert("b".into());
+            });
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), newer);
         }
     }
 

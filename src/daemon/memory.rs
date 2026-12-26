@@ -778,7 +778,8 @@ fn cgroup_levels(cgroups: &str, mountinfo: &str) -> Vec<CgroupLevel> {
         let (Some(root), Some(point), Some(fs)) = (pre.get(3), pre.get(4), post.first()) else {
             continue;
         };
-        let mount = (root.to_string(), PathBuf::from(point));
+        let path = crate::storage::unescape_mount;
+        let mount = (path(root), path(point));
         match *fs {
             "cgroup2" if v2.is_none() => v2 = Some(mount),
             "cgroup"
@@ -1312,6 +1313,18 @@ pub(crate) mod tests {
                 v1_mounts
             )),
             [("/sys/fs/cgroup/memory".to_string(), false)]
+        );
+        // The mount table writes a space and a backslash (systemd's unit names) as octal.
+        assert_eq!(
+            dirs(cgroup_levels(
+                "0::/system.slice/my\\x2dci.service/run\n",
+                "24 30 0:22 /system.slice/my\\134x2dci.service /run/my\\040box/cgroup rw - \
+                 cgroup2 cgroup2 rw\n"
+            )),
+            [
+                ("/run/my box/cgroup/run".to_string(), true),
+                ("/run/my box/cgroup".to_string(), true),
+            ]
         );
         assert!(cgroup_levels("", "").is_empty());
         assert!(cgroup_levels("0::/x\n", "30 1 8:1 / / rw - ext4 /dev/sda1 rw\n").is_empty());

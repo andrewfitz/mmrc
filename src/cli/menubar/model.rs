@@ -834,8 +834,23 @@ impl Item {
             Item::Command(c) => format!("{:?}", c.command),
             Item::Submenu(s) => match &s.row {
                 Some(r) => format!("{:?} {}", r.kind, r.id),
-                None => s.title.clone(),
+                // Every new network has the same title: which one is in its commands.
+                None => match s.items.iter().find_map(Item::network) {
+                    Some(id) => format!("{} {id}", s.title),
+                    None => s.title.clone(),
+                },
             },
+        }
+    }
+
+    /// The network the command marks, if it is one that does.
+    fn network(&self) -> Option<&str> {
+        match self {
+            Item::Command(Cmd {
+                command: Command::Network { id, .. },
+                ..
+            }) => Some(id),
+            _ => None,
         }
     }
 
@@ -909,36 +924,48 @@ impl Content {
     /// pointer. A build that compiles nothing now says so; from the next look on, a build that
     /// came meanwhile takes its row.
     pub fn while_open(&self, shown: &Content) -> Content {
-        let mut used = vec![false; self.items.len()];
-        let mut take = |fits: &dyn Fn(&Item) -> bool| {
-            let at = (0..self.items.len()).find(|&i| !used[i] && fits(&self.items[i]))?;
-            used[at] = true;
-            Some(self.items[at].clone())
-        };
-        let mut items: Vec<Option<Item>> = (shown.items.iter())
-            .map(|old| {
-                let (shape, about) = (old.shape(), old.about());
-                take(&|i| i.about() == about && i.shape() == shape)
-            })
-            .collect();
-        for (new, old) in items.iter_mut().zip(&shown.items) {
-            if new.is_none() && old.is_build(true) {
-                let shape = old.shape();
-                *new = take(&|i| i.is_build(false) && i.shape() == shape);
-            }
-        }
         Content {
             glyph: self.glyph,
             tooltip: self.tooltip.clone(),
-            items: (items.into_iter().zip(&shown.items))
-                .map(|(new, old)| match new {
-                    Some(new) => new,
-                    None if old.is_build(false) => old.over(),
-                    None => old.clone(),
-                })
-                .collect(),
+            items: in_place(&self.items, &shown.items),
         }
     }
+}
+
+/// `fresh` in the places of `shown` ([`Content::while_open`]).
+fn in_place(fresh: &[Item], shown: &[Item]) -> Vec<Item> {
+    let mut used = vec![false; fresh.len()];
+    let mut take = |fits: &dyn Fn(&Item) -> bool| {
+        let at = (0..fresh.len()).find(|&i| !used[i] && fits(&fresh[i]))?;
+        used[at] = true;
+        Some(fresh[at].clone())
+    };
+    let mut items: Vec<Option<Item>> = (shown.iter())
+        .map(|old| {
+            let (shape, about) = (old.shape(), old.about());
+            let mut new = take(&|i| i.about() == about && i.shape() == shape);
+            // The builds of a submenu keep their places in it too.
+            if let (Some(Item::Submenu(new)), Item::Submenu(old)) = (&mut new, old)
+                && old.items.iter().any(|i| i.is_build(false))
+            {
+                new.items = in_place(&new.items, &old.items);
+            }
+            new
+        })
+        .collect();
+    for (new, old) in items.iter_mut().zip(shown) {
+        if new.is_none() && old.is_build(true) {
+            let shape = old.shape();
+            *new = take(&|i| i.is_build(false) && i.shape() == shape);
+        }
+    }
+    (items.into_iter().zip(shown))
+        .map(|(new, old)| match new {
+            Some(new) => new,
+            None if old.is_build(false) => old.over(),
+            None => old.clone(),
+        })
+        .collect()
 }
 
 /// What this machine is called in the menu.
@@ -2205,7 +2232,13 @@ fn build(b: &BuildStatus, name: &str, st: &Status, local: &Local) -> Sub {
     sub.tooltip = Some(path);
     sub.row = Some(Row {
         kind: Kind::Build,
-        id: format!("{} {}", b.target_dir.display(), b.command),
+        // Checkouts may share a target dir, one building after the other.
+        id: format!(
+            "{} {} {}",
+            b.target_dir.display(),
+            b.dir.display(),
+            b.command
+        ),
         note,
         graphic: (b.percent.filter(|_| stuck.is_none())).map(|p| Graphic::meter(p.into(), 0, 100)),
         value,
@@ -4554,6 +4587,106 @@ mod tests {
         );
         assert_eq!(titles(&later.while_open(&open))[0], "new 23%");
         assert_eq!(rows(&later, Kind::Build).len(), 3, "once it is closed");
+    }
+
+    /// An open menu never puts one entry in the place of another that reads the same: a build
+    /// of another checkout in the same target dir, or another new network. The builds under
+    /// More Builds keep their places too.
+    #[test]
+    fn an_open_menu_tells_apart_entries_that_read_the_same() {
+        let first_dirs = |c: &Content| -> Vec<Option<PathBuf>> {
+            (rows(c, Kind::Build).iter())
+                .flat_map(|s| &s.items)
+                .filter_map(|i| match i {
+                    Item::Command(c) => match &c.command {
+                        Command::Place(l) => match l.as_slice() {
+                            [PlacementControl::First { dir, .. }] => Some(dir.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let of = |dirs: &[&str]| {
+            changed("farm", |st, _| {
+                let one = st.builds[0].clone();
+                st.builds = (dirs.iter())
+                    .map(|d| {
+                        let mut b = one.clone();
+                        b.dir = (*d).into();
+                        b
+                    })
+                    .collect();
+            })
+        };
+        let shown = of(&["/work/a", "/work/b"]);
+        assert_eq!(
+            first_dirs(&shown),
+            [Some("/work/a".into()), Some("/work/b".into())]
+        );
+        let open = of(&["/work/b"]).while_open(&shown);
+        assert_eq!(first_dirs(&open), first_dirs(&shown));
+
+        let networks = |c: &Content| -> Vec<String> {
+            (c.flat().into_iter())
+                .filter_map(|i| match i {
+                    Item::Command(c) => match &c.command {
+                        Command::Network { id, private: true } => Some(id.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let of = |ids: &[&str]| {
+            changed("solo", |st, _| {
+                st.farm_notes = (ids.iter())
+                    .map(|id| FarmNote::NewNetwork {
+                        id: (*id).into(),
+                        label: "a network".into(),
+                        machines: 2,
+                    })
+                    .collect();
+            })
+        };
+        let shown = of(&["n1", "n2"]);
+        assert_eq!(networks(&shown), ["n1", "n2"]);
+        assert_eq!(networks(&of(&["n2"]).while_open(&shown)), ["n1", "n2"]);
+
+        let many = |dirs: &[usize]| {
+            changed("farm", |st, _| {
+                let one = st.builds[0].clone();
+                st.builds = (dirs.iter())
+                    .map(|d| {
+                        let mut b = one.clone();
+                        b.dir = format!("/work/{d}").into();
+                        b
+                    })
+                    .collect();
+            })
+        };
+        let more = |c: &Content| -> Vec<String> {
+            let more = c.items.iter().find_map(|i| match i {
+                Item::Submenu(s) if s.title.ends_with("More Builds") => Some(s),
+                _ => None,
+            });
+            (more.unwrap().items.iter())
+                .filter_map(|i| match i {
+                    Item::Submenu(s) => Some(s.title.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let n = BUILDS_SHOWN + 3;
+        let mut order: Vec<usize> = (0..n).collect();
+        let shown = many(&order);
+        assert_eq!(more(&shown).len(), 3);
+        order[BUILDS_SHOWN..].reverse();
+        let later = many(&order);
+        assert_ne!(more(&later), more(&shown));
+        assert_eq!(more(&later.while_open(&shown)), more(&shown));
     }
 
     /// Drawings read as characters where the menu has only text, whatever the figures.

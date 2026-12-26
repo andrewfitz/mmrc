@@ -1368,8 +1368,17 @@ fn login_vars(g: &Gathered) -> Vec<(String, String)> {
     .collect()
 }
 
-/// The login shell did not end within [`login_shell_limit`]: it is not run again.
-static LOGIN_SHELL_HANGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the login shell last did not end within [`login_shell_limit`].
+static LOGIN_SHELL_HUNG: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How long a login shell that did not end is not run again: setup asks it once, and a daemon,
+/// which runs for weeks, has its `PATH` again once what held it up is over.
+const HUNG_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Whether the login shell, which last did not end at `hung`, is not run at `now`.
+fn left_alone(hung: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    hung.is_some_and(|t| now.saturating_duration_since(t) < HUNG_FOR)
+}
 
 /// What the login shell said (its `PATH`, `RUSTUP_HOME` and `HOMEBREW_PREFIX`), kept by
 /// [`gather`] while a setup changes nothing: a profile can take seconds, and a setup gathers
@@ -1419,8 +1428,9 @@ fn gather(m: Machine, probe: Probe) -> Result<Gathered, String> {
         words.extend([path.as_str(), rustup_home, prefix]);
         return Ok(parse_gathered(&m.capture(&words, what)?));
     }
-    use std::sync::atomic::Ordering::Relaxed;
-    if !LOGIN_SHELL_HANGS.load(Relaxed) {
+    let hung = || LOGIN_SHELL_HUNG.lock().unwrap_or_else(|p| p.into_inner());
+    let last = *hung();
+    if !left_alone(last, std::time::Instant::now()) {
         let limit = login_shell_limit();
         match spawn::session_output_within(&m.spec(&words("run"))?, limit) {
             Ok(out) if out.status.success() => {
@@ -1439,7 +1449,7 @@ fn gather(m: Machine, probe: Probe) -> Result<Gathered, String> {
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
             Err(e) => return Err(format!("{what} on {}: {e}", m.name())),
         }
-        LOGIN_SHELL_HANGS.store(true, Relaxed);
+        *hung() = Some(std::time::Instant::now());
         let named = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
         println!(
             "mmrc: your login shell ({}) did not end within {} s (its profile waits for \
@@ -5319,6 +5329,15 @@ mod tests {
             .into_iter()
             .find(|p| p.is_file());
         assert_eq!(g.facts.login_rustc, system, "{g:?}");
+    }
+
+    /// A login shell that did not end is run again after a while, not at once.
+    #[test]
+    fn a_hung_login_shell_is_run_again_later() {
+        let hung = std::time::Instant::now();
+        assert!(!left_alone(None, hung));
+        assert!(left_alone(Some(hung), hung + HUNG_FOR / 2));
+        assert!(!left_alone(Some(hung), hung + HUNG_FOR));
     }
 
     /// Homebrew's rustup: `rustup` alone is linked into the prefix's `bin`, next to Homebrew

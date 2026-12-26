@@ -3636,6 +3636,43 @@ fn setup_storage_finishes_an_interrupted_move() {
     assert!(c.join("mmrc/store/blobs/cd").exists());
 }
 
+/// A setup that recorded a move but could not name the new folder in the config leaves the
+/// storage in force as it is: the next one has nothing to move, and moves it when told where.
+#[test]
+fn setup_storage_ignores_a_move_that_never_began() {
+    let w = World::new(LocalRustc::Rustup);
+    w.local.install_rustup(&w.home());
+    let (a, b) = (w.t().join("a"), w.t().join("b"));
+    for d in [&a, &b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let o = w.setup(&["--yes", "--storage", &a.display().to_string()], "");
+    assert_eq!(o.status.code(), Some(0), "{}", shown(&o));
+    let a_rf = a.join("mmrc");
+    std::fs::create_dir_all(a_rf.join("store/blobs")).unwrap();
+    std::fs::write(a_rf.join("store/blobs/ab"), "blob").unwrap();
+    std::fs::write(
+        w.t().join("state/storage-move.toml"),
+        format!(
+            "[[from]]\nstore = {}\npools = {}\nscratch = {}\nfolder = {}\n",
+            tq(a_rf.join("store").display()),
+            tq(a_rf.join("pools").display()),
+            tq(a_rf.join("scratch").display()),
+            tq(a_rf.display())
+        ),
+    )
+    .unwrap();
+    let o = w.setup(&["--yes"], "");
+    assert_eq!(o.status.code(), Some(0), "{}", shown(&o));
+    let out = text(&o.stdout);
+    assert!(!out.contains("moving storage"), "{}", shown(&o));
+    assert!(a_rf.join("store/blobs/ab").exists(), "{}", shown(&o));
+    let o = w.setup(&["--yes", "--storage", &b.display().to_string()], "");
+    assert_eq!(o.status.code(), Some(0), "{}", shown(&o));
+    assert!(b.join("mmrc/store/blobs/ab").exists(), "{}", shown(&o));
+    assert!(!w.t().join("state/storage-move.toml").exists());
+}
+
 /// A dry run of `--storage X --build-dir` plans the build dir on X
 /// instead of refusing it; a `build.build-dir` in `$CARGO_HOME/config.toml` itself, which
 /// wins over the include, is said as a to-do.

@@ -16,7 +16,7 @@ use crate::envutil;
 use crate::key::Roots;
 use crate::protocol::{ScriptCounts, ScriptRun, ServerMsg};
 use crate::scripts::{self, Meta, Place};
-use crate::search_dirs::Kind;
+use crate::search_dirs::{Kind, Walked};
 use crate::store::{Entry, Occurrence, OutputRef, PendingGuard, Store};
 use crate::sys::fs::PermissionsExt;
 use std::collections::HashMap;
@@ -75,12 +75,13 @@ fn keyed<'a>(st: &State, r: &'a ScriptRun, ran: bool) -> Option<Run<'a>> {
     })
 }
 
-/// How long what a search dir holds is remembered for the next lookups: a build starts many
-/// scripts at once, and all of a package manager's headers take a while to look at.
+/// How long what a large search dir holds is remembered for the next lookups, while no dir in it
+/// changes: a build starts many scripts at once, and all of a package manager's headers take a
+/// while to look at.
 const SEARCHED_FOR: Duration = Duration::from_secs(1);
 
-/// The search dirs looked at lately: what each held, and when.
-type Searched = HashMap<(Kind, PathBuf), (Instant, String)>;
+/// The large search dirs looked at lately: what each held, when, and the dirs in it.
+type Searched = HashMap<(Kind, PathBuf), (Instant, String, Arc<Walked>)>;
 
 fn searched() -> MutexGuard<'static, Option<Searched>> {
     static SEARCHED: Mutex<Option<Searched>> = Mutex::new(None);
@@ -98,17 +99,20 @@ fn search_dirs(st: &State, r: &ScriptRun, ran: bool) -> io::Result<Vec<(String, 
         let name = format!("search dir {i} {:?}", at.0);
         let known = (searched().as_ref())
             .and_then(|m| m.get(&at))
-            .filter(|(when, _)| !ran && when.elapsed() < SEARCHED_FOR)
-            .map(|(_, id)| id.clone());
+            .filter(|(when, ..)| !ran && when.elapsed() < SEARCHED_FOR)
+            .map(|(_, id, walked)| (id.clone(), walked.clone()));
         let id = match known {
-            Some(id) => id,
-            None => {
+            Some((id, walked)) if crate::search_dirs::unchanged(&walked) => id,
+            _ => {
                 let when = Instant::now();
-                let id = crate::search_dirs::identity(at.0, &at.1, &st.hc)?;
+                let (id, walked) = crate::search_dirs::identity(at.0, &at.1, &st.hc)?;
                 let mut g = searched();
                 let map = g.get_or_insert_default();
-                map.retain(|_, (when, _)| when.elapsed() < SEARCHED_FOR);
-                map.insert(at, (when, id.clone()));
+                map.retain(|_, (when, ..)| when.elapsed() < SEARCHED_FOR);
+                match walked {
+                    Some(w) => map.insert(at, (when, id.clone(), Arc::new(w))),
+                    None => map.remove(&at),
+                };
                 id
             }
         };
@@ -937,6 +941,35 @@ mod tests {
         let paths = crate::test_util::state_paths(dir);
         let opts = crate::daemon::server::Options::for_paths(&paths);
         State::new(&paths, crate::config::Config::default(), opts)
+    }
+
+    /// A lookup right after another sees a header that changed in between, in a small dir
+    /// (written in place, too) and in a large one.
+    #[test]
+    fn a_header_changed_since_the_last_lookup_counts() {
+        let td = tempfile::tempdir().unwrap();
+        let st = state(td.path());
+        let inc = td.path().join("inc");
+        std::fs::create_dir_all(inc.join("sub")).unwrap();
+        let r = ScriptRun {
+            script: String::new(),
+            cwd: td.path().to_str().unwrap().into(),
+            env: vec![("CPATH".into(), inc.to_str().unwrap().into())],
+        };
+        let look = || search_dirs(&st, &r, false).unwrap();
+        let header = inc.join("sub/z.h");
+        std::fs::write(&header, "1").unwrap();
+        let one = look();
+        std::fs::write(&header, "22").unwrap();
+        assert_ne!(look(), one, "small");
+        for i in 0..600 {
+            std::fs::write(inc.join(format!("{i}.h")), "x").unwrap();
+        }
+        let many = look();
+        assert_eq!(look(), many);
+        std::fs::write(inc.join("new"), "333").unwrap();
+        std::fs::rename(inc.join("new"), &header).unwrap();
+        assert_ne!(look(), many, "large");
     }
 
     /// A run in an `OUT_DIR` below `dir`, with a store there.
