@@ -89,6 +89,7 @@ struct Inner {
     build_time: Option<u64>,
     pause_crate: Option<String>,
     always_send: bool,
+    always_offloads: bool,
     speculate_any: bool,
     shared_codegen: bool,
     no_ahead: bool,
@@ -202,6 +203,14 @@ impl Hooks {
     pub fn always_send(&self) -> bool {
         #[cfg(feature = "test-hooks")]
         return self.lock().always_send;
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
+    /// Whether a cargo command goes to an idle machine though no compile waits here.
+    pub fn always_offloads(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.lock().always_offloads;
         #[cfg(not(feature = "test-hooks"))]
         false
     }
@@ -578,6 +587,7 @@ impl Hooks {
     /// - `MMRC_TEST_PEER_PROTOCOL`: the peer protocol claimed in hello replies;
     /// - `MMRC_TEST_PAUSE_CRATE`: requests for this crate hang in their handler;
     /// - `MMRC_TEST_ALWAYS_SEND`: [`Hooks::always_send`] (not with `0`);
+    /// - `MMRC_TEST_ALWAYS_OFFLOAD`: [`Hooks::always_offloads`] (not with `0`);
     /// - `MMRC_TEST_PEER_OVERHEAD_MS`: [`Hooks::overhead_seed`];
     /// - `MMRC_TEST_SPECULATE_ANY`: [`Hooks::speculate_any`] (not with `0`);
     /// - `MMRC_TEST_SHARED_CODEGEN`: [`Hooks::shared_codegen`] (not with `0`);
@@ -644,6 +654,7 @@ impl Hooks {
             .and_then(|v| v.trim().parse().ok());
         h.lock().pause_crate = getenv("MMRC_TEST_PAUSE_CRATE");
         h.lock().always_send = getenv("MMRC_TEST_ALWAYS_SEND").is_some_and(|v| v != "0");
+        h.lock().always_offloads = getenv("MMRC_TEST_ALWAYS_OFFLOAD").is_some_and(|v| v != "0");
         h.lock().speculate_any = getenv("MMRC_TEST_SPECULATE_ANY").is_some_and(|v| v != "0");
         h.lock().shared_codegen = getenv("MMRC_TEST_SHARED_CODEGEN").is_some_and(|v| v != "0");
         h.lock().no_ahead = getenv("MMRC_TEST_NO_AHEAD").is_some_and(|v| v != "0");

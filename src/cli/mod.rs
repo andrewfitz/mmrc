@@ -66,6 +66,8 @@ pub const SUBCOMMANDS: &[&str] = &[
     // How workspace crates build.
     "incremental",
     "dev",
+    // Whole commands on idle machines.
+    "offload",
     "metrics",
     "help",
     "--help",
@@ -196,6 +198,17 @@ How workspace crates build (the user's call):
   mmrc dev off [--dir <path>]  as cargo asks (the default)
   mmrc dev default [--dir <path>|--all]  remove the choice
 
+Whole commands on idle machines (the user's call):
+  mmrc offload [--json]      which commands go to an idle machine while compiles wait for a
+                                 slot here, and why, and every choice
+  mmrc offload tests|checks|off [--dir <path>]  this machine's choice, or a directory's:
+                                 checks (the default) sends cargo check and clippy; tests sends
+                                 cargo test and nextest run too, for tests that need nothing of
+                                 this machine (a database, a device, files outside the
+                                 checkout); off keeps every command here. What fails there runs
+                                 here too
+  mmrc offload default [--dir <path>|--all]  remove the choice
+
 Changing this machine (the user's call):
   mmrc setup [--yes|--ask-each|--dry-run] [--storage <dir> [--build-dir]] [--join-token <token>]
                                  set up this machine: the service, cargo's config, the cargo
@@ -228,7 +241,8 @@ Environment: MMRC_DISABLE=1 (plain rustc: nothing cached or limited; the one way
 mmrc, never an empty RUSTC_WRAPPER or RUSTC), MMRC_NOTICES=0 (no `mmrc:` lines), MMRC_SEND_TO /
 MMRC_LOCAL_COMPILES (where this build compiles), MMRC_INCREMENTAL=cache-first|off (this build's
 mode for workspace crates), MMRC_DEV='fast [<setting>=<value>...]'|off (this build's
-`mmrc dev`), MMRC_INCREMENTAL_POPULATE=1 (cache-first: a crate's first miss is stored),
+`mmrc dev`), MMRC_OFFLOAD=tests|checks|off (this command's `mmrc offload`),
+MMRC_INCREMENTAL_POPULATE=1 (cache-first: a crate's first miss is stored),
 MMRC_METERED=auto|yes|no (whether links to peers cost money), MMRC_LOG (the daemon's log
 level), MMRC_DIR (state dir), MMRC_CONFIG, MMRC_SOCKET, MMRC_AUTOSTART=0 (a build never asks
 launchd, systemd or Task Scheduler for a daemon), MMRC_JOIN_TOKEN (the token `mmrc setup` joins
@@ -363,6 +377,7 @@ pub fn main(argv: Vec<OsString>) -> i32 {
         "install" => install::main(&rest),
         "incremental" => choice::main::<crate::incremental::Mode>(&rest, |c| c.incremental),
         "dev" => choice::main::<crate::dev::Mode>(&rest, |_| None),
+        "offload" => choice::main::<crate::offload::Mode>(&rest, |_| None),
         "help" | "--help" | "-h" => match rest.as_slice() {
             [] => {
                 print!("{USAGE}");
@@ -438,6 +453,7 @@ const HELPED: &[&str] = &[
     "priority",
     "incremental",
     "dev",
+    "offload",
     "install",
 ];
 
@@ -678,6 +694,7 @@ mod tests {
             "MMRC_LOCAL_COMPILES",
             "MMRC_INCREMENTAL",
             "MMRC_DEV",
+            "MMRC_OFFLOAD",
             "MMRC_LOG",
             "MMRC_DIR",
             "MMRC_CONFIG",

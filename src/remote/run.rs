@@ -34,8 +34,11 @@ pub const AWAY_ENV: &str = "MMRC_AWAY";
 /// How long a copy of a checkout stays unused.
 pub const KEEP: Duration = Duration::from_secs(14 * 24 * 3600);
 
+/// How long one does while the disk is short of space.
+pub const KEEP_SHORT: Duration = Duration::from_secs(12 * 3600);
+
 /// Copies of one checkout, for commands on different versions of it at once.
-const TREES: usize = 4;
+pub(crate) const TREES: usize = 4;
 
 /// How long a command is asked to end before it is made to.
 const END_GRACE: Duration = Duration::from_secs(5);
@@ -93,8 +96,13 @@ impl Tree {
 
     /// What it holds; `None` when that isn't known (a sync cut short).
     fn had(&self) -> Option<BTreeMap<String, Laid>> {
-        postcard::from_bytes(&std::fs::read(self.list()).ok()?).ok()
+        held(&self.list())
     }
+}
+
+/// What the copy with the list `list` holds.
+fn held(list: &Path) -> Option<BTreeMap<String, Laid>> {
+    postcard::from_bytes(&std::fs::read(list).ok()?).ok()
 }
 
 /// The files `spec` wants, by path. `Err` for a path or a link that leads out of the copy.
@@ -170,10 +178,93 @@ fn same(had: &BTreeMap<String, Laid>, wants: &BTreeMap<String, &RunFile>) -> boo
         })
 }
 
+/// How many files a copy with `had` lacks or has otherwise than `wants` says.
+fn apart(had: &BTreeMap<String, Laid>, wants: &BTreeMap<String, &RunFile>) -> usize {
+    let same = |(p, h): &(&String, &Laid)| {
+        (wants.get(*p)).is_some_and(|w| h.what == w.what && h.digest == w.digest)
+    };
+    had.len().max(wants.len()) - had.iter().filter(same).count()
+}
+
+/// The files in the copy at `root` that it did not get, with their times. What is built
+/// (`target`) is none of the checkout.
+fn others(root: &Path, had: &BTreeMap<String, Laid>) -> BTreeMap<String, Option<SystemTime>> {
+    let mut out = BTreeMap::new();
+    let mut dirs = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, at)) = dirs.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            let path = match at.is_empty() {
+                true => name.clone(),
+                false => format!("{at}/{name}"),
+            };
+            match e.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if name != "target" && name != ".git" {
+                        dirs.push((e.path(), path));
+                    }
+                }
+                Ok(_) if !had.contains_key(&path) => {
+                    out.insert(path, e.metadata().and_then(|m| m.modified()).ok());
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// A copy before a command runs in it, to tell what that changes.
+struct Before {
+    had: BTreeMap<String, Laid>,
+    others: BTreeMap<String, Option<SystemTime>>,
+}
+
+impl Before {
+    fn of(tree: &Tree) -> Before {
+        let had = tree.had().unwrap_or_default();
+        let others = others(&tree.files(), &had);
+        Before { had, others }
+    }
+
+    /// The files of the copy at `root` that are not as they were.
+    fn changed(&self, root: &Path) -> Vec<String> {
+        let gone = |p: &&String| root.join(p.as_str()).symlink_metadata().is_err();
+        let now = others(root, &self.had);
+        let mut out: Vec<String> = (self.had.iter())
+            .filter(|(p, h)| !untouched(&root.join(p.as_str()), h))
+            .map(|(p, _)| p.clone())
+            .chain(self.others.keys().filter(gone).cloned())
+            .chain(
+                (now.iter())
+                    .filter(|(p, t)| self.others.get(*p) != Some(t))
+                    .map(|(p, _)| p.clone()),
+            )
+            .collect();
+        out.sort();
+        out
+    }
+}
+
 /// A copy to run on, of those under `base`: one nobody uses (`true`), else one in use with
 /// exactly the files wanted, else (`None`) none yet.
 fn free_tree(base: &Path, wants: &BTreeMap<String, &RunFile>) -> io::Result<Option<(Tree, bool)>> {
-    for n in 0..TREES {
+    // The copy that differs least first: several branches may share them. One that is mostly
+    // something else is taken over only once there are no new ones.
+    let mut order: Vec<(u8, usize, usize)> = (0..TREES)
+        .map(|n| match held(&base.join(n.to_string()).join("files")) {
+            None => (1, 0, n),
+            Some(h) => {
+                let d = apart(&h, wants);
+                let other = d * 2 > h.len().max(wants.len());
+                (if other { 2 } else { 0 }, d, n)
+            }
+        })
+        .collect();
+    order.sort_unstable();
+    for (_, _, n) in order {
         let dir = base.join(n.to_string());
         crate::sys::fs::create_private(&dir)?;
         let lock = crate::pool::open_lock(&dir.join("lock"))?;
@@ -620,7 +711,8 @@ fn serve_on(
         spec.args.first().map_or("", |a| a),
         from.as_deref().unwrap_or("a member"),
     );
-    let done = command(state, conn, &spec, &root, &run);
+    let before = (spec.back == Back::Changed).then(|| Before::of(&tree));
+    let done = command(state, conn, &spec, &root, &run, before.as_ref());
     used();
     done
 }
@@ -773,6 +865,7 @@ fn command(
     spec: &RunSpec,
     root: &Path,
     run: &Spec,
+    before: Option<&Before>,
 ) -> anyhow::Result<()> {
     // This thread and its helpers send; the reader below receives.
     let mut incoming = conn.stream()?;
@@ -869,7 +962,7 @@ fn command(
             let labels = Relabel::new(root, &spec.roots);
             let send = |b| conn.send(&PeerReply::Stdout(b));
             match spec.back {
-                Back::Nothing => relay(out_from, labels, None, send),
+                Back::Nothing | Back::Changed => relay(out_from, labels, None, send),
                 Back::Built { json } => relay(out_from, labels, Some(&|l| line(l, json)), send),
             }
         });
@@ -898,6 +991,20 @@ fn command(
         let sent = (|| -> anyhow::Result<()> {
             let code = code_of(status?);
             conn.send(&PeerReply::Exit { code })?;
+            if let Some(b) = before {
+                let named = |path| RemoteOutput {
+                    path,
+                    digest: [0; 32],
+                    executable: false,
+                    size: 0,
+                    within: None,
+                };
+                let changed = b.changed(root).into_iter().map(named).collect();
+                conn.send(&PeerReply::Outputs(changed))?;
+                // Until it has read them.
+                while asks.recv().is_ok() {}
+                return Ok(());
+            }
             let found = if code == 0 {
                 std::mem::take(&mut *lock(files))
             } else {
@@ -1162,6 +1269,8 @@ pub enum RunEnd {
     NotStarted(String),
     /// It started, and the machine was lost: why.
     Lost(String),
+    /// It ran, and changed these files of the checkout there ([`Back::Changed`]).
+    Wrote(Vec<String>),
 }
 
 /// Run `r` on its machine, passing on to `conn` what it prints and from it what it reads.
@@ -1219,6 +1328,9 @@ pub(crate) fn ask(
             to_stdin.shutdown();
         });
         let (mut started, mut exit) = (false, None);
+        let mut wrote = Vec::new();
+        let copy = r.spec.roots.first().map_or("", |(c, _)| c);
+        let _runs = (r.spec.back == Back::Changed).then(|| state.offloaded.begin(&to, copy));
         let res = (|| -> io::Result<()> {
             s.send(&first)?;
             loop {
@@ -1246,6 +1358,16 @@ pub(crate) fn ask(
                     PeerReply::Stdout(b) => conn.send(&ServerMsg::Stdout(b))?,
                     PeerReply::Stderr(b) => conn.send(&ServerMsg::Stderr(b))?,
                     PeerReply::Exit { code } => exit = Some(exit_code(code)),
+                    PeerReply::Outputs(list) if r.spec.back == Back::Changed => {
+                        let inside = |p: &str| match p.strip_prefix(copy) {
+                            Some(rest) => rest.trim_start_matches('/').to_string(),
+                            None => p.to_string(),
+                        };
+                        wrote.extend(list.iter().map(|o| inside(&o.path)));
+                        let _g = lock(sending);
+                        let _ = s.send(&PeerMsg::Done);
+                        return Ok(());
+                    }
                     PeerReply::Outputs(list) => {
                         let wire = peer.wire(s.at(), 1);
                         let _g = lock(sending);
@@ -1261,6 +1383,7 @@ pub(crate) fn ask(
             }
         })();
         let end = match (exit, res) {
+            (Some(_), Ok(())) if !wrote.is_empty() => RunEnd::Wrote(wrote),
             (Some(code), Ok(())) => RunEnd::Exit(code),
             // It failed there: there is nothing to bring back.
             (Some(code), Err(_)) if code != 0 => RunEnd::Exit(code),
@@ -1657,6 +1780,16 @@ mod tests {
         let wants = BTreeMap::from([(b.path.clone(), &b)]);
         let (other, alone) = free_tree(&base, &wants).unwrap().unwrap();
         assert!(alone && other.dir != tree.dir);
+        // One that is mostly something else is left as it is while there are others.
+        drop(other);
+        let wants = ["x", "y", "z"].map(|p| (p.to_string(), &b)).into();
+        let (new, alone) = free_tree(&base, &wants).unwrap().unwrap();
+        lay(&new, &wants, &store).unwrap();
+        let first = new.dir.clone();
+        drop(new);
+        let wants = BTreeMap::from([(b.path.clone(), &b)]);
+        let (other, alone_too) = free_tree(&base, &wants).unwrap().unwrap();
+        assert!(alone && alone_too && other.dir != first && other.dir != tree.dir);
         // Unused for long, it goes; one in use stays.
         for t in [&tree, &other] {
             let used = File::create(t.dir.join("used")).unwrap();

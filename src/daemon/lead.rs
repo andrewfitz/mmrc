@@ -392,7 +392,7 @@ const CLASS_NOTES_CAP: usize = 10_000;
 pub const CLASS_NOTES_FILE: &str = "class-notes";
 const CLASS_NOTES_KIND: crate::daemon::keep::Kind = crate::daemon::keep::Kind {
     tag: 11,
-    format: 4,
+    format: 5,
     max_age: Duration::from_secs(365 * 86_400),
 };
 
@@ -420,7 +420,8 @@ pub struct ClassNotes {
 #[derive(Debug, Default)]
 struct ClassNotesInner {
     manifests: HashMap<UnitClass, crate::depinfo::DepInfo>,
-    unshipped: HashMap<UnitClass, (Option<crate::Digest>, SystemTime)>,
+    /// With how often it failed so.
+    unshipped: HashMap<UnitClass, (Option<crate::Digest>, SystemTime, u32)>,
     scratch_bound: HashMap<UnitClass, SystemTime>,
     /// Classes whose newest compile here named its own roots in an output, with when.
     bound_here: HashMap<UnitClass, SystemTime>,
@@ -430,8 +431,8 @@ struct ClassNotesInner {
     /// Pre-keys whose output here named its own roots, with when.
     bound_prekeys: HashMap<crate::Digest, SystemTime>,
     /// Classes a peer could not compile with this machine's own paths in their variables
-    /// ([`job_client::own_env`]), with when (not saved).
-    own_env_failed: HashMap<UnitClass, SystemTime>,
+    /// ([`job_client::own_env`]), with when (not saved). Of a build script, its pre-key alone.
+    own_env_failed: HashMap<(UnitClass, Option<crate::Digest>), SystemTime>,
     /// Jobs whose errors on a peer were taken as the result (not saved).
     errors_taken: HashSet<crate::Digest>,
 }
@@ -441,7 +442,7 @@ struct ClassNotesInner {
 /// whose output named its roots, each with when (seconds since the epoch).
 type SavedNotes = (
     Vec<(UnitClass, crate::depinfo::DepInfo)>,
-    Vec<(UnitClass, Option<crate::Digest>, u64)>,
+    Vec<(UnitClass, Option<crate::Digest>, u64, u32)>,
     Vec<(UnitClass, u64)>,
     Vec<(crate::Digest, u64)>,
     Vec<((UnitClass, crate::remote::proto::NodeId), u64)>,
@@ -461,6 +462,20 @@ fn one_package(c: &UnitClass) -> bool {
 fn recent(t: SystemTime, now: SystemTime) -> bool {
     now.duration_since(t)
         .map_or(true, |age| age < SCRATCH_BOUND_FOR)
+}
+
+/// How long a class that failed on a peer and compiled here, `times` so far, stays here: ten
+/// minutes, each time six times as long, at most [`SCRATCH_BOUND_FOR`]. What failed may have been
+/// that peer's, or that hour's.
+fn stays_for(times: u32) -> Duration {
+    let longer = 6u32.saturating_pow(times.saturating_sub(1));
+    (Duration::from_secs(600).saturating_mul(longer)).min(SCRATCH_BOUND_FOR)
+}
+
+/// Whether a class that failed so, the last of `times` at `t`, stays here at `now`.
+fn still_stays(t: SystemTime, times: u32, now: SystemTime) -> bool {
+    now.duration_since(t)
+        .map_or(true, |age| age < stays_for(times))
 }
 
 /// Insert into `map` (keyed by anything), which starts over once it holds
@@ -487,7 +502,7 @@ impl ClassNotes {
         let inner = ClassNotesInner {
             manifests: manifests.into_iter().take(CLASS_NOTES_CAP).collect(),
             unshipped: (unshipped.into_iter().take(CLASS_NOTES_CAP))
-                .map(|(c, h, s)| (c, (h, at(s))))
+                .map(|(c, h, s, n)| (c, (h, at(s), n)))
                 .collect(),
             scratch_bound: (bound.into_iter().take(CLASS_NOTES_CAP))
                 .map(|(c, s)| (c, at(s)))
@@ -536,7 +551,7 @@ impl ClassNotes {
                     .map(|(c, m)| (c.clone(), m.clone()))
                     .collect(),
                 (g.unshipped.iter())
-                    .map(|(c, (h, t))| (c.clone(), *h, secs(t)))
+                    .map(|(c, (h, t, n))| (c.clone(), *h, secs(t), *n))
                     .collect(),
                 (g.scratch_bound.iter())
                     .map(|(c, t)| (c.clone(), secs(t)))
@@ -594,14 +609,19 @@ impl ClassNotes {
         if !one_package(c) {
             return;
         }
-        note(&mut self.lock().unshipped, c, (had, now));
+        let mut g = self.lock();
+        let before = g.unshipped.get(c).filter(|&&(_, t, _)| recent(t, now));
+        let times = before.map_or(0, |&(_, _, n)| n).saturating_add(1);
+        note(&mut g.unshipped, c, (had, now, times));
+        drop(g);
         self.changed();
     }
 
     /// Whether class `c` failed so ([`ClassNotes::failed_unshipped_here`]) less than
-    /// [`SCRATCH_BOUND_FOR`] before `now`.
+    /// [`stays_for`] before `now`.
     pub fn failed_unshipped(&self, c: &UnitClass, now: SystemTime) -> bool {
-        one_package(c) && (self.lock().unshipped.get(c)).is_some_and(|&(_, t)| recent(t, now))
+        let g = self.lock();
+        one_package(c) && (g.unshipped.get(c)).is_some_and(|&(_, t, n)| still_stays(t, n, now))
     }
 
     /// Whether a compile of class `c` stays here at `now`: its class failed so, and nothing new
@@ -610,9 +630,9 @@ impl ClassNotes {
     pub fn keep_local(&self, c: &UnitClass, has_manifest: bool, now: SystemTime) -> bool {
         let g = self.lock();
         !has_manifest
-            && g.unshipped
-                .get(c)
-                .is_some_and(|&(had, t)| recent(t, now) && had == g.manifests.get(c).map(hint_mark))
+            && g.unshipped.get(c).is_some_and(|&(had, t, n)| {
+                still_stays(t, n, now) && had == g.manifests.get(c).map(hint_mark)
+            })
     }
 
     /// A compile of class `c` on a peer wrote the peer's own paths into its output at `now`.
@@ -659,10 +679,18 @@ impl ClassNotes {
         self.changed();
     }
 
-    /// A peer could not compile class `c` with this machine's own paths in its variables at
-    /// `now`: it stays here, as its output names them.
-    pub fn own_env_failed(&self, c: &UnitClass, now: SystemTime) {
-        note(&mut self.lock().own_env_failed, c, now);
+    /// A peer could not compile class `c`, pre-key `k`, with this machine's own paths in its
+    /// variables at `now`: it gets it without them, and where its output names them, not at all.
+    pub fn own_env_failed(&self, c: &UnitClass, k: &crate::Digest, now: SystemTime) {
+        let of = (c.clone(), (!one_package(c)).then_some(*k));
+        note_key(&mut self.lock().own_env_failed, &of, now);
+    }
+
+    /// Whether no peer failed at `now` to compile class `c`, pre-key `k`, with this machine's own
+    /// paths in its variables ([`ClassNotes::own_env_failed`]).
+    pub fn takes_own_env(&self, c: &UnitClass, k: &crate::Digest, now: SystemTime) -> bool {
+        let of = (c.clone(), (!one_package(c)).then_some(*k));
+        !(self.lock().own_env_failed.get(&of)).is_some_and(|&t| recent(t, now))
     }
 
     /// Whether class `c`, pre-key `k`, is known at `now` to name its roots in an output, here or
@@ -670,8 +698,7 @@ impl ClassNotes {
     /// variables: a peer gets it so.
     pub fn wants_own_env(&self, c: &UnitClass, k: &crate::Digest, now: SystemTime) -> bool {
         let bound = self.scratch_bound(c, now) || self.bound_here(c, now);
-        (bound || self.bound_to_roots(k, now))
-            && !(self.lock().own_env_failed.get(c)).is_some_and(|&t| recent(t, now))
+        (bound || self.bound_to_roots(k, now)) && self.takes_own_env(c, k, now)
     }
 
     /// A linking compile of class `c` failed to link on a peer at `now`, then succeeded here:
@@ -1609,9 +1636,16 @@ impl Handler<'_> {
         let others =
             (st.peers.connected().iter()).any(|h| self.chosen(h) && h.want(&mine).is_none());
         let mut bound = None;
-        let cross = match others.then(|| job_client::cross_eligible(unit, &unit.tc)) {
+        // One for another target that loads macros goes to a peer of this host only.
+        let eligible = || match job_client::cross_eligible(unit, &unit.tc, false) {
+            Err(why) if native.is_none() => job_client::cross_eligible(unit, &unit.tc, true)
+                .map(|t| (t, true))
+                .map_err(|_| why),
+            r => r.map(|t| (t, false)),
+        };
+        let cross = match others.then(eligible) {
             None => None,
-            Some(Ok(target)) => {
+            Some(Ok((target, macros))) => {
                 match crate::toolchain::target_identity(&unit.tc, &target, &st.hc) {
                     Ok(Some(identity)) => Some(Arc::new(Cross {
                         tc: unit.tc.clone(),
@@ -1619,6 +1653,7 @@ impl Handler<'_> {
                         target,
                         identity,
                         any_style: job_client::crosses_path_style(unit).is_ok(),
+                        macros,
                     })),
                     _ => None,
                 }
@@ -1699,12 +1734,19 @@ impl Handler<'_> {
         Some(why)
     }
 
-    /// The variables `unit`, whose output names its roots, keeps on a peer as they are here;
-    /// empty for any other unit, and for one no peer can compile so.
+    /// The variables `unit` keeps on a peer as they are here: a program's always, by another name
+    /// ([`crate::remote::alias`]); a library's once its output is known to name its roots. Empty
+    /// for any other unit, and for one no peer can compile so.
     fn own_env(&self, unit: &Unit) -> Vec<String> {
         let st = self.state;
-        let wants = (self.admit.class.as_ref())
-            .is_some_and(|c| (st.class_notes).wants_own_env(c, &unit.prekey, SystemTime::now()));
+        let program = crate::remote::alias::takes(&unit.args);
+        let wants = (self.admit.class.as_ref()).is_some_and(|c| {
+            let (notes, now) = (&st.class_notes, SystemTime::now());
+            match program {
+                true => notes.takes_own_env(c, &unit.prekey, now),
+                false => notes.wants_own_env(c, &unit.prekey, now),
+            }
+        });
         if wants {
             job_client::own_env(unit, &st.hc)
         } else {
@@ -3366,7 +3408,7 @@ impl Handler<'_> {
             && own_env_failed
             && let Some(c) = &self.admit.class
         {
-            st.class_notes.own_env_failed(c, SystemTime::now());
+            (st.class_notes).own_env_failed(c, &unit.prekey, SystemTime::now());
         } else if code == Some(0)
             && let (Some(had), Some(c)) = (unshipped, &self.admit.class)
         {
@@ -4792,6 +4834,11 @@ mod tests {
         assert!(stays(false));
         assert!(!notes.keep_local(&c, false, now + SCRATCH_BOUND_FOR));
         assert!(!notes.failed_unshipped(&c, now + SCRATCH_BOUND_FOR));
+        // The third time in a row: six hours.
+        assert!(notes.failed_unshipped(&c, now + Duration::from_secs(5 * 3600)));
+        assert!(!notes.failed_unshipped(&c, now + Duration::from_secs(7 * 3600)));
+        assert_eq!(stays_for(1), Duration::from_secs(600));
+        assert_eq!(stays_for(99), SCRATCH_BOUND_FOR);
     }
 
     /// Sent when it is expected to finish sooner there: the wait here counts, and so does

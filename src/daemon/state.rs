@@ -76,6 +76,8 @@ pub struct State {
     pub wrapper_tally: Mutex<Tally>,
     /// The peers this daemon knows.
     pub peers: Peers,
+    /// The cargo commands of this machine that run on others for want of a slot here.
+    pub offloaded: crate::offload::Sent,
     /// The mmrc machines on this machine's networks, and its announcement.
     pub nearby: crate::farm::nearby::Nearby,
     /// This machine on its VPN.
@@ -331,6 +333,7 @@ impl State {
                     .unwrap_or(SystemTime::UNIX_EPOCH),
             )),
             peers: Peers::default(),
+            offloaded: Default::default(),
             nearby: Default::default(),
             vpn: Default::default(),
             maintenance: Mutex::new(VecDeque::new()),

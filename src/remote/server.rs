@@ -1233,7 +1233,11 @@ pub fn find_target_tools(
     identity: &Digest,
     like: Option<Srcs>,
 ) -> Option<(Vec<PathBuf>, Arc<Toolchain>)> {
-    let list = crate::setup::local_toolchains();
+    let mut list = crate::setup::local_toolchains();
+    // This machine's own first: it runs without emulation, and loads the macros of a client of
+    // the same host.
+    let own = (state.opts.hooks.host_triple()).unwrap_or_else(host_triple);
+    list.sort_by_key(|(t, _)| t.id.host != own);
     let ids = (target, identity);
     find_target_tools_in(&list, &state.tcs, &state.hc, id, clippy, ids, like)
 }

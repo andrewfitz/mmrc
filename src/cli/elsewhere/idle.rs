@@ -1,0 +1,671 @@
+//! `cargo check`, `clippy` and tests for this machine's own platform, run on an idle machine of
+//! the farm while compiles wait for a slot here ([`crate::offload`]).
+//!
+//! What it shows is what the command does here: one that fails there runs here too, unless it
+//! is an error of the compiler and such errors were the same on both before; one that changes
+//! files of the checkout runs here, and stays here from then on.
+
+use super::*;
+use crate::choices::{Choice, Choices};
+use crate::offload::{Kind, Known, Mode, Notes, Outcome, Wish};
+use crate::remote::proto::Back;
+
+/// How long the daemon may take to say where: it only looks at what it knows.
+const ASK: Duration = Duration::from_secs(2);
+
+/// A checkout of more files than this stays here,
+const MOST_FILES: usize = 50_000;
+
+/// and one of more bytes.
+const MOST_BYTES: u64 = 1 << 30;
+
+/// Options of a command whose result is a file or a list for this machine.
+const STAY: &[&str] = &[
+    "--help",
+    "-h",
+    "--fix",
+    "--no-run",
+    "--timings",
+    "--build-plan",
+    "--unit-graph",
+    "--artifact-dir",
+    "--out-dir",
+    "--message-format",
+    "--archive-file",
+    "--binaries-metadata",
+    "--cargo-metadata",
+    "--workspace-remap",
+    "--debugger",
+    "--tracer",
+];
+
+/// What a test run is told that is for this machine's files.
+fn for_files_here(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "UPDATE_EXPECT",
+        "TRYBUILD",
+        "BLESS",
+        "RUSTC_BLESS",
+        "LLVM_PROFILE_FILE",
+        "CARGO_LLVM_COV",
+    ];
+    NAMES.contains(&name) || name.starts_with("INSTA_")
+}
+
+/// Whether every machine has a variable `name` of its own, or cargo, rustup or mmrc sets it.
+fn everywhere(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD",
+        "LANG", "TERM", "SHLVL", "HOSTNAME", "RUSTC", "RUSTDOC",
+    ];
+    const PREFIXES: &[&str] = &["LC_", "CARGO", "RUSTUP_", "RUSTC_", "MMRC_"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Whether `text` names one of `names` in a string of its own (`"DATABASE_URL"`).
+fn names_one(text: &[u8], names: &BTreeSet<Vec<u8>>) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let mut at = 0;
+    while let Some(i) = text[at..].iter().position(|b| *b == b'"') {
+        let from = at + i + 1;
+        let len = text[from..].iter().take_while(|b| word(b)).count();
+        if text.get(from + len) == Some(&b'"') && names.contains(&text[from..from + len]) {
+            return true;
+        }
+        at = from;
+    }
+    false
+}
+
+/// What git ignores at `root` that a test may read, by the last part of its path: nothing that is
+/// built (`target_dir`) or installed, and no hidden files, which don't go.
+fn ignored(root: &Path, target_dir: &Path) -> Result<BTreeMap<Vec<u8>, Vec<String>>, Stays> {
+    let list = crate::away::ignored(root).map_err(|e| Stays::All(e.to_string()))?;
+    let mut out: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
+    for path in list {
+        let path = path.trim_end_matches('/');
+        let mut parts = path.split('/');
+        let left = |p: &str| ["target", "node_modules"].contains(&p) || p.starts_with('.');
+        let at = root.join(path);
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if (parts.any(left) && !is_env(name))
+            || at.starts_with(target_dir)
+            || at.join("CACHEDIR.TAG").exists()
+        {
+            continue;
+        }
+        let known = out.entry(name.as_bytes().to_vec()).or_default();
+        known.push(path.to_string());
+    }
+    Ok(out)
+}
+
+/// Whether a file `name` holds the variables of this machine's own setup.
+fn is_env(name: &str) -> bool {
+    name == ".env" || name.starts_with(".env.")
+}
+
+/// Add to `found` those of `names` that are part of a path in a string in `text`
+/// (`"../test-media/a.mov"`).
+fn paths_named<T>(text: &[u8], names: &BTreeMap<Vec<u8>, T>, found: &mut BTreeSet<Vec<u8>>) {
+    let strings = (text.split(|b| *b == b'"')).filter(|s| s.len() < 512 && !s.contains(&b'\n'));
+    for part in strings.flat_map(|s| s.split(|b| matches!(b, b'/' | b'\\'))) {
+        if names.contains_key(part) && !found.contains(part) {
+            found.insert(part.to_vec());
+        }
+    }
+}
+
+/// The folder of the package or workspace that `cargo <args>` in `dir` builds, as its manifests
+/// say.
+fn workspace(args: &[OsString], dir: &Path) -> Option<PathBuf> {
+    let from = match crate::pool::manifest_arg(args) {
+        Some(m) => dir.join(m).canonicalize().ok()?.parent()?.to_path_buf(),
+        None => dir.to_path_buf(),
+    };
+    let mut found = None;
+    for d in from.ancestors() {
+        let Ok(text) = std::fs::read_to_string(d.join("Cargo.toml")) else {
+            continue;
+        };
+        let is_root = (text.lines()).any(|l| {
+            let l = l.trim_start();
+            l.starts_with("[workspace]") || l.starts_with("[workspace.")
+        });
+        if is_root {
+            return Some(d.to_path_buf());
+        }
+        found.get_or_insert_with(|| d.to_path_buf());
+    }
+    found
+}
+
+/// The name the copies of the plain folder `root` go by on another machine, the same for each
+/// copy of its project beside it: agents that each build in a folder of their own share them.
+fn snapshot(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    let t: toml::Table = text.parse().ok()?;
+    let package = t.get("package").and_then(|p| p.get("name"));
+    let members = t.get("workspace").and_then(|w| w.get("members"));
+    Some(copy_name(format!("{package:?} {members:?}").as_bytes()))
+}
+
+fn copy_name(of: &[u8]) -> String {
+    let id = blake3::hash(of);
+    format!("worktree-{}", &crate::hashcache::hex(id.as_bytes())[..8])
+}
+
+/// The checkout a git worktree at `root` belongs to, and the name its copies go by on another
+/// machine, the same for each of its worktrees beside this one: they share the copies there.
+fn worktree(root: &Path) -> Option<(PathBuf, String)> {
+    let text = std::fs::read_to_string(root.join(".git")).ok()?;
+    let dir = (text.lines()).find_map(|l| l.strip_prefix("gitdir:"))?;
+    let dir = root.join(dir.trim());
+    let dir = dir.canonicalize().ok()?;
+    let common = dir
+        .parent()
+        .filter(|d| d.ends_with("worktrees"))?
+        .parent()?;
+    let main = match common.ends_with(".git") {
+        true => common.parent()?,
+        false => common,
+    };
+    let name = copy_name(common.as_os_str().as_encoded_bytes());
+    Some((main.to_path_buf(), name))
+}
+
+/// Have `at`, a file or folder git ignores, go with `r` too.
+fn add_ignored(r: &mut RunRequest, at: &Path) -> std::io::Result<()> {
+    let m = at.symlink_metadata()?;
+    // A link's own target may be anywhere.
+    let list = match m.is_dir() {
+        true => crate::away::list_all(at, &Default::default())?,
+        false if m.is_file() => [(String::new(), What::File { executable: false })].into(),
+        false => return Err(std::io::Error::other("it is a link")),
+    };
+    for (p, what) in list {
+        let from = match p.is_empty() {
+            true => at.to_path_buf(),
+            false => at.join(p),
+        };
+        r.spec.files.push(RunFile {
+            path: crate::away::mirrored(&from)?,
+            what,
+            digest: [0; 32],
+            size: 0,
+        });
+        r.sources.push(from);
+    }
+    Ok(())
+}
+
+/// Whether `files` are more than `most`, or come to more than `bytes`.
+fn too_much(files: &[PathBuf], most: usize, bytes: u64) -> bool {
+    let mut sum = 0;
+    files.len() > most
+        || files.iter().any(|f| {
+            sum += f.symlink_metadata().map_or(0, |m| m.len());
+            sum > bytes
+        })
+}
+
+/// `path`, or what it is under `from`, under `to` instead.
+fn moved(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = path.strip_prefix(from)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
+}
+
+/// Why a command stays here.
+#[derive(Debug, PartialEq)]
+enum Stays {
+    /// This one, now.
+    Now(String),
+    /// Any of this checkout, as it is.
+    All(String),
+}
+
+impl From<String> for Stays {
+    fn from(why: String) -> Stays {
+        Stays::Now(why)
+    }
+}
+
+struct Idle {
+    job: Job,
+    kind: Kind,
+    /// The checkout, and where it is in a copy.
+    root: PathBuf,
+    copy: String,
+    known: Known,
+    /// The state dir.
+    state: PathBuf,
+}
+
+/// Run `cargo <args>` on an idle machine. `None`: cargo runs it here.
+pub(super) fn run(args: &[OsString], plain: bool) -> Option<i32> {
+    let idle = Idle::of(args, plain)?;
+    let wish = Wish {
+        copy: idle.copy.clone(),
+        host: idle.job.host.clone(),
+        dirs: vec![idle.job.dir.clone(), idle.root.clone()],
+    };
+    let socket = crate::config::paths().socket;
+    let to = match crate::protocol::control(&socket, Control::Room(wish), ASK) {
+        Ok(ControlReply::Room(Some(to))) => to,
+        _ => return None,
+    };
+    let request = match idle.request(to.clone()) {
+        Ok(r) => r,
+        Err(why) => {
+            tracing::debug!("stays here: {why:?}");
+            if matches!(why, Stays::All(_)) {
+                Notes::note(&idle.state, &idle.known, Outcome::Unfit);
+            }
+            let _ = crate::protocol::control(&socket, Control::Unroom(to), ASK);
+            return None;
+        }
+    };
+    idle.run_there(&request)
+}
+
+impl Idle {
+    fn of(args: &[OsString], plain: bool) -> Option<Idle> {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        let stays = [
+            AWAY_ENV,
+            CROSS_ENV,
+            // Started by a cargo: a part of what that does.
+            "CARGO",
+            crate::placement::LOCAL_ENV,
+            crate::placement::SEND_TO_ENV,
+        ];
+        if stays.iter().any(|k| set(k))
+            || std::env::var_os("MMRC_DISABLE").is_some_and(|v| v == "1")
+        {
+            return None;
+        }
+        let dir = crate::pool::run_dir(args);
+        let args = crate::cargo_config::without_alias(args, &dir, &crate::fetch::env);
+        let (_, sub) = crate::fetch::subcommand(&args)?;
+        let nextest = crate::pool::is_nextest_run(&args);
+        let kind = match sub {
+            "check" | "c" | "clippy" => Kind::Check,
+            "test" | "t" => Kind::Tests,
+            "nextest" if nextest => Kind::Tests,
+            _ => return None,
+        };
+        let own = crate::fetch::own(&args);
+        let is = |a: &OsString, n: &str| {
+            let rest = a.to_str().and_then(|a| a.strip_prefix(n));
+            rest.is_some_and(|r| r.is_empty() || r.starts_with('='))
+        };
+        if own.iter().any(|a| STAY.iter().any(|n| is(a, n))) {
+            return None;
+        }
+        if kind == Kind::Tests
+            && std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(for_files_here))
+        {
+            return None;
+        }
+        let paths = crate::config::paths();
+        let book = Choices::<Mode>::load(&paths.dir.join(Mode::FILE)).unwrap_or_default();
+        let env = std::env::var(Mode::ENV).ok();
+        // Before git is asked for the checkout: no choice anywhere lets it go.
+        let ever = [None, book.machine.as_ref()].into_iter().flatten();
+        let ever = (ever.chain(book.dirs.iter().map(|d| &d.mode))).any(|m| m.sends(kind));
+        let by_env = (env.as_deref()).and_then(|v| Mode::parse(v).ok());
+        if !by_env.map_or(ever || Mode::default().sends(kind), |m| m.sends(kind)) {
+            return None;
+        }
+        let dir = dir.canonicalize().ok()?;
+        let mut root = root_of(&dir).ok()?;
+        let git = root.join(".git").exists();
+        if !git {
+            root = root_of(&workspace(&args, &dir)?).ok()?;
+        }
+        let (main, name) = match worktree(&root) {
+            Some((main, name)) => (main, Some(name)),
+            None if git => (root.clone(), None),
+            None => (root.clone(), snapshot(&root)),
+        };
+        let (mode, _) = book.resolve(env.as_deref(), &[dir.clone(), main.clone()], None);
+        if !mode.sends(kind) {
+            return None;
+        }
+        let copy = match &name {
+            Some(name) => mirrored(&root.parent()?.join(name)).ok()?,
+            None => mirrored(&root).ok()?,
+        };
+        // What is known of one snapshot holds for the next.
+        let repo = match &name {
+            Some(name) if !git => root.with_file_name(name),
+            _ => main,
+        };
+        let known = Known::of(&repo, kind, dir.strip_prefix(&root).ok()?, &args);
+        if Notes::load(&paths.dir).stays(&known, crate::offload::now()) {
+            return None;
+        }
+        let mut targets = platforms::targets_in(own);
+        targets.extend(std::env::var("CARGO_BUILD_TARGET").ok());
+        if targets.is_empty() {
+            targets = crate::cargo_config::build_targets(&args, &dir, &crate::fetch::env);
+        }
+        let host = crate::remote::server::host_triple();
+        if (targets.iter()).any(|t| !t.is_empty() && *t != host && t != "host-tuple") {
+            return None;
+        }
+        // One with a rustc wrapper of its own is none of mmrc's, there or here.
+        super::super::cargo::invocation_args(&args)?;
+        // A path of this machine would be another one there.
+        let here = root.to_str()?;
+        if args
+            .iter()
+            .any(|a| a.to_str().is_none_or(|a| a.contains(here)))
+        {
+            return None;
+        }
+        Some(Idle {
+            job: Job {
+                args,
+                dir,
+                work: Work::Runs,
+                targets: vec![host.clone()],
+                host,
+                nextest,
+                plain,
+                instead: Default::default(),
+            },
+            kind,
+            root,
+            copy,
+            known,
+            state: paths.dir,
+        })
+    }
+
+    /// The command for machine `to`. `Err` says why it stays here.
+    fn request(&self, to: String) -> Result<RunRequest, Stays> {
+        let job = &self.job;
+        let mut r = job.request(&job.host)?;
+        let root = mirrored(&self.root)?;
+        let from_here = (self.root.to_str()).ok_or("its path is no UTF-8".to_string())?;
+        if r.spec.roots.len() != 1 || r.spec.roots[0].0 != root {
+            return Err(Stays::All("it builds packages outside its checkout".into()));
+        }
+        if r.spec.toolchain.is_none() {
+            return Err(Stays::All("its toolchain is not rustup's".into()));
+        }
+        if let Some((k, _)) = r.spec.env.iter().find(|(_, v)| v.contains(from_here)) {
+            return Err(Stays::Now(format!("{k} names a path of this machine")));
+        }
+        let tests = self.kind == Kind::Tests;
+        let (unsent, ignored) = match tests {
+            false => Default::default(),
+            true => (
+                self.unsent(&r.spec.env),
+                ignored(&self.root, &r.target_dir)?,
+            ),
+        };
+        let mut read_too = BTreeSet::new();
+        for (f, at) in r.spec.files.iter().zip(&r.sources) {
+            let name = f.path.rsplit('/').next().unwrap_or_default();
+            // Of the config files only those cargo reads: a worktree in here may have its own.
+            let read = |c: &Path| {
+                let of = c.parent().and_then(Path::parent);
+                of.is_some_and(|d| job.dir.starts_with(d))
+            };
+            let config = name == "Cargo.toml" || (crate::away::is_cargo_config(at) && read(at));
+            let source = tests && name.ends_with(".rs");
+            if !(config || source) || matches!(f.what, What::Link(_)) {
+                continue;
+            }
+            let text = std::fs::read(at).map_err(|e| format!("{}: {e}", at.display()))?;
+            if config && String::from_utf8_lossy(&text).contains(from_here) {
+                let why = format!("{} names a path of this machine", at.display());
+                return Err(Stays::All(why));
+            }
+            if source && names_one(&text, &unsent) {
+                let why = format!("{} reads a variable that is set only here", at.display());
+                return Err(Stays::Now(why));
+            }
+            if source {
+                paths_named(&text, &ignored, &mut read_too);
+            }
+        }
+        // A test without the files it looks for may pass without having tested anything.
+        for path in read_too.iter().filter_map(|n| ignored.get(n)).flatten() {
+            if path.rsplit('/').next().is_some_and(is_env) {
+                return Err(Stays::All(format!("its tests read {path}")));
+            }
+            add_ignored(&mut r, &self.root.join(path))
+                .map_err(|e| Stays::All(format!("{path}: {e}")))?;
+        }
+        if too_much(&r.sources, MOST_FILES, MOST_BYTES) {
+            return Err(Stays::All("its checkout is too large to copy".into()));
+        }
+        if self.copy != root {
+            let to = |p: &mut String| {
+                if let Some(at) = moved(p, &root, &self.copy) {
+                    *p = at;
+                }
+            };
+            r.spec.files.iter_mut().for_each(|f| to(&mut f.path));
+            to(&mut r.spec.roots[0].0);
+            to(&mut r.spec.cwd);
+        }
+        r.spec.args = job.args_from(job.args.clone())?.0;
+        r.spec.back = Back::Changed;
+        // How its development builds compile is the choice made here.
+        let env: Vec<(String, String)> = (std::env::vars_os())
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        let dev = crate::dev::mode_of(&self.state, &env, &job.dir, None, 0);
+        r.spec.env.retain(|(k, _)| k != crate::dev::Mode::ENV);
+        (r.spec.env).push((crate::dev::Mode::ENV.into(), dev.to_string()));
+        r.to = to;
+        Ok(r)
+    }
+
+    /// The variables set here that neither go along nor are on every machine.
+    fn unsent(&self, sent: &[(String, String)]) -> BTreeSet<Vec<u8>> {
+        std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| !everywhere(k) && !sent.iter().any(|(s, _)| s == k))
+            .map(String::into_bytes)
+            .collect()
+    }
+
+    /// Run it there, and here too if it may do something else here.
+    fn run_there(&self, r: &RunRequest) -> Option<i32> {
+        let to = &r.to;
+        eprintln!("mmrc: on {to}: no slot is free here");
+        let mut said = Said::default();
+        let end = ask(r, false, &mut |b| said.look(b));
+        let note = |what| Notes::note(&self.state, &self.known, what);
+        match end {
+            RunEnd::Exit(0) => {
+                note(Outcome::Fine);
+                Some(0)
+            }
+            // What it printed to is gone.
+            RunEnd::Exit(CLOSED) => Some(CLOSED),
+            RunEnd::Exit(code) => {
+                let no_compile = said.no_compile;
+                if no_compile && Notes::load(&self.state).trusts(&self.known) {
+                    return Some(code);
+                }
+                eprintln!("mmrc: it failed on {to}: running it here to be sure");
+                let here = self.job.run_here();
+                if here == 0 {
+                    eprintln!("mmrc: it works here and not on {to}: it stays here for a day");
+                    note(Outcome::OnlyThere);
+                } else if no_compile {
+                    note(Outcome::SameError);
+                }
+                Some(here)
+            }
+            RunEnd::Wrote(files) => {
+                let first = files.first().map_or("", |f| f);
+                let more = match files.len() {
+                    0 | 1 => String::new(),
+                    n => format!(" and {} more", n - 1),
+                };
+                eprintln!(
+                    "mmrc: it changes files of the checkout ({first}{more}): running it here, \
+                     as from now on"
+                );
+                note(Outcome::Writes);
+                Some(self.job.run_here())
+            }
+            RunEnd::NotStarted(why) => {
+                eprintln!("mmrc: not there ({why}): running it here");
+                note(Outcome::OnlyThere);
+                None
+            }
+            RunEnd::Lost(why) => {
+                eprintln!("mmrc: lost {why}: running it here");
+                None
+            }
+        }
+    }
+}
+
+/// What the command said there.
+#[derive(Default)]
+struct Said {
+    /// Something did not compile.
+    no_compile: bool,
+    /// The end of what came last: a word may come in two pieces.
+    tail: Vec<u8>,
+}
+
+impl Said {
+    fn look(&mut self, piece: &[u8]) {
+        const WORDS: &[u8] = b"could not compile";
+        if self.no_compile {
+            return;
+        }
+        self.tail.extend_from_slice(piece);
+        self.no_compile = self.tail.windows(WORDS.len()).any(|w| w == WORDS);
+        let keep = self.tail.len().saturating_sub(WORDS.len());
+        self.tail.drain(..keep);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variable_is_named_in_a_string_of_its_own() {
+        let names: BTreeSet<Vec<u8>> = [b"DB_URL".to_vec()].into();
+        let has = |t: &str| names_one(t.as_bytes(), &names);
+        assert!(has(r#"std::env::var("DB_URL")"#));
+        assert!(has(r#"x("a b", "DB_URL")"#));
+        for no in ["", "DB_URL", r#""DB_URL_2""#, r#""no DB_URL""#, r#"""#] {
+            assert!(!has(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_named_in_a_string() {
+        let names: BTreeMap<Vec<u8>, ()> = [(b"media".to_vec(), ())].into();
+        let has = |t: &str| {
+            let mut found = BTreeSet::new();
+            paths_named(t.as_bytes(), &names, &mut found);
+            !found.is_empty()
+        };
+        assert!(has(r#"dir.join("media")"#));
+        assert!(has(r#"concat!(env!("X"), "/../media/a b.mov")"#));
+        assert!(has(r#"include_bytes!(r"..\media\a")"#));
+        for no in ["", "let media = 1;", r#""media-x/a""#, "\"a\n media/b\""] {
+            assert!(!has(no), "{no}");
+        }
+        assert!(is_env(".env") && is_env(".env.test") && !is_env(".environment"));
+    }
+
+    #[test]
+    fn worktrees_of_a_checkout_share_a_copy() {
+        let td = tempfile::tempdir().unwrap();
+        let td = td.path().canonicalize().unwrap();
+        let main = td.join("app");
+        for w in ["one", "two"] {
+            let git = main.join(".git/worktrees").join(w);
+            std::fs::create_dir_all(&git).unwrap();
+            std::fs::create_dir_all(td.join(w)).unwrap();
+            let text = format!("gitdir: {}\n", git.display());
+            std::fs::write(td.join(w).join(".git"), text).unwrap();
+        }
+        let (repo, name) = worktree(&td.join("one")).unwrap();
+        assert_eq!(repo, main);
+        assert_eq!(worktree(&td.join("two")), Some((repo, name)));
+        assert_eq!(worktree(&main), None, "the checkout itself has its own");
+        std::fs::write(td.join("one/.git"), "gitdir: /nowhere/.git/modules/m\n").unwrap();
+        assert_eq!(worktree(&td.join("one")), None);
+    }
+
+    #[test]
+    fn snapshots_of_a_project_share_a_copy() {
+        let td = tempfile::tempdir().unwrap();
+        let td = td.path().canonicalize().unwrap();
+        let package = |n: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\n");
+        for (at, text) in [
+            ("one", "[workspace]\nmembers = [\"a\"]\n".to_string()),
+            ("one/a", package("a")),
+            (
+                "two",
+                "[workspace]\nmembers = [\"a\"]\n[profile.dev]\n".into(),
+            ),
+            ("other", "[workspace]\nmembers = [\"b\"]\n".into()),
+            ("alone", package("alone")),
+        ] {
+            std::fs::create_dir_all(td.join(at)).unwrap();
+            std::fs::write(td.join(at).join("Cargo.toml"), text).unwrap();
+        }
+        let name = |d: &str| snapshot(&td.join(d)).unwrap();
+        assert_eq!(name("one"), name("two"));
+        assert_ne!(name("one"), name("other"));
+        assert_ne!(name("one"), name("alone"));
+        assert_eq!(snapshot(&td), None);
+
+        let args = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
+        let of = |a: &[&str], d: &str| workspace(&args(a), &td.join(d));
+        assert_eq!(of(&["test"], "one/a"), Some(td.join("one")));
+        assert_eq!(of(&["test"], "alone"), Some(td.join("alone")));
+        let named = ["test", "--manifest-path", "one/a/Cargo.toml"];
+        assert_eq!(of(&named, ""), Some(td.join("one")));
+    }
+
+    #[test]
+    fn a_large_checkout_stays() {
+        let td = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = ["a", "b"].map(|n| td.path().join(n)).into();
+        files
+            .iter()
+            .for_each(|f| std::fs::write(f, "12345").unwrap());
+        assert!(!too_much(&files, 2, 10));
+        assert!(too_much(&files, 1, 10));
+        assert!(too_much(&files, 2, 9));
+    }
+
+    #[test]
+    fn only_what_is_in_the_checkout_moves() {
+        assert_eq!(moved("w/one/a", "w/one", "w/x"), Some("w/x/a".into()));
+        assert_eq!(moved("w/one", "w/one", "w/x"), Some("w/x".into()));
+        assert_eq!(moved("w/one-more/a", "w/one", "w/x"), None);
+        assert_eq!(moved("w/.cargo/config.toml", "w/one", "w/x"), None);
+    }
+
+    #[test]
+    fn a_compile_error_is_seen_in_pieces() {
+        let mut s = Said::default();
+        for p in ["error: could no", "t comp", "ile `app` (lib)"] {
+            assert!(!s.no_compile);
+            s.look(p.as_bytes());
+        }
+        assert!(s.no_compile);
+        let mut s = Said::default();
+        s.look(b"test a ... FAILED\nerror: test failed\n");
+        assert!(!s.no_compile);
+    }
+}

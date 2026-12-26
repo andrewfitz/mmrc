@@ -14,6 +14,7 @@ workspace in `~/src/app`.
   [status](#mmrc-status), [status --here](#mmrc-status---here), [doctor](#mmrc-doctor),
   [top](#mmrc-top), [farm](#mmrc-farm), [send](#mmrc-send),
   [priority](#mmrc-priority), [dev](#mmrc-dev), [incremental](#mmrc-incremental),
+  [offload](#mmrc-offload),
   [cargo](#mmrc-cargo), [clean](#mmrc-clean),
   [config](#mmrc-config), [stats](#mmrc-stats), [metrics](#mmrc-metrics),
   [service](#mmrc-service), [setup](#mmrc-setup), [install](#mmrc-install),
@@ -61,8 +62,8 @@ without that limit.
 it. Commands that only look are safe anywhere. `setup`, `uninstall`, `install`, the
 [actions on a machine](#acting-on-a-machine) and `mmrc farm remove`, `restore`, `leave` and
 `token revoke` ask first, and without a terminal do nothing unless given `--yes`. The others
-act at once: `clean`, `stop`, `send`, `priority`, `dev`, `incremental`, `service` and the rest
-of `mmrc farm`.
+act at once: `clean`, `stop`, `send`, `priority`, `dev`, `incremental`, `offload`, `service` and
+the rest of `mmrc farm`.
 
 ## `mmrc status`
 
@@ -505,6 +506,66 @@ machine's choice, then the config's `incremental`. In `cache-first`, mmrc adds
 `-C incremental=<profile dir>/incremental` on a miss; cargo's profile keeps
 `incremental = false`, so the keys are the same in both modes. A hit leaves the incremental
 state as it is; rustc checks it against the sources on the next miss.
+
+## `mmrc offload`
+
+Which whole commands go to an idle machine while this one is full: `checks` (the default),
+`tests` or `off`.
+
+```
+$ mmrc offload tests --dir ~/src/app
+tests for builds under ~/src/app: while compiles wait for a slot here, cargo check, clippy, test and nextest run on an idle machine of the farm.
+
+$ cargo test -p codec
+mmrc: on desktop: no slot is free here
+   Compiling codec v0.1.0 (~/src/app/codec)
+…
+test result: ok. 12 passed; 0 failed
+```
+
+mmrc sends single compiles to other machines all the time. Build scripts, linking for some
+targets and the tests themselves run where the command runs. With `offload` the whole command
+moves, so those leave this machine too.
+
+| Choice | What goes |
+|---|---|
+| `checks` | `cargo check`, `cargo clippy` |
+| `tests` | those, `cargo test` and `cargo nextest run` |
+| `off` | nothing |
+
+A command goes when compiles wait here and a new one would wait 10 seconds or more, and a
+connected machine of the same platform has no queue, a third of its slots free and 2 GB of memory
+to spare. Each machine takes one such command per four slots at a time. The command runs there as
+in [builds for other platforms](#builds-for-other-platforms): on a copy of the checkout, with the
+same toolchain. All worktrees of a repository share its copies, and so do copies of a project in
+plain folders beside each other.
+
+**The result is the one you would get here:**
+
+- A command that fails there runs here too, and its result here counts. Compiler errors are the
+  exception: once one was the same on both machines, later ones are taken from there.
+- One that fails there and passes here stays here for a day. After two in a row, all checks or
+  tests of that repository stay here, for ten minutes at first and up to a week.
+- A test that changes files of the checkout runs again here, and stays here for 30 days.
+- If the other machine is lost, the command runs here.
+
+**These always stay here:** `build`, `run`, `bench` and `doc`; `--fix`, `--no-run`, `--timings` and
+`--message-format`; commands started by cargo; a build with path dependencies outside the
+checkout, a compiler that is not rustup's, a rustc wrapper of its own or a manifest that names a
+path of this machine; a checkout of more than 1 GB or 50,000 files; builds with a [placement rule](#compile-on), `MMRC_SEND_TO` or
+`MMRC_LOCAL_COMPILES`; test runs with `UPDATE_EXPECT`, `TRYBUILD`, `INSTA_*` or coverage
+variables; and tests whose sources name a variable that is set here and is not sent.
+
+Choose `tests` for a project whose tests need nothing of this machine: no database or server on
+`localhost`, no device, no files outside the checkout. A test that skips itself when such a thing
+is missing would pass there without having tested anything.
+
+Files git ignores go along if a source file names them or their folder in a string
+(`"../test-media/a.mov"`). Hidden ones don't, and a project whose sources name an ignored `.env`
+file keeps its tests here.
+
+The order: `MMRC_OFFLOAD` for one command, then the deepest folder choice (a worktree also follows
+its main checkout's), then this machine's choice.
 
 ## `mmrc cargo`
 
@@ -957,11 +1018,11 @@ at once to fill every machine.
 | `no room` | `desktop: 14 of its 14 slots in use, 3 jobs on their way`; `3 compiles wait there for a slot`; `needs 2799 MB of memory, 424 MB free there`; `last said 5 s ago how busy it is` | what keeps each peer from taking it now |
 | `sooner on a full one` | `laptop has room, but desktop would finish it sooner once a slot is free there` | it waits a little for the faster machine, or a slot here, rather than go to a slower one |
 | `link busy` | `2 units send to desktop before it; about 41.0 MB to send` | a peer has room, but the link to it is taken, and no other peer would finish it sooner than here; the unit goes when it can send next, or starts here if a slot comes first |
-| `runs here` | `its build script runs here: no compile`; `its tests run here: no compile` | not a compile: a build script, a test or rustdoc waits for a slot, and those always run on the machine that builds; a build script that lately ran for under a second goes first, and doesn't wait for memory |
+| `runs here` | `its build script runs here: no compile`; `its tests run here: no compile` | not a compile: a build script, a test or rustdoc waits for a slot, and those run on the machine the command runs on ([`mmrc offload`](#mmrc-offload) moves whole commands); a build script that lately ran for under a second goes first, and doesn't wait for memory |
 | `sending off` | this machine sends no work to peers now | `mmrc farm` has sending switched off here |
 | `came back` | it came back from a peer: its compile failed there, or peers refused it or were lost with it several times | it compiles here; one a peer refuses, can't take in time or is lost with goes to any other machine first |
 | `no peer` | no chosen peer is connected; one that connects while the unit waits takes it | no peer, or none that `send_to` or a rule allows |
-| `stays here` | no peer may compile a target JSON, a link with a custom `-C linker`, an incremental compile, `-C target-cpu=native`, a dynamic library on a macOS peer, inputs over `remote_max_ship_mb` (for an hour), a `--remap-path-prefix` of the user's, a codegen backend (Cranelift, say) or LLVM plugin, a macro that asks git (`git_version!`), sources outside its checkout or package dir (a file its code names by `../..` still goes along), a unit for another target (`--target`) that loads a proc-macro, … | this compile can't produce the same output elsewhere |
+| `stays here` | no peer may compile a target JSON, a link with a custom `-C linker`, an incremental compile, `-C target-cpu=native`, a dynamic library on a macOS peer, inputs over `remote_max_ship_mb` (for an hour), a `--remap-path-prefix` of the user's, a codegen backend (Cranelift, say) or LLVM plugin, a macro that asks git (`git_version!`), sources outside its checkout or package dir (a file its code names by `../..` still goes along), a unit for another target (`--target`) that loads a proc-macro and has no peer of this platform, … | this compile can't produce the same output elsewhere |
 | `kept here` | this same compile failed its checks on a peer, or put its own paths in its output here; its output on a peer named the peer's paths; its last compile here put its own paths in its output; its link failed on every chosen peer; it failed on a peer and nothing new would ship | a peer tried this kind of unit before and it didn't work, or its output holds a path a peer can't write as it is here (`env!("OUT_DIR")` kept as a string, or `env!("CARGO_MANIFEST_DIR")` in a crate that also reads files by it or uses a macro that may); it stays here for a while, or until a compile here holds none |
 | `no toolchain` | no connected peer can have its toolchain and target; `desktop: its toolchain there: syncing` | see [mixed farms](#mixed-farms) |
 | `links here` | its linker can't be matched on a peer; it names a library that only the linker's own folders hold | see [the linking rule](#the-linking-rule) |
@@ -1002,7 +1063,8 @@ profile do not apply, and a line says so.
 
 Cargo is left to it when its config has a `runner` for the target, or for a build a `linker`
 that is here; for WebAssembly, bare metal and Android, which build alike everywhere; and for
-`check`, `clippy` and `doc`, whose compiles spread over the farm anyway.
+`check`, `clippy` and `doc`, whose compiles spread over the farm anyway. Commands for this
+machine's own platform move only while it is full: [`mmrc offload`](#mmrc-offload).
 
 **On the other machine** the command runs on a copy of the checkout, with that machine's own
 linker and mmrc, and the toolchain you build with here (which rustup installs there if
@@ -1019,13 +1081,13 @@ it (not with `auto_install = false`).
   `.cargo/config.toml` is taken out of the copy. One for another registry in that file goes
   along: cargo there may need it to get your packages.
 - **Of the environment:** `RUSTFLAGS` and `RUSTDOCFLAGS`, `CARGO_PROFILE_*`, `CARGO_TERM_*`,
-  `RUST_LOG`, `RUST_BACKTRACE`, `RUST_TEST_THREADS`, `NEXTEST_*`, `SOURCE_DATE_EPOCH` and the
-  like, and what `env_extra` and `remote_env_allow` list.
+  `RUST_LOG`, `RUST_BACKTRACE`, `RUST_TEST_THREADS`, `NEXTEST_*`, `CI`, `SOURCE_DATE_EPOCH` and
+  the like, and what `env_extra` and `remote_env_allow` list.
 - **What comes back:** the output as it is printed, with this machine's paths, and the exit
   code; for a build its programs and libraries, in `target/<target>/<profile>/`. Files a test or
   program writes stay there.
 - Piped input goes along, a terminal's keys don't. Ctrl-C ends the command there too.
-- A copy nobody used for 14 days goes.
+- A copy nobody used for 14 days goes, or for 12 hours while the disk is short of space.
 
 `accept_commands = false` in a machine's config keeps the other members' commands off it; it
 still takes their compiles.
@@ -1105,7 +1167,8 @@ and the environment variables its key covers: those rustc recorded the compile r
 also those you list in `remote_env_allow`, which the key does not cover. Never the jobserver,
 wrapper or `MMRC_*` variables. A crate that keeps its own dir as a string
 (`env!("CARGO_MANIFEST_DIR")`, as many tests do to find their data) is compiled there with the
-dir's name here, so its output is the same. A proc macro that reads a variable without
+dir's name here, so its output is the same. In a program or test this holds for every variable
+with a path of the checkout or target dir, `OUT_DIR` and `CARGO_BIN_EXE_*` included. A proc macro that reads a variable without
 declaring it, such as sqlx's `DATABASE_URL`, needs it listed:
 
 ```toml

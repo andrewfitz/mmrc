@@ -475,6 +475,10 @@ pub enum Control {
     Placement(crate::placement::control::PlacementControl),
     /// The machines a cargo command may run on.
     Machines,
+    /// The idle machine a cargo command runs on while this one is busy.
+    Room(crate::offload::Wish),
+    /// The command `Room` named this machine for runs here after all.
+    Unroom(String),
 }
 
 /// The daemon's answer to a [`Control`].
@@ -498,6 +502,8 @@ pub enum ControlReply {
     Placement(crate::placement::control::PlacementReply),
     /// The answer to `Control::Machines`.
     Machines(Vec<crate::platforms::Machine>),
+    /// The answer to `Control::Room`; `None`: the command runs here.
+    Room(Option<String>),
 }
 
 /// The running daemon, as `mmrc status` shows it (`--json`: these names).

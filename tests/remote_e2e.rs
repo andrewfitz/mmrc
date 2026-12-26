@@ -2802,6 +2802,50 @@ fn output_naming_its_dir_is_written_on_a_peer_as_here() {
     );
 }
 
+/// A program that keeps its dir's name, reads a file by it as it compiles, and has a macro do so
+/// too, is compiled on a peer the first time it is seen: the file is found there, and the name in
+/// the program is the one here.
+#[test]
+fn a_program_that_names_its_dir_goes_with_its_first_compile() {
+    let w = PeerWorld::new();
+    let (p, peer) = peer_in_process(&w, 4, |_| {});
+    let c = Client::start(&w, &p, &[]);
+    let hw = harness::World::new();
+    c.warm(&hw.root, "warm");
+    let ws = solo(&hw.root, "named");
+    std::fs::write(ws.join("data.txt"), "read there").unwrap();
+    std::fs::write(
+        ws.join("src/main.rs"),
+        "const T: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data.txt\"));\n\
+         macro_rules! at { ($f:literal) => { concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", $f) } }\n\
+         fn main() { println!(\"{T}|{}|{}\", env!(\"CARGO_MANIFEST_DIR\"), at!(\"x\")); }\n",
+    )
+    .unwrap();
+    let target = hw.target("named");
+    let links = peer.stats.served_link_jobs.load(Ordering::Relaxed);
+    let before = c.stats();
+    let mut cmd = c.cargo(&ws, &target, &["build", "-j1"]);
+    cmd.env("MMRC_LOCAL_COMPILES", "0");
+    ok(&mut cmd, "build");
+    let after = c.stats();
+    let fell = harness::delta(&after, &before, "remote_fallbacks");
+    assert_eq!(fell, 0, "{after}\n{}", c.log());
+    let linked = peer.stats.served_link_jobs.load(Ordering::Relaxed);
+    assert_eq!(linked, links + 1, "{}", c.log());
+    let exe = target.join(format!("debug/named{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    let dir = ws.to_str().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        format!("read there|{dir}|{dir}/x")
+    );
+    // And cargo has what it needs to know that nothing changed.
+    let mut again = c.cargo(&ws, &target, &["build", "-j1"]);
+    let said = again.output().unwrap();
+    let said = String::from_utf8_lossy(&said.stderr).into_owned();
+    assert!(!said.contains("Compiling"), "{said}");
+}
+
 /// Such a crate that also reads a file by that name is not given the peer's own file: the peer
 /// drops the result, the crate compiles here, and its next change is not sent.
 #[test]

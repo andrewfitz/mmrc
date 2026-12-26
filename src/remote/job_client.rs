@@ -175,8 +175,9 @@ pub fn targets_host(unit: &Unit, tc: &Toolchain) -> bool {
 /// host's goes in: the unit links nothing (a linker for the target is the host's own), loads
 /// nothing into rustc (a proc-macro, a Rust dylib, a codegen backend or plugin is built for
 /// the client's host), and `tc` is a rustup toolchain with a commit hash (an official build,
-/// the same on every host).
-pub fn cross_eligible(unit: &Unit, tc: &Toolchain) -> Result<String, NotEligible> {
+/// the same on every host). With `macros` a proc-macro among its dependencies is no obstacle:
+/// for a peer of this machine's host, whose rustc of the same commit loads it as this one does.
+pub fn cross_eligible(unit: &Unit, tc: &Toolchain, macros: bool) -> Result<String, NotEligible> {
     let a = &unit.args;
     if a.links_executable() && !links_anywhere(unit, tc) {
         return Err(NotEligible(
@@ -199,7 +200,8 @@ pub fn cross_eligible(unit: &Unit, tc: &Toolchain) -> Result<String, NotEligible
             "a toolchain that is not rustup's (other hosts' builds may differ)",
         ));
     }
-    for p in a.externs.iter().filter_map(|e| e.path.as_deref()) {
+    let deps = (a.externs.iter().filter(|_| !macros)).filter_map(|e| e.path.as_deref());
+    for p in deps {
         if loads_into_rustc(p) {
             return Err(NotEligible(
                 "a proc-macro or dylib dependency (built for this host)",
@@ -330,6 +332,11 @@ const OWN_ENV: [&str; 4] = [
 /// none when a macro it may call ([`in_reach`]) names one of them, as that would look there for
 /// files, and nothing would tell.
 pub fn own_env(unit: &Unit, hc: &HashCache) -> Vec<String> {
+    // A program's go by another name there ([`crate::remote::alias`]), whatever macros it uses.
+    if crate::remote::alias::takes(&unit.args) {
+        let holds = |v: &str| Path::new(v).is_absolute() && remapped_here(Path::new(v), unit);
+        return crate::remote::alias::names(&unit.env, &holds);
+    }
     let own = |k: &str| OWN_ENV.iter().any(|o| k.starts_with(o));
     let names: Vec<String> = (unit.env.iter())
         .filter(|(k, v)| own(k) && Path::new(v).is_absolute())
@@ -1080,7 +1087,9 @@ pub fn prepare_with_hint(
     eligible(unit, tc)?;
     match cross {
         Some(c) => {
-            if cross_eligible(unit, tc)? != c.target {
+            // A unit for the host that loads macros goes to a peer of its host as that
+            // host's own.
+            if cross_eligible(unit, tc, !targets_host(unit, tc))? != c.target {
                 return Err(NotEligible("another target than the job's"));
             }
         }
@@ -3661,7 +3670,7 @@ mod tests {
             unit_in(td.path(), &v, &[])
         };
         let tc = rustup_tc();
-        let cross = |extra: &[&str]| cross_eligible(&unit(extra), &tc);
+        let cross = |extra: &[&str]| cross_eligible(&unit(extra), &tc, false);
         assert_eq!(cross(&[]), Ok("aarch64-apple-darwin".to_string()));
         let other = ["--target", "x86_64-apple-darwin"];
         assert_eq!(cross(&other), Ok("x86_64-apple-darwin".to_string()));
@@ -3675,7 +3684,7 @@ mod tests {
         let bin = |extra: &[&str]| {
             let mut v = vec!["--crate-name", "x", "src/main.rs", "--crate-type", "bin"];
             v.extend_from_slice(extra);
-            cross_eligible(&unit_in(td.path(), &v, &[]), &tc)
+            cross_eligible(&unit_in(td.path(), &v, &[]), &tc, false)
         };
         let alike = Err(NotEligible(
             "a unit that links (only peers of its host that link alike)",
@@ -3696,7 +3705,7 @@ mod tests {
             &["--crate-name", "x", "src/main.rs", "--crate-type", "bin"],
             &[],
         );
-        assert_eq!(cross_eligible(&linux_bin, &linux_tc), alike);
+        assert_eq!(cross_eligible(&linux_bin, &linux_tc, false), alike);
         let macro_check = unit_in(
             td.path(),
             &[
@@ -3712,7 +3721,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            cross_eligible(&macro_check, &tc),
+            cross_eligible(&macro_check, &tc, false),
             Err(NotEligible("a proc-macro or dylib crate"))
         );
         assert_eq!(
@@ -3724,12 +3733,12 @@ mod tests {
         let not_rustup = Err(NotEligible(
             "a toolchain that is not rustup's (other hosts' builds may differ)",
         ));
-        assert_eq!(cross_eligible(&unit(&[]), &self::tc()), not_rustup);
+        assert_eq!(cross_eligible(&unit(&[]), &self::tc(), false), not_rustup);
         let no_commit = Toolchain {
             commit: String::new(),
             ..rustup_tc()
         };
-        assert_eq!(cross_eligible(&unit(&[]), &no_commit), not_rustup);
+        assert_eq!(cross_eligible(&unit(&[]), &no_commit, false), not_rustup);
 
         // Dependencies: free of proc-macros once seen so, through every level.
         let noted = |name: &str, extra: &[&str]| {
@@ -3764,6 +3773,11 @@ mod tests {
             Ok("aarch64-apple-darwin".into())
         );
         let mac = ext("mac", "libmac-2.dylib");
+        assert_eq!(
+            cross_eligible(&unit(&["--extern", &mac]), &tc, true),
+            Ok("aarch64-apple-darwin".into()),
+            "on a peer of this host"
+        );
         assert_eq!(
             cross(&["--extern", &mac]),
             Err(NotEligible(

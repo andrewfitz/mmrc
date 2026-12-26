@@ -475,6 +475,22 @@ so fast builds are cached and shared like others; the first one after switching 
 everything once. If the compiler crashes with several threads, mmrc compiles that crate again
 with one.
 
+## Whole commands on idle machines
+
+While compiles wait for a slot here, `cargo check` and `cargo clippy` run on an idle machine of the
+same platform. Tests do too where you say so:
+
+```sh
+mmrc offload                              # what goes from here, and why
+mmrc offload tests --dir ~/src/app        # cargo test and nextest run go too
+mmrc offload off                          # every command runs here
+MMRC_OFFLOAD=off cargo check              # one command
+```
+
+A command that fails there runs here as well, and the result here counts. Choose `tests` only for
+tests that need nothing of this machine, such as a local database or files outside the checkout.
+[The manual](docs/manual.md#mmrc-offload) lists what always stays.
+
 ## Fast edits with cache-first
 
 Incremental compilation makes an edit to your own crates rebuild several times faster (on a
@@ -734,8 +750,9 @@ its farm can tell apart: nothing in it names the machine, its user or its farm.
   own files and toolchain, matches. Of your environment, only the variables a compile's key
   covers, those you list in `remote_env_allow` and, for a command that runs on another
   machine, a fixed list of build settings leave your machine.
-- **Commands for other platforms.** A member's `cargo test --target <this platform>` runs here,
-  on a copy of its checkout, as the user mmrc runs as. A member can do no more by it than by a
+- **Commands of other machines.** A member's `cargo test --target <this platform>` runs here, and
+  its checks and tests while it is full and this machine idle ([`mmrc
+  offload`](docs/manual.md#mmrc-offload)), on a copy of its checkout, as the user mmrc runs as. A member can do no more by it than by a
   proc macro this machine compiles for it. `accept_commands = false` turns it off here.
 - **Joining needs an admin's consent**: a join code (one use, 10 minutes, 5 tries, checked
   with SPAKE2 so it is never sent and can't be guessed offline; someone on your network can use
@@ -878,7 +895,7 @@ remote_admin = true         # false: view-only from other machines' top and farm
 accept_toolchain_installs = true  # members may have rustup install an exact toolchain here
 auto_install = true         # install missing tools builds need by itself (default: off; setup offers it)
 skip_tools = ["qemu"]       # tools never offered nor installed here unless named
-accept_commands = true      # members' `cargo test --target <this platform>` runs here
+accept_commands = true      # members' `cargo test --target <this platform>`, and what they offload, runs here
 remote_env_allow = ["DATABASE_URL"]  # extra variables sent to peers (not keyed)
 remote_max_ship_mb = 2048   # largest input set of a unit sent to or taken from a peer
 metered = "auto"            # "yes": links cost money (harder compression, fewer probes); "auto" asks the OS

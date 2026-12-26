@@ -43,6 +43,8 @@ struct Two {
     dir: PathBuf,
     peer: Option<(PathBuf, LongChild)>,
     w: PeerWorld,
+    /// The host the client says it is.
+    host: &'static str,
 }
 
 impl Drop for Two {
@@ -67,6 +69,23 @@ impl Two {
 
     /// [`Two::start`], with what `env` says of the peer's dir in its daemon's environment.
     fn start_with(peer_toml: &str, env: impl Fn(&Path) -> Vec<(&'static str, String)>) -> Two {
+        Two::start_on(other(), peer_toml, env)
+    }
+
+    /// The client and a peer of the same platform, which the client takes for idle and itself
+    /// for full, `mode` its `mmrc offload`.
+    fn alike(mode: &str) -> Two {
+        let two = Two::start_on(TARGET, "", |_| Vec::new());
+        let o = run(&mut rf(&two.dir, &["offload", mode]), "mmrc offload");
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        two
+    }
+
+    fn start_on(
+        host: &'static str,
+        peer_toml: &str,
+        env: impl Fn(&Path) -> Vec<(&'static str, String)>,
+    ) -> Two {
         let w = PeerWorld::new();
         let p = w.peer(
             PEER_HOST,
@@ -78,7 +97,7 @@ impl Two {
         let child = w.start_daemon(&p, &env);
         let at = PeerWorld::address(&p.join("state"));
         PeerWorld::introduce(&w.client_dir(), &PeerWorld::key_of(&p.join("state")), at);
-        let two = Two::client(w, Some((p, child)));
+        let two = Two::client(w, Some((p, child)), host);
         wait_until("the client is connected to its peer", || {
             status_json(&two.dir).is_some_and(|s| {
                 let p = &s["peers"][0];
@@ -90,17 +109,18 @@ impl Two {
 
     /// The client in a farm of its own.
     fn alone() -> Two {
-        Two::client(PeerWorld::new(), None)
+        Two::client(PeerWorld::new(), None, other())
     }
 
-    fn client(w: PeerWorld, peer: Option<(PathBuf, LongChild)>) -> Two {
+    fn client(w: PeerWorld, peer: Option<(PathBuf, LongChild)>, host: &'static str) -> Two {
         let dir = w.client_dir();
         std::fs::create_dir_all(&dir).unwrap();
         harness::write_config_in(&dir, "cores = 2\nmin_free_bytes = 0\nfarm_port = 0\n");
         let env = [
             ("MMRC_TEST_HOST", OsStr::new(CLIENT_HOST)),
-            ("MMRC_TEST_HOST_TRIPLE", OsStr::new(other())),
+            ("MMRC_TEST_HOST_TRIPLE", OsStr::new(host)),
             ("MMRC_TEST_RUNS", OsStr::new("")),
+            ("MMRC_TEST_ALWAYS_OFFLOAD", OsStr::new("1")),
             ("MMRC_TEST_STALL_MS", OsStr::new("3000")),
         ];
         let client = start_daemon_with(Path::new(BIN), &dir, &dir.join("daemon.sock"), &dir, &env);
@@ -109,6 +129,7 @@ impl Two {
             dir,
             peer,
             w,
+            host,
         }
     }
 
@@ -117,9 +138,11 @@ impl Two {
         let mut c = rf(&self.dir, &["cargo"]);
         c.args(args)
             .current_dir(ws)
-            .env("MMRC_TEST_HOST_TRIPLE", other())
+            .env("MMRC_TEST_HOST_TRIPLE", self.host)
             .env("MMRC_TEST_RUNS", "")
-            .env("MMRC_AUTOSTART", "0");
+            .env("MMRC_AUTOSTART", "0")
+            // This test's own cargo's.
+            .env_remove("CARGO");
         c
     }
 
@@ -457,4 +480,215 @@ fn an_interrupted_command_ends_there() {
     c.child.kill().unwrap();
     // SAFETY: signal 0 only asks whether it exists.
     wait_until("it ended", || unsafe { libc::kill(pid, 0) } != 0);
+}
+
+/// What a command says that runs on the idle machine.
+fn sent() -> String {
+    format!("mmrc: on {PEER_HOST}: no slot is free here")
+}
+
+/// With no slot free here, tests run on an idle machine of the same platform where the user
+/// lets them, and `cargo check` without being told: what they print names the paths of here.
+#[test]
+fn a_full_machine_leaves_its_commands_to_an_idle_one() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    let args = ["test", "--test", "it", "--", "--nocapture"];
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&sent()), "{err}");
+    assert!(out.contains("away=Ok(\"1\")"), "{out}");
+    assert!(out.contains(&format!("in={}\n", ws.display())), "{out}");
+    assert!(!ws.join("target").exists(), "nothing was built here");
+
+    // Without that choice only what compiles goes.
+    let o = run(&mut rf(&two.dir, &["offload", "default"]), "mmrc offload");
+    assert!(o.status.success());
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(out.contains("away=Err"), "{out}\n{err}");
+    let (code, _, err) = said(&mut two.cargo(&ws, &["check"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(&sent()), "{err}");
+    let mut off = two.cargo(&ws, &["check"]);
+    let (_, _, err) = said(off.env("MMRC_OFFLOAD", "off"));
+    assert!(!err.contains(&sent()), "{err}");
+}
+
+/// What fails there runs here too, and counts as it ends here; the compiler's errors are taken
+/// from there once they were the same on both.
+#[test]
+fn what_fails_there_runs_here_too() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    let again = "running it here to be sure";
+    std::fs::write(ws.join("src/lib.rs"), "pub fn seven() -> u32 { 8 }\n").unwrap();
+    let args = ["test", "--test", "it"];
+    for _ in 0..2 {
+        let (code, out, err) = said(&mut two.cargo(&ws, &args));
+        assert_eq!(code, Some(101), "{out}\n{err}");
+        assert!(err.contains(&sent()) && err.contains(again), "{err}");
+    }
+    std::fs::write(ws.join("src/lib.rs"), "pub fn seven() -> u32 { \"7\" }\n").unwrap();
+    for sure in [false, true] {
+        let (code, _, err) = said(&mut two.cargo(&ws, &args));
+        assert_eq!(code, Some(101), "{err}");
+        assert!(err.contains("mismatched types"), "{err}");
+        assert_eq!(err.contains(again), !sure, "{err}");
+    }
+
+    // One that works only here is right, and stays here.
+    std::fs::write(ws.join("src/lib.rs"), "pub fn seven() -> u32 { 7 }\n").unwrap();
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    assert!(std::env::var(\"MMRC_AWAY\").is_err());\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains("works here and not on"), "{err}");
+    let (code, _, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(&sent()), "{err}");
+}
+
+/// A test that writes into the checkout does so here.
+#[test]
+fn a_test_that_writes_into_the_checkout_runs_here() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    std::fs::write(\"made.txt\", \"new\").unwrap();\n}\n",
+    )
+    .unwrap();
+    let args = ["test", "--test", "it"];
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(
+        err.contains("changes files of the checkout (made.txt)"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("made.txt")).unwrap(), "new");
+    let (code, _, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(&sent()), "{err}");
+}
+
+/// Tests that read a variable set only here stay here.
+#[test]
+fn a_test_that_reads_a_variable_of_here_stays() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    println!(\"db={:?}\", std::env::var(\"APP_DB\"));\n}\n",
+    )
+    .unwrap();
+    let args = ["test", "--test", "it", "--", "--nocapture"];
+    let mut c = two.cargo(&ws, &args);
+    let (code, out, err) = said(c.env("APP_DB", "here"));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(out.contains("db=Ok(\"here\")"), "{out}\n{err}");
+    assert!(!err.contains(&sent()), "{err}");
+    let (_, out, err) = said(&mut two.cargo(&ws, &args));
+    assert!(out.contains("db=Err"), "{out}\n{err}");
+    assert!(err.contains(&sent()), "{err}");
+}
+
+/// Files git ignores go along where the sources name them; with an `.env` file it stays.
+#[test]
+fn ignored_files_that_tests_read_go_along() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    let big = std::path::Path::new(\"big/left.bin\").exists();\n    \
+         println!(\"big={big} other={}\", std::fs::exists(concat!(\"oth\", \"er.bin\")).unwrap());\n}\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join(".gitignore"), "/target\n/big\n/other.bin\n.env\n").unwrap();
+    std::fs::write(ws.join("other.bin"), "").unwrap();
+    let args = ["test", "--test", "it", "--", "--nocapture"];
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&sent()), "{err}");
+    assert!(out.contains("big=true other=false"), "{out}");
+
+    std::fs::write(ws.join(".env"), "KEY=1\n").unwrap();
+    std::fs::write(
+        ws.join("src/lib.rs"),
+        "pub const E: &str = \".env\";\npub fn seven() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(!err.contains(&sent()), "{err}");
+    assert!(out.contains("other=true"), "{out}");
+}
+
+/// Copies of a project in plain folders share one copy there too, from a folder in them as well.
+#[test]
+fn snapshots_share_a_copy_there() {
+    let two = Two::alike("tests");
+    let root = two.w.root.path().canonicalize().unwrap().join("snaps");
+    let args = ["test", "--", "--nocapture"];
+    for (i, name) in ["one", "two"].into_iter().enumerate() {
+        let ws = root.join(name);
+        for (p, text) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("a/src/lib.rs", ""),
+            (
+                "a/tests/it.rs",
+                "#[test]\nfn it() {\n    \
+                 println!(\"in={}\", std::env::current_dir().unwrap().display());\n}\n",
+            ),
+            // Read by nobody here.
+            (
+                ".agents/x/.cargo/config.toml",
+                &format!("# {}\n", ws.display()),
+            ),
+        ] {
+            let at = ws.join(p);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+        let (code, out, err) = said(&mut two.cargo(&ws.join("a"), &args));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(err.contains(&sent()), "{err}");
+        assert!(
+            out.contains(&format!("in={}\n", ws.join("a").display())),
+            "{out}"
+        );
+        assert_eq!(two.copies().len(), 1);
+        assert_eq!(err.contains("Compiling a v"), i == 0, "built once: {err}");
+    }
+}
+
+/// The worktrees of a checkout share one copy there, each shown its own paths.
+#[test]
+fn worktrees_share_a_copy_there() {
+    let two = Two::alike("tests");
+    let main = two.checkout("app");
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-qm", "one"]);
+    let args = ["test", "--test", "it", "--", "--nocapture"];
+    for (i, name) in ["wt-a", "wt-b"].into_iter().enumerate() {
+        let ws = main.with_file_name(name);
+        let at = ws.to_str().unwrap();
+        git(&main, &["worktree", "add", "-q", "--detach", at]);
+        let (code, out, err) = said(&mut two.cargo(&ws, &args));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(err.contains(&sent()), "{err}");
+        assert!(out.contains(&format!("in={}\n", ws.display())), "{out}");
+        assert_eq!(two.copies().len(), 1);
+        assert_eq!(err.contains("Compiling app"), i == 0, "built once: {err}");
+    }
 }

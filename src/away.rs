@@ -123,6 +123,13 @@ pub fn list_all(dir: &Path, built: &Built) -> io::Result<BTreeMap<String, What>>
     Ok(out)
 }
 
+/// What git ignores in the checkout at `root`, by paths in it, a folder of nothing else as one
+/// that ends in `/`; none where it is in no checkout.
+pub fn ignored(root: &Path) -> io::Result<Vec<String>> {
+    let which = ["--others", "--ignored", "--exclude-standard", "--directory"];
+    Ok(git_files(root, &which)?.unwrap_or_default())
+}
+
 /// Where absolute path `p` of a machine is in a copy of its files on another: without the root,
 /// a Windows drive as a directory, `/` between components.
 pub fn mirrored(p: &Path) -> io::Result<String> {

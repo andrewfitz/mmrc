@@ -298,6 +298,11 @@ fn control(state: &State, mut stream: UnixStream, c: Control) -> anyhow::Result<
             ControlReply::Placement(crate::placement::control::control(state, pc))
         }
         Control::Machines => ControlReply::Machines(machines(state)),
+        Control::Room(wish) => ControlReply::Room(crate::offload::room(state, &wish)),
+        Control::Unroom(machine) => {
+            state.offloaded.give_back(&machine);
+            ControlReply::Done
+        }
         Control::Shutdown => {
             write_frame(&mut stream, &ServerMsg::Control(ControlReply::Done))?;
             shutdown(state);

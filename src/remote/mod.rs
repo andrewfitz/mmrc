@@ -3,6 +3,7 @@
 //! Portable: the transport and the peer protocol run on macOS and Linux, and what
 //! differs per platform is behind `platform`.
 
+pub mod alias;
 pub mod archive;
 pub mod basis;
 pub mod crossing;

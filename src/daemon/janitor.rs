@@ -2713,6 +2713,9 @@ impl Janitor {
                     f();
                 }
                 self.reclaim_pass(false);
+                if !self.hung(&self.trees) {
+                    crate::remote::run::prune(&self.trees, crate::remote::run::KEEP_SHORT);
+                }
             }
         } else {
             self.low_streak.store(0, Ordering::Relaxed);

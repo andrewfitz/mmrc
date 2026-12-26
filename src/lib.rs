@@ -32,6 +32,7 @@ pub mod log;
 pub mod mark;
 pub mod net;
 pub mod notice;
+pub mod offload;
 pub mod outputs;
 pub mod owndir;
 pub mod placement;

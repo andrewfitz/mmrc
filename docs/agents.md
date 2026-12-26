@@ -54,15 +54,17 @@ in any number of checkouts and worktrees.
 - **Development builds are fast** where `mmrc dev` says so (setup turns it on): threads on free
   cores, your own crates at `opt-level=0`, debug info for backtraces. Release builds never change.
   Put nothing in a project for it: no profile setting, `RUSTFLAGS`, nightly or `-Z` option. A
-  crate too slow in tests: give it a level in `[profile.dev.package.<crate>]`, which stays in
-  force. One build: `MMRC_DEV="fast debug=full"` (variables in a debugger), `MMRC_DEV=off`.
-  Measure speed in release builds only.
+  crate too slow in tests: a level in `[profile.dev.package.<crate>]` stays in force. One build:
+  `MMRC_DEV="fast debug=full"` (variables in a debugger). Measure speed in release builds only.
 - **Your own crates are cached too** (setup's `incremental = false`). With `cache-first`
   (`mmrc incremental`), a unit the cache misses compiles here incrementally, uncached.
 - **Tests** run through `mmrc run`, the runner the shim and `mmrc cargo` add: a test binary
   waits for a slot and gets `RUST_TEST_THREADS` = the threads it was given, unless you set it
   or pass `--test-threads`. `cargo run` programs start at once; a project's own runner is
   kept. **Build scripts** wait for a slot too, with `NUM_JOBS` set the same way.
+- **Full machine:** `cargo check`, `clippy` and, with `mmrc offload tests`, tests may run on an idle
+  one (`mmrc: on MACHINE: no slot is free here`); `./target` isn't updated. What fails there runs
+  here again: the last run counts. To keep one here: `MMRC_OFFLOAD=off`.
 - **Other platforms:** name the target and nothing else: `cargo test --target
   x86_64-unknown-linux-gnu` (`build`, `test`, `run`, `bench`, `nextest run`). It runs on the
   farm's machine of that platform (`mmrc: on MACHINE`), on a copy of the checkout without what
@@ -84,18 +86,15 @@ in any number of checkouts and worktrees.
   (`env!("CARGO_MANIFEST_DIR")`) are the exception: they build once per checkout.
 - **One target dir per worktree** (cargo's default `target/`). A `CARGO_TARGET_DIR` shared
   by worktrees makes their builds wait on cargo's lock and redo each other's work.
-- **Keep flags the same across commands.** A different `RUSTFLAGS`, feature set, profile,
-  target or toolchain is a different compile of every unit it touches. `cargo check` and
-  `cargo build` are separate compiles (metadata only, and full), and so are `clippy` and
-  `test` builds of a crate.
-- **One command over many.** `cargo test --workspace` schedules the whole graph at once; several
-  `cargo test -p` runs in parallel wait on cargo's locks. To check one crate, `-p` is right.
-- **Builds in parallel share work.** Two builds of the same crates compile each unit once;
-  the second waits for the first's result (`waiting ... for an identical compile`). Starting
-  the same build in two worktrees costs about one build.
-- **Look before starting more builds:** `mmrc status --json` gives `slots_total`,
-  `slots_in_use`, `waiting` (compiles queued), `builds` and `peers`. When every slot is in
-  use and compiles are queued, another build only waits in the same queue.
+- **Keep flags the same across commands.** A different `RUSTFLAGS`, feature set, profile, target or
+  toolchain is a different compile of every unit it touches. `check`, `build`, `clippy` and `test`
+  are separate compiles of a crate.
+- **One command over many.** `cargo test --workspace` schedules the whole graph at once. To check
+  one crate, `-p` is right.
+- **Builds in parallel share work.** Two builds of the same crates compile each unit once; the
+  second waits for the first's result (`waiting ... for an identical compile`).
+- **Look before starting more builds:** `mmrc status --json` gives `slots_total`, `slots_in_use`,
+  `waiting` (compiles queued), `builds` and `peers`.
 - **Choosing machines** is the user's call: placement rules (`mmrc send [--json]` shows them),
   or `MMRC_SEND_TO` and `MMRC_LOCAL_COMPILES` for one build. A build waiting for a machine a
   rule chose says so: report that, never override it.
@@ -143,8 +142,8 @@ A closing line follows when the wait ends, e.g. `got a compile slot after 40 s`.
 - On a mmrc error, run `mmrc doctor` and show its output to the user.
 - Don't run farm actions (`mmrc farm <action>`, or their keys in `mmrc top`), change placement
   rules (`mmrc send ...`), whose builds go first (`mmrc priority ...`) or the machine's modes
-  (`mmrc dev ...`, `mmrc incremental ...`) unless the user asks for that one, and never add
-  `--yes` on your own. Looking is fine: `mmrc farm status --json`, `mmrc send`, `mmrc dev`.
+  (`mmrc dev ...`, `mmrc incremental ...`, `mmrc offload ...`) unless the user asks for that one,
+  and never add `--yes` on your own. Looking is fine: `mmrc farm status --json`, `mmrc send`.
 
 ## Checking a build
 
@@ -153,8 +152,9 @@ A closing line follows when the wait ends, e.g. `got a compile slot after 40 s`.
 Run it from the checkout or worktree. It lists the units running, queued or waiting for
 another build, how long the oldest has waited and what to do. The JSON has `builds` (each:
 `dir`, `target_dir`, `running`, `queued`, `following` as [crate, leader's dir], `remote` as
-[crate, peer], `waiting` as [crate, machines], `oldest_wait_secs`, `kept` as [crate, why it was not sent]), `fallbacks_today` and `fallback_reasons` (compiles run
-without the daemon today), `janitor` (target dirs reclaimed lately) and `daemon_error`.
+[crate, peer], `waiting` as [crate, machines], `oldest_wait_secs`, `kept` as [crate, why it was
+not sent]), `fallbacks_today` and `fallback_reasons` (compiles run without the daemon today),
+`janitor` (target dirs reclaimed lately) and `daemon_error`.
 
 ## Troubleshooting
 

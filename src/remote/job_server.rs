@@ -563,7 +563,24 @@ fn serve(
     } else {
         args
     };
-    let mut env = scratch_env(&spec.env, &spec.roots, job.path(), &spec.own_env);
+    let aliased = if unix_on_windows || !super::alias::takes(&client_args) {
+        Vec::new()
+    } else {
+        alias_sources(&spec, job.path())?
+    };
+    let own: &[String] = match super::alias::takes(&client_args) {
+        true => &[],
+        false => &spec.own_env,
+    };
+    let mut env = scratch_env(&spec.env, &spec.roots, job.path(), own);
+    for n in &aliased {
+        let value = spec
+            .env
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.clone());
+        env.extend(super::alias::alias(n).zip(value));
+    }
     let dev = peer_link.as_ref().map(|(d, _)| d.as_path());
     let own = peer_env(job.path(), dev, spec.links && !own_lld)?;
     set_own(&mut env, own);
@@ -580,7 +597,8 @@ fn serve(
     if let Some(o) = written_outside(&crate::outputs::expected_outputs(&parsed), job.path()) {
         bail!("a job output lies outside the job: {}", o.display());
     }
-    let back = |b: &[u8]| strip_scratch(b, job.path(), unix_on_windows);
+    let back =
+        |b: &[u8]| super::alias::restored(&strip_scratch(b, job.path(), unix_on_windows), &aliased);
 
     let started = SystemTime::now();
     // Long-lived next to the daemon's other threads' `Command::output` calls: it gets its
@@ -712,7 +730,7 @@ fn serve(
                         PeerReply::Stderr(line)
                     },
                 )?;
-                if metadata {
+                if metadata && aliased.is_empty() {
                     early = stream_clean_rmeta(
                         state,
                         conn,
@@ -798,6 +816,7 @@ fn serve(
         &spec.earlier,
         kept.zip(inbox.as_ref()),
         own_roots,
+        &aliased,
     )
 }
 
@@ -1051,10 +1070,14 @@ fn send_results(
     earlier: &[(String, Digest)],
     kept: Option<(&Kept, &std::sync::mpsc::Receiver<PeerMsg>)>,
     own_roots: Option<&[String]>,
+    aliased: &[String],
 ) -> anyhow::Result<()> {
     let (kept, inbox) = (kept.map(|k| k.0), kept.map(|k| k.1));
     let reading = Instant::now();
-    let needles = crate::bitscan::with_packed(parsed, needles(job.path(), &state.paths.dir));
+    let mut needles = needles(job.path(), &state.paths.dir);
+    // The other name of a variable in the program itself (what a failed `assert!` prints).
+    needles.extend((aliased.iter()).filter_map(|n| Some(super::alias::alias(n)?.into_bytes())));
+    let needles = crate::bitscan::with_packed(parsed, needles);
     let back = |b: &[u8]| strip_scratch(b, job.path(), named.is_some());
     // The `.d` names the client's paths by design and is not scanned, nor are a link's side
     // files, which name the job's scratch dir ([`crate::outputs::is_link_side_file`]); every
@@ -1084,6 +1107,9 @@ fn send_results(
             return Ok(());
         }
         dep_text = strip_dep_info(&b, job.path(), named.is_some());
+        if !aliased.is_empty() {
+            dep_text = super::alias::restored_dep_info(&dep_text, aliased);
+        }
         crate::daemon::ingest::write_atomic(d, &dep_text, 0o644)?;
     }
     let files = all_outputs(parsed, started);
@@ -1979,6 +2005,32 @@ fn materialize(
         progress();
     }
     Ok(())
+}
+
+/// Give the variables of `spec.own_env` their other name ([`super::alias`]) in the job's copies of
+/// its sources: those that got it somewhere.
+fn alias_sources(spec: &JobSpec, job: &Path) -> anyhow::Result<Vec<String>> {
+    if spec.own_env.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut any = false;
+    for i in spec.inputs.iter().filter(|i| i.path.ends_with(".rs")) {
+        let at = under(job, &i.path)?;
+        // One at an output's path was not placed.
+        let Ok(source) = std::fs::read(&at) else {
+            continue;
+        };
+        if let Some(b) = super::alias::rewritten(&source, &spec.own_env) {
+            // Beside it, then in its place: it may be the store's own blob, by a hard link.
+            crate::daemon::ingest::write_atomic(&at, &b, 0o644)?;
+            any = true;
+        }
+    }
+    Ok(if any {
+        spec.own_env.clone()
+    } else {
+        Vec::new()
+    })
 }
 
 /// What occurs in no remote output: the job's scratch dir and this daemon's state dir, as given

@@ -126,6 +126,9 @@ pub struct Cross {
     /// ([`crate::remote::crossing::PathFit::UnixOnWindows`]): its source paths are absolute and
     /// it has no code with debuginfo ([`crate::remote::job_client::crosses_path_style`]).
     pub any_style: bool,
+    /// The unit may load proc-macros, which are built for this machine's host: only a peer of
+    /// that host takes it.
+    pub macros: bool,
 }
 
 /// What a peer must have to compile a unit.
@@ -210,7 +213,8 @@ impl Wants {
     /// What the peer that sent `w` must have: `native` if it runs this toolchain's host's
     /// programs (natively, or emulated: [`Welcome::runs`]) or lists a toolchain of its
     /// identity, else `cross` if the peer writes paths as this machine does, or is a Windows
-    /// peer and the unit may go to one ([`Cross::any_style`]).
+    /// peer and the unit may go to one ([`Cross::any_style`]); only one of this machine's host
+    /// for a unit that may load macros ([`Cross::macros`]).
     pub fn for_peer(&self, w: &Welcome) -> Option<Want> {
         use crate::remote::crossing::{PathFit, path_fit};
         if self.bitcode && crate::farm::upgrade::compare(&w.version, SCANS_BITCODE).is_lt() {
@@ -225,6 +229,7 @@ impl Wants {
                 Some(Want::Toolchain(tc.clone()))
             }
             _ => (self.cross.clone())
+                .filter(|c| !c.macros || w.host_triple == c.tc.host)
                 .filter(|c| match path_fit(&c.tc.host, &w.host_triple) {
                     PathFit::Same => true,
                     PathFit::UnixOnWindows => c.any_style,
@@ -5749,6 +5754,7 @@ pub(crate) mod tests {
             target: "aarch64-apple-darwin".into(),
             identity: [7; 32],
             any_style: false,
+            macros: false,
         });
         let same = fake("same", 1, 8, load(8, 6), Instant::now(), &[tc.fingerprint]);
         let other = fake("other", 2, 8, load(8, 0), Instant::now(), &[[7; 32]]);
@@ -5787,6 +5793,25 @@ pub(crate) mod tests {
             pick(&elsewhere),
             Some(("other".into(), Want::Target(cross.clone())))
         );
+        // One that loads macros, built for this host, only goes to a peer of it.
+        let macros = Cross {
+            tc: tc.clone(),
+            clippy: false,
+            target: "aarch64-apple-ios".into(),
+            identity: [7; 32],
+            any_style: false,
+            macros: true,
+        };
+        let macros = Wants {
+            native: None,
+            cross: Some(Arc::new(macros)),
+            links: false,
+            bitcode: false,
+        };
+        for h in ps.connected() {
+            let takes = h.want(&macros).is_some();
+            assert_eq!(takes, h.host() == "same", "{}", h.host());
+        }
         // A peer of another host that lists a toolchain of this one's identity runs it.
         rewelcome(&other, |w| {
             w.toolchains = vec![ToolchainInfo {
@@ -5836,6 +5861,7 @@ pub(crate) mod tests {
                 target: tc.host.clone(),
                 identity: [7; 32],
                 any_style,
+                macros: false,
             })),
             links: false,
             bitcode: false,
@@ -5878,6 +5904,7 @@ pub(crate) mod tests {
                 target: tc.host.clone(),
                 identity: [7; 32],
                 any_style: false,
+                macros: false,
             })),
             links: false,
             bitcode: false,
@@ -6345,6 +6372,7 @@ pub(crate) mod tests {
             target: tc.host.clone(),
             identity: [7; 32],
             any_style: false,
+            macros: false,
         }));
         assert!(h.links_alike(&cross));
     }

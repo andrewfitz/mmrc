@@ -14,6 +14,8 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod idle;
+
 /// Longest the daemon may say nothing while a command runs elsewhere (it beats every 4 s).
 const SILENCE: Duration = Duration::from_secs(60);
 
@@ -22,6 +24,9 @@ const CROSS_ENV: &str = "MMRC_CROSS";
 
 /// Where cargo-zigbuild is told its zig is.
 const ZIG_ENV: &str = "CARGO_ZIGBUILD_ZIG_PATH";
+
+/// The exit code of a command whose output nobody reads any more.
+const CLOSED: i32 = 141;
 
 /// How long to try to reach the daemon.
 const REACH: Duration = Duration::from_secs(10);
@@ -48,6 +53,9 @@ pub(crate) fn elsewhere_plain(args: Vec<OsString>) -> Left {
 
 fn left_of(args: Vec<OsString>, plain: bool) -> Left {
     let Some(job) = Job::of(&args, plain) else {
+        if let Some(code) = idle::run(&args, plain) {
+            return Left::Exit(code);
+        }
         for_cargo(&args);
         return Left::Cargo(args);
     };
@@ -254,7 +262,7 @@ impl Job {
                 },
             };
             let r = RunRequest { to, ..r };
-            match ask(&r, self.work == Work::Runs && !self.nextest) {
+            match ask(&r, self.work == Work::Runs && !self.nextest, &mut |_| {}) {
                 RunEnd::Exit(code) => return Some(code),
                 RunEnd::NotStarted(why) => {
                     eprintln!("mmrc: not there: {why}");
@@ -266,6 +274,8 @@ impl Job {
                     again = false;
                     eprintln!("mmrc: lost {why}: building again");
                 }
+                // Only told of a command that asked for it.
+                RunEnd::Wrote(_) => return Some(0),
                 RunEnd::Lost(why) => {
                     eprintln!("mmrc: lost {why}; the command did not finish: run it again");
                     return Some(101);
@@ -336,22 +346,7 @@ impl Job {
                 c
             }
             (None, tool) => {
-                let mut c = if self.pooled() {
-                    // Never by the `cargo` shim's name: that would take `cargo` for an argument.
-                    let me = crate::service::mmrc_program().unwrap_or_else(|_| "mmrc".into());
-                    let mut c = std::process::Command::new(me);
-                    c.arg("cargo").args(args);
-                    c
-                } else {
-                    let mut c = std::process::Command::new(crate::pool::cargo_bin());
-                    match super::cargo::invocation_args(&args) {
-                        Some((add, _)) => {
-                            c.args(crate::cargo_config::with_config_args(&args, &add))
-                        }
-                        None => c.args(&args),
-                    };
-                    c
-                };
+                let mut c = self.cargo_here(&args);
                 if let Some(path) = path {
                     c.env("PATH", path);
                 }
@@ -378,16 +373,34 @@ impl Job {
                 eprintln!("mmrc: it builds for {target}; NOT RUN: no machine here runs it");
                 101
             }
-            Ok(st) => {
-                // What a signal ended ends this too, as a shell expects of it.
-                let died = || crate::sys::exit_signal(&st).map(crate::wrapper::die_of);
-                st.code().or_else(died).unwrap_or(101)
-            }
-            Err(e) => {
-                eprintln!("mmrc: cannot run {:?}: {e}", c.get_program());
-                127
-            }
+            run => ended(&c, run),
         })
+    }
+
+    /// Cargo with `args`, as this command would start it here.
+    fn cargo_here(&self, args: &[OsString]) -> std::process::Command {
+        if self.pooled() {
+            // Never by the `cargo` shim's name: that would take `cargo` for an argument.
+            let me = crate::service::mmrc_program().unwrap_or_else(|_| "mmrc".into());
+            let mut c = std::process::Command::new(me);
+            c.arg("cargo").args(args);
+            return c;
+        }
+        let mut c = std::process::Command::new(crate::pool::cargo_bin());
+        match super::cargo::invocation_args(args) {
+            Some((add, _)) => c.args(crate::cargo_config::with_config_args(args, &add)),
+            None => c.args(args),
+        };
+        c
+    }
+
+    /// Run the command here as it is, to its end: its exit code.
+    fn run_here(&self) -> i32 {
+        for_cargo(&self.args);
+        let mut c = self.cargo_here(&self.args);
+        c.env(<crate::offload::Mode as crate::choices::Choice>::ENV, "off");
+        let ran = self.wait_for(&mut c);
+        ended(&c, ran)
     }
 
     /// Whether a cargo started for this command builds in the pool.
@@ -532,7 +545,11 @@ impl Job {
 
     /// Cargo's arguments on the other machine, and what comes back.
     fn args_there(&self, target: &str) -> Result<(Vec<String>, Back), String> {
-        let args = for_targets(&self.args, &[target.to_string()]);
+        self.args_from(for_targets(&self.args, &[target.to_string()]))
+    }
+
+    /// [`Job::args_there`], of `args`.
+    fn args_from(&self, args: Vec<OsString>) -> Result<(Vec<String>, Back), String> {
         let mut args = (args.into_iter())
             .map(|a| a.into_string())
             .collect::<Result<Vec<String>, _>>()
@@ -610,6 +627,21 @@ impl Job {
             args.insert(at + 1, format);
         }
         Ok((args, Back::Built { json }))
+    }
+}
+
+/// The exit code of `c`, which was `ran` to its end here.
+fn ended(c: &std::process::Command, ran: std::io::Result<std::process::ExitStatus>) -> i32 {
+    match ran {
+        Ok(st) => {
+            // What a signal ended ends this too, as a shell expects of it.
+            let died = || crate::sys::exit_signal(&st).map(crate::wrapper::die_of);
+            st.code().or_else(died).unwrap_or(101)
+        }
+        Err(e) => {
+            eprintln!("mmrc: cannot run {:?}: {e}", c.get_program());
+            127
+        }
     }
 }
 
@@ -833,12 +865,19 @@ fn goes(name: &str, allow: &[String]) -> bool {
         "RUST_TEST_THREADS",
         "RUST_TEST_NOCAPTURE",
         "SOURCE_DATE_EPOCH",
+        "CI",
+        "NO_COLOR",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "FORCE_COLOR",
     ];
     const PREFIXES: &[&str] = &[
         "CARGO_PROFILE_",
         "CARGO_TERM_",
         "CARGO_UNSTABLE_",
         "NEXTEST_",
+        "PROPTEST_",
+        "QUICKCHECK_",
     ];
     allow.iter().any(|a| a == name)
         || NAMES.contains(&name)
@@ -1052,8 +1091,8 @@ pub(crate) fn machines() -> Vec<Machine> {
 }
 
 /// Have the daemon run `r` on its machine, its output passed on, and its input if it `reads` any
-/// (else what is piped into this process is left for who comes after).
-fn ask(r: &RunRequest, reads: bool) -> RunEnd {
+/// (else what is piped into this process is left for who comes after). `seen` is shown its stderr.
+fn ask(r: &RunRequest, reads: bool, seen: &mut dyn FnMut(&[u8])) -> RunEnd {
     let paths = crate::config::paths();
     let mut s = match crate::wrapper::connect_daemon(&paths, REACH, &|_| {}) {
         Ok((s, _)) => s,
@@ -1073,7 +1112,10 @@ fn ask(r: &RunRequest, reads: bool) -> RunEnd {
                 let mut o = std::io::stdout().lock();
                 o.write_all(&b).and_then(|()| o.flush())
             }
-            Ok(ServerMsg::Stderr(b)) => std::io::stderr().lock().write_all(&b),
+            Ok(ServerMsg::Stderr(b)) => {
+                seen(&b);
+                std::io::stderr().lock().write_all(&b)
+            }
             Ok(ServerMsg::Remote { .. }) => {
                 started = true;
                 if !reads {
@@ -1094,7 +1136,7 @@ fn ask(r: &RunRequest, reads: bool) -> RunEnd {
             Err(e) => return RunEnd::NotStarted(format!("mmrc's daemon: {e}")),
         };
         if written.is_err() {
-            return RunEnd::Exit(141);
+            return RunEnd::Exit(CLOSED);
         }
     }
 }

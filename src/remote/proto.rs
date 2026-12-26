@@ -335,6 +335,9 @@ pub enum Back {
     /// Those cargo leaves in the profile's dir, and its test binaries. `json`: cargo's messages,
     /// which name them, are the client's too.
     Built { json: bool },
+    /// None, but the client hears which files of its checkout the command changed there: it is
+    /// one that could as well run on the client ([`crate::offload`]).
+    Changed,
 }
 
 /// One file of a [`RunSpec`].
