@@ -5888,6 +5888,8 @@ mod tests {
                     page: 1,
                     free: 60 * GIB,
                     physical: 64 * GIB,
+                    // As macOS: elsewhere there is plenty.
+                    uncompressed_pct: 90,
                     level: 1,
                     swap_total: 10 * GIB,
                     swap_used: 95 * GIB / 10,

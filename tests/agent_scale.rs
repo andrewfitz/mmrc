@@ -1168,13 +1168,7 @@ fn exe_replaced_daemon_hands_over() {
     replace_binary(&bin);
     // The next connection shows the replacement.
     let _ = status_json(&b.dir);
-    let pid_file = b.dir.join("daemon.pid");
-    wait_for("the new daemon", || {
-        std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|t| t.trim().parse::<Pid>().ok())
-            .is_some_and(|p| p != old)
-    });
+    wait_for("the new daemon", || answers_after(&b.dir, old));
     // The old daemon's two compiles hold both slots: the new one shows them in use and admits
     // none of the 5 (its pool is at least 1, so one may run).
     wait_for("the 5 handed back and queued in the new daemon", || {
@@ -1296,6 +1290,12 @@ fn daemon_pid(dir: &Path) -> Option<Pid> {
     std::fs::read_to_string(dir.join("daemon.pid"))
         .ok()
         .and_then(|t| t.trim().parse().ok())
+}
+
+/// Another daemon than `old` answers in `dir`. It names itself in `daemon.pid` before it does:
+/// until then what is asked still reaches the old one, with what waits there.
+fn answers_after(dir: &Path, old: Pid) -> bool {
+    status_json(dir).is_some_and(|s| s["pid"].as_u64() != Some(old as u64))
 }
 
 /// Wait until the supervisor's second daemon runs and has written its pid. (That may be one an
@@ -1463,13 +1463,7 @@ fn a_unit_the_old_daemon_compiles_is_not_compiled_again() {
     wait_for("x compiling", || b.at_gate() == 1);
     replace_binary(&bin);
     let _ = status_json(&b.dir);
-    let pid_file = b.dir.join("daemon.pid");
-    wait_for("the new daemon", || {
-        std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|t| t.trim().parse::<Pid>().ok())
-            .is_some_and(|p| p != old)
-    });
+    wait_for("the new daemon", || answers_after(&b.dir, old));
     let mut again = Wrappers(vec![b.unit_x("2", None)]);
     wait_for(
         "the new daemon's request waiting for the old compile",

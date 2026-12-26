@@ -152,6 +152,11 @@ impl MemInputs {
     /// hours with memory to spare (measured on a 48 GiB machine: 10 GiB available, nothing
     /// swapped out, 2 of 16 slots in use). What is available decides there, without the idle
     /// memory ([`MemInputs::compressible`]).
+    ///
+    /// Elsewhere neither says anything while there is plenty ([`PLENTY_DIVISOR`]): programs that
+    /// wait for memory of theirs that went to swap earlier, or that read more files than fit, stall
+    /// however much is free, and holding compiles back does not help them (seen: 31 of 62 GiB
+    /// available, tasks stalled 12% of the time, 4 of 32 slots in use and 65 compiles waiting).
     pub fn sample(&self, swapout_rate: f64, warn_rate: u64, swapping: bool) -> MemSample {
         let mut pages = self.free + self.inactive.min(self.file_backed) + self.purgeable;
         if !swapping {
@@ -166,8 +171,12 @@ impl MemInputs {
         if swapout_rate > warn_rate as f64 {
             pressure = pressure.max(Pressure::Warn);
         }
+        let available = pages.saturating_mul(self.page);
+        if !compressor_says && available >= self.physical / PLENTY_DIVISOR {
+            pressure = Pressure::Normal;
+        }
         MemSample {
-            available: pages.saturating_mul(self.page),
+            available,
             physical: self.physical,
             pressure,
         }
@@ -194,6 +203,10 @@ impl MemInputs {
         anonymous / 2 * u64::from(over.min(span)) / u64::from(span)
     }
 }
+
+/// With this part of RAM available, not counting idle memory, there is plenty
+/// ([`MemInputs::sample`]).
+const PLENTY_DIVISOR: u64 = 4;
 
 /// With this percent of RAM uncompressed (or more), all of [`MemInputs::compressible`] counts,
 /// and with [`COMPRESS_NONE_PCT`] (or less) none: macOS itself reports pressure a little below
@@ -1246,11 +1259,15 @@ pub(crate) mod tests {
             .sample(0.0, 256, false);
         assert_eq!(s.available, (1_572_864 + 5_242_880) * 1024);
         assert!(linux_inputs("MemFree: 1 kB\n", "", None, 1).is_err());
-        // The PSI level is the pressure.
-        let s = linux_inputs(MEMINFO, "", None, 4)
-            .unwrap()
-            .sample(0.0, 256, false);
-        assert_eq!(s.pressure, Pressure::Critical);
+        // The PSI level is the pressure, but not while there is plenty: over half the RAM here.
+        let level = |meminfo: &str, swapouts: f64| {
+            let i = linux_inputs(meminfo, "", None, 4).unwrap();
+            i.sample(swapouts, 256, true).pressure
+        };
+        assert_eq!(level(MEMINFO, 0.0), Pressure::Normal);
+        assert_eq!(level(MEMINFO, 5000.0), Pressure::Normal);
+        let less = MEMINFO.replace("18874368", "8100000");
+        assert_eq!(level(&less, 0.0), Pressure::Critical);
     }
 
     /// Linux in an 8 GiB container on a big host: `/proc/meminfo` shows the host; the cgroup's

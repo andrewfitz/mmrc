@@ -1998,6 +1998,7 @@ mod tests {
 
     /// A daemon that is replaced waits for the jobs it has, but not for a session nothing was
     /// asked on, ends the control sessions, and takes no new job.
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn a_daemon_that_is_replaced_ends_its_jobs_first() {
         let (_td, st) = state(|o| o.load_every = Duration::from_millis(50));

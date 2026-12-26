@@ -58,8 +58,11 @@ pub struct Stores {
     devices: Option<Vec<(PathBuf, u64)>>,
     /// Test overrides of the store cap and of free space.
     hooks: Hooks,
-    /// Background eviction is held off ([`Stores::hold_eviction`]).
+    /// Background eviction is held off ([`Stores::hold_eviction`]), and since when.
     eviction_held: std::sync::atomic::AtomicBool,
+    held_since: Mutex<Option<Instant>>,
+    /// When the upkeep last had a store cut back to its cap ([`Stores::index_tick`]).
+    cut_back: Mutex<Option<Instant>>,
     /// The config in force (its cap and free-space floor are read at each check), kept equal
     /// to the daemon's by `State::set_config`.
     cfg: RwLock<Arc<Config>>,
@@ -170,6 +173,8 @@ impl Stores {
             devices: None,
             hooks: opts.hooks.clone(),
             eviction_held: std::sync::atomic::AtomicBool::new(false),
+            held_since: Mutex::default(),
+            cut_back: Mutex::default(),
             cfg: RwLock::new(cfg),
             hygiene: Hygiene {
                 hooks: opts.hooks.clone(),
@@ -751,7 +756,7 @@ impl Stores {
     pub fn make_room(&self) -> bool {
         let root = &self.default_root;
         if self.hygiene.janitor.is_none()
-            || self.eviction_held.load(Ordering::Relaxed)
+            || self.no_eviction()
             || !self.in_folder(root)
             || self.hung(root).is_some()
             || !root.is_dir()
@@ -832,9 +837,7 @@ impl Stores {
 
     /// Run an eviction pass over `store` on a thread of its own, unless one is running.
     pub fn evict_in_background(&self, store: &Arc<Store>) {
-        if self
-            .eviction_held
-            .load(std::sync::atomic::Ordering::Relaxed)
+        if self.no_eviction()
             // Its drive hangs or is unplugged: nothing there can be told or freed.
             || self.hung(store.root()).is_some()
             || !store.root().is_dir()
@@ -922,14 +925,25 @@ impl Stores {
 
     /// Hold background eviction off (`on`), or let it run again: while another daemon serves
     /// the same stores (a handoff), neither evicts.
+    /// But not for longer than [`HOLD_MAX`]: a daemon that ends its jobs for other machines
+    /// takes hours, and a drive is full before that. What it wrote last is what goes last.
     pub fn hold_eviction(&self, on: bool) {
-        self.eviction_held
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+        *self.held_since.lock().unwrap_or_else(|p| p.into_inner()) = on.then(Instant::now);
+        self.eviction_held.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether no store is cut back now ([`Stores::hold_eviction`]).
+    fn no_eviction(&self) -> bool {
+        self.eviction_held.load(Ordering::Relaxed)
+            && (self.held_since.lock().unwrap_or_else(|p| p.into_inner()))
+                .is_none_or(|t| t.elapsed() < HOLD_MAX)
     }
 
     /// One second of upkeep of the open stores' indexes: each is saved for the next start once
     /// enough of it changed ([`Store::save_index`]), and one entry of each is checked
-    /// ([`Store::check_an_entry`]).
+    /// ([`Store::check_an_entry`]). One past its cap is cut back, at most every [`CUT_BACK_EVERY`]:
+    /// what other machines send for their jobs comes in without [`Stores::after_store_write`],
+    /// tens of GiB between two periodic passes.
     pub fn index_tick(&self) {
         for s in self.open_stores() {
             if self.hung(s.root()).is_some() || !s.present() {
@@ -938,6 +952,14 @@ impl Stores {
             s.check_an_entry();
             if s.index_save_due() {
                 self.save_index(&s, false);
+            }
+            if s.indexed() && s.over_cap() && !s.resting() {
+                let mut last = self.cut_back.lock().unwrap_or_else(|p| p.into_inner());
+                if last.is_none_or(|t| t.elapsed() >= CUT_BACK_EVERY) {
+                    *last = Some(Instant::now());
+                    drop(last);
+                    self.evict_in_background(&s);
+                }
             }
         }
     }
@@ -1032,10 +1054,7 @@ impl Stores {
     /// The periodic eviction pass: every open store (in the background, one pass per store at
     /// a time; a vanished volume only logs), and the target-dir pools.
     pub fn evict(&self) {
-        if self
-            .eviction_held
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.no_eviction() {
             return;
         }
         for s in self.open_stores() {
@@ -1124,6 +1143,17 @@ fn roots_in(cfg: &Config, default_root: &Path) -> Vec<PathBuf> {
 /// its blobs share blocks with clones in target dirs.
 const SHARED_BATCH_PERCENT: u64 = 10;
 
+/// Batches together say so only once they hold this much: the oldest files of a store are
+/// mostly small ones, and a few of those say nothing of the rest (seen: a store 40 GiB past its
+/// cap, on a drive with 11 GiB free, whose passes all ended after some 100 KB).
+const SHARED_TELLS: u64 = 64 << 20;
+
+/// See [`Stores::hold_eviction`].
+const HOLD_MAX: Duration = Duration::from_secs(600);
+
+/// See [`Stores::index_tick`].
+const CUT_BACK_EVERY: Duration = Duration::from_secs(60);
+
 impl Hygiene {
     /// Enter or leave emergency on `store` by `free`, the free space on the store's own volume:
     /// below `emergency_free` it begins (`emergency_entered`, and the janitor at once), at
@@ -1204,9 +1234,9 @@ impl Hygiene {
     /// One eviction pass over `store`: down to its cap, or further by however much its volume
     /// is short of `floor` bytes free and the store has not already given up (see
     /// [`Store::evict_for`]). Free space is read once, as the pass starts. Short of the floor,
-    /// each batch of deletes is measured by its private bytes ([`store::Batch`]): a batch of
-    /// which less than 10% was private freed nothing (its blocks are shared with clones in
-    /// target dirs), and stops deleting for this pass (`eviction_stopped_shared`); the
+    /// the deletes are measured by their private bytes ([`store::Batch`]), [`SHARED_TELLS`] at a
+    /// time: where less than 10% was private they freed nothing (the blocks are shared with
+    /// clones in target dirs), and that stops deleting for this pass (`eviction_stopped_shared`); the
     /// janitor, which runs next, makes room instead. What other writers do to free space
     /// meanwhile never stops it.
     fn evict_pass(&self, store: &Store, floor: u64) -> io::Result<u64> {
@@ -1221,25 +1251,34 @@ impl Hygiene {
         if free.is_none_or(|f| f >= floor) {
             return store.evict_for(free, floor);
         }
+        let mut all = (0u64, 0u64);
         store.evict_for_measured(free, floor, &mut |b| {
             let Some(private) = b.private else {
                 return true;
             };
-            if private >= b.bytes / 100 * SHARED_BATCH_PERCENT {
+            all = (all.0 + b.bytes, all.1 + private);
+            if all.0 < SHARED_TELLS {
+                return true;
+            }
+            let (bytes, private) = std::mem::take(&mut all);
+            if private >= bytes / 100 * SHARED_BATCH_PERCENT {
                 return true;
             }
             self.stats
                 .eviction_stopped_shared
                 .fetch_add(1, Ordering::Relaxed);
-            crate::log::limited_for("eviction_stopped_shared", &store.root().to_string_lossy(), |n| {
-                tracing::info!(
-                    "eviction of {}: deleting {} bytes freed {private}: their blocks are shared \
-                     with target dirs; stopped{}",
-                    store.root().display(),
-                    b.bytes,
-                    crate::log::more(n)
-                )
-            });
+            crate::log::limited_for(
+                "eviction_stopped_shared",
+                &store.root().to_string_lossy(),
+                |n| {
+                    tracing::info!(
+                        "eviction of {}: deleting {bytes} bytes freed {private}: their blocks are \
+                     shared with target dirs; stopped{}",
+                        store.root().display(),
+                        crate::log::more(n)
+                    )
+                },
+            );
             false
         })
     }
@@ -1266,6 +1305,37 @@ mod tests {
         });
         assert!(opened.iter().all(|o| Arc::ptr_eq(o, &opened[0])));
         assert_eq!(st.stores.opens(), 1);
+    }
+
+    /// What other machines send for their jobs tells nobody that the store is past its cap: the
+    /// upkeep sees it.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_upkeep_cuts_a_store_back_to_its_cap() {
+        let td = tempfile::tempdir().unwrap();
+        let p = paths(td.path());
+        let mut opts = Options::for_paths(&p);
+        opts.store_root = td.path().join("store");
+        opts.hooks.set_cap_bytes(100_000);
+        let st = State::new(&p, Config::default(), opts);
+        let s = st.stores.store_for(None).unwrap();
+        s.wait_indexed();
+        s.begin_eviction_wait();
+        s.end_eviction();
+        let src = td.path().join("f");
+        for i in 0..40u8 {
+            std::fs::write(&src, vec![i; 10_000]).unwrap();
+            s.pending(&[]).put_blob(&src).unwrap();
+        }
+        std::fs::remove_file(&src).unwrap();
+        s.refresh_charges();
+        assert!(s.over_cap());
+        let by = Instant::now() + Duration::from_secs(20);
+        while s.over_cap() {
+            assert!(Instant::now() < by, "{} bytes left", s.charged());
+            st.stores.index_tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The index is saved by the upkeep, at the end and before a handover, but not while another

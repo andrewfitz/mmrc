@@ -443,11 +443,15 @@ impl Shared {
     /// Tests: out of file descriptors for the next [`Shared::short`] reads.
     #[cfg(test)]
     fn fail_short(&self) -> io::Result<()> {
-        let take = |n: u64| n.checked_sub(1);
-        match (self.short).try_update(Ordering::Relaxed, Ordering::Relaxed, take) {
-            Ok(_) => Err(io::Error::from_raw_os_error(libc::EMFILE)),
-            Err(_) => Ok(()),
+        let mut left = self.short.load(Ordering::Relaxed);
+        while left > 0 {
+            let less = left - 1;
+            match (self.short).compare_exchange(left, less, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EMFILE)),
+                Err(now) => left = now,
+            }
         }
+        Ok(())
     }
 }
 
