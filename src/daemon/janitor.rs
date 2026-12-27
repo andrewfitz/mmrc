@@ -785,9 +785,9 @@ fn cargo_like(name: &std::ffi::OsStr) -> bool {
 }
 
 /// The paths a cargo-like process names: absolute paths in its arguments (`-Ldependency=<p>`
-/// too), the target dirs it builds in (`--target-dir`, `CARGO_TARGET_DIR`,
-/// `CARGO_BUILD_TARGET_DIR`, and `<ancestor>/target` of each `--manifest-path`), and the dirs of
-/// its manifests.
+/// too), the target dirs it builds in (`--target-dir`, `--config build.target-dir=<p>` and
+/// `build.build-dir=<p>`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`,
+/// and `<ancestor>/target` of each `--manifest-path`), and the dirs of its manifests.
 #[derive(Debug, Default)]
 struct Claims {
     paths: Vec<PathBuf>,
@@ -838,10 +838,28 @@ impl Roots {
 impl Proc {
     fn cargo_like(&self) -> bool {
         let named = |p: &Path| p.file_name().is_some_and(cargo_like);
+        if self.only_watches() {
+            return false;
+        }
         self.exe.as_deref().is_some_and(named)
             || (self.args.as_ref())
                 .and_then(|(argv, _)| argv.first())
                 .is_some_and(|a0| named(Path::new(a0)))
+    }
+
+    /// It runs for hours where it was started and runs nothing built there itself: `mmrc top`,
+    /// the menu bar, `cargo watch` (whose cargo is a process of
+    /// its own).
+    fn only_watches(&self) -> bool {
+        let Some((argv, _)) = &self.args else {
+            return false;
+        };
+        let is = |i: usize, n: &str| {
+            (argv.get(i).map(Path::new))
+                .and_then(Path::file_name)
+                .is_some_and(|a| crate::sys::fs::program_name(a) == Some(n))
+        };
+        is(0, "cargo-watch") || is(0, "mmrc") && (is(1, "top") || is(1, "menubar"))
     }
 
     /// What this cargo-like process names; `None` if that can't be told (its argv or
@@ -862,6 +880,9 @@ impl Proc {
         while let Some(a) = it.next() {
             let b = a.as_bytes();
             c.paths.extend(paths_in(a).map(resolved));
+            if let Some(dir) = configured_dir(b) {
+                c.targets.push(abs(dir.as_ref())?);
+            }
             for (flag, is_target) in [(&b"--target-dir"[..], true), (b"--manifest-path", false)] {
                 let value = if b == flag {
                     it.next().cloned()
@@ -892,7 +913,11 @@ impl Proc {
         // Where it can be read: macOS shows no process's environment to another.
         for e in env {
             let b = e.as_bytes();
-            for key in [&b"CARGO_TARGET_DIR="[..], b"CARGO_BUILD_TARGET_DIR="] {
+            for key in [
+                &b"CARGO_TARGET_DIR="[..],
+                b"CARGO_BUILD_TARGET_DIR=",
+                b"CARGO_BUILD_BUILD_DIR=",
+            ] {
                 let named = b.len() > key.len()
                     && if cfg!(windows) {
                         b[..key.len()].eq_ignore_ascii_case(key)
@@ -906,6 +931,22 @@ impl Proc {
         }
         Some(c)
     }
+}
+
+/// The dir argument `a` has cargo build in: `build.target-dir="<p>"` or `build.build-dir="<p>"`,
+/// the value of a `--config` (or all of it, as `--config=<that>`). A template
+/// (`{workspace-root}/x`) names none: the workspace tells that one.
+fn configured_dir(a: &[u8]) -> Option<String> {
+    let a = std::str::from_utf8(a.strip_prefix(b"--config=").unwrap_or(a)).ok()?;
+    let (key, value) = a.split_once('=')?;
+    if !matches!(key.trim(), "build.target-dir" | "build.build-dir") {
+        return None;
+    }
+    let value = value.trim().parse::<toml_edit::Value>().ok()?;
+    value
+        .as_str()
+        .filter(|v| !v.contains('{'))
+        .map(String::from)
 }
 
 /// The absolute paths argument `a` names: itself, and what follows its first `=`.
@@ -1014,13 +1055,15 @@ fn uses(
     again: impl Fn(crate::sys::Pid) -> Proc,
 ) -> bool {
     let spelled = |v: &[PathBuf]| Roots::new(v.iter().flat_map(|d| spellings(d)));
-    uses_any(&spelled(dirs), &spelled(checkouts), all, again)
+    uses_any(&spelled(dirs), &spelled(checkouts), true, all, again)
 }
 
-/// [`uses`], of dirs in each of their spellings.
+/// [`uses`], of dirs in each of their spellings. Without `any_cwd`, only a cargo-like process
+/// uses a dir by being in one of `checkouts`, not a shell or an editor there.
 fn uses_any(
     dirs: &Roots,
     checkouts: &Roots,
+    any_cwd: bool,
     all: Vec<Proc>,
     again: impl Fn(crate::sys::Pid) -> Proc,
 ) -> bool {
@@ -1031,7 +1074,8 @@ fn uses_any(
     let me = crate::sys::Pid::try_from(std::process::id()).unwrap_or(0);
     // Some(true): in use; Some(false): not; None: a cargo-like process that can't be told.
     let judge = |p: &Proc| {
-        if inside(&p.exe, dirs) || inside(&p.cwd, dirs) || inside(&p.cwd, checkouts) {
+        let there = any_cwd && inside(&p.cwd, checkouts);
+        if inside(&p.exe, dirs) || inside(&p.cwd, dirs) || there {
             return Some(true);
         }
         if p.pid != me && p.open.iter().any(|f| dirs.hold(f)) {
@@ -1060,14 +1104,17 @@ fn uses_any(
 }
 
 /// Files and dirs below target dir `dir`, with no link between: what [`idle_twice`] and
-/// [`in_use`] look for, only `dir` being looked up, as there may be thousands of them.
+/// [`in_use`] look for, only `dir` being looked up, as there may be thousands of them. A cargo
+/// running in one of `checkouts` uses them too: it starts programs it has built, long after it
+/// let go of its locks, and which it will start cannot be told.
 pub(crate) struct Below {
     dir: PathBuf,
     roots: Roots,
+    checkouts: Roots,
 }
 
 impl Below {
-    pub(crate) fn new(dir: &Path, files: &[PathBuf]) -> Below {
+    pub(crate) fn new(dir: &Path, files: &[PathBuf], checkouts: &[PathBuf]) -> Below {
         let bases = spellings(dir);
         let roots = files.iter().flat_map(|f| match f.strip_prefix(dir) {
             Ok(rel) => bases.iter().map(|b| b.join(rel)).collect(),
@@ -1076,13 +1123,14 @@ impl Below {
         Below {
             dir: dir.to_path_buf(),
             roots: Roots::new(roots),
+            checkouts: Roots::new(checkouts.iter().flat_map(|c| spellings(c))),
         }
     }
 
     /// [`in_use`], of these.
     pub(crate) fn in_use(&self) -> io::Result<bool> {
-        let none = Roots::new([]);
-        Ok(uses_any(&self.roots, &none, processes()?, process))
+        let all = processes()?;
+        Ok(uses_any(&self.roots, &self.checkouts, false, all, process))
     }
 
     /// [`idle_twice`], of these.
@@ -2057,6 +2105,9 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// How long after a cargo's end what it took the place of goes ([`Janitor::ended_pass`]).
+const ENDED_GRACE: Duration = Duration::from_millis(500);
+
 /// Why a prune's event names its dir.
 const WHY_PRUNED: &str = "superseded units";
 /// The same, whatever the budget ([`Janitor::older_pass`]).
@@ -2171,7 +2222,7 @@ impl Places {
 }
 
 /// `dir` is a pool's slot: its lease is beside it, which every run in it holds.
-fn is_pool_slot(dir: &Path) -> bool {
+pub(crate) fn is_pool_slot(dir: &Path) -> bool {
     (dir.file_name().and_then(|n| n.to_str()))
         .and_then(|n| n.strip_prefix("slot-"))
         .is_some_and(|i| i.parse::<usize>().is_ok())
@@ -2179,7 +2230,7 @@ fn is_pool_slot(dir: &Path) -> bool {
 }
 
 /// The lease of pool slot `dir`, to hold while it is reclaimed; `None` while a run has it.
-fn slot_lease(dir: &Path) -> Option<fs::File> {
+pub(crate) fn slot_lease(dir: &Path) -> Option<fs::File> {
     let f = crate::pool::open_lock(&dir.with_extension("lock")).ok()?;
     crate::pool::flock(&f, LOCK_EX | LOCK_NB).then_some(f)
 }
@@ -3017,6 +3068,8 @@ impl Janitor {
     /// build of each thing. A dir another cargo builds in now is left to that one's end, or
     /// to [`Janitor::older_pass`].
     fn ended_pass(&self) {
+        // What ran that cargo lets go of its pool slot, and ends, just after it.
+        std::thread::sleep(ENDED_GRACE);
         let dirs = std::mem::take(&mut *lock(&self.ended));
         let s = *lock(&self.tidy);
         if !s.on || !self.enabled.load(Ordering::Relaxed) {
@@ -3246,7 +3299,7 @@ impl Janitor {
             }
             let ws = self.dated_as(d);
             let before = self.built(&ws, budget::last_built(&ws));
-            match tidy::prune_paths(d, &paths, &journal) {
+            match tidy::prune_paths(d, &paths, &self.checkouts_of(d), &journal) {
                 Ok(Some(bytes)) => {
                     self.pruned(d, &mine, with_files, bytes);
                     self.touch(ws, before);
@@ -3842,7 +3895,7 @@ impl Janitor {
                         left: &mut Left|
          -> bool {
             let dir = cands[i].dir.clone();
-            match tidy::prune_paths(&dir, &d.1, &journal) {
+            match tidy::prune_paths(&dir, &d.1, &self.checkouts_of(&dir), &journal) {
                 Ok(Some(bytes)) => {
                     self.budget_pruned(&dir, &d.0, d.2, bytes, what);
                     journal.empty();
@@ -3965,6 +4018,19 @@ impl Janitor {
         self.stats.budget_passes.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The checkouts built into `dir`, where a cargo that runs may still use what is in it. Not
+    /// of a pool's slot, whose lease tells that: a cargo of the same checkout may have another
+    /// slot.
+    fn checkouts_of(&self, dir: &Path) -> Vec<PathBuf> {
+        if is_pool_slot(dir) {
+            return Vec::new();
+        }
+        (self.targets.list().into_iter())
+            .filter(|r| r.dir.starts_with(dir) || dir.starts_with(&r.dir))
+            .flat_map(|r| r.checkouts.into_iter().map(|c| c.path))
+            .collect()
+    }
+
     /// The units recorded in the workspaces of `places` whose profile dir is there.
     fn units_in(&self, places: &Places) -> Vec<Arc<tidy::UnitRecord>> {
         let mut there: HashMap<Arc<Path>, bool> = HashMap::new();
@@ -4034,7 +4100,7 @@ impl Janitor {
                 continue;
             }
             let built = self.built(&c.dir, budget::last_built(&c.dir));
-            match tidy::prune_paths(&c.dir, &d.1, journal) {
+            match tidy::prune_paths(&c.dir, &d.1, &self.checkouts_of(&c.dir), journal) {
                 Ok(Some(bytes)) => {
                     self.budget_pruned(&c.dir, &d.0, d.2, bytes, what);
                     journal.empty();
@@ -5613,10 +5679,16 @@ mod tests {
         let r = record(&t, &co, 4 * DAY);
         let manifest = co.join("crates/a/Cargo.toml");
         let target_dir = format!("--target-dir={}", t.display());
-        let cases: [&[&str]; 3] = [
+        let [as_target, as_build] =
+            ["target", "build"].map(|k| format!("build.{k}-dir=\"{}\"", t.display()));
+        let joined = format!("--config={as_build}");
+        let cases: [&[&str]; 6] = [
             &["test", "--manifest-path", manifest.to_str().unwrap()],
             &["run", "--manifest-path", "../co/Cargo.toml"],
             &["test", target_dir.as_str()],
+            &["test", "--config", as_target.as_str()],
+            &["test", "--config", as_build.as_str()],
+            &["test", joined.as_str()],
         ];
         for args in cases {
             let mut child = fake_cargo(td.path(), &elsewhere, args, &[]);
@@ -6943,6 +7015,48 @@ mod tests {
         assert!(uses(&dirs, &outs, vec![from_target], never));
     }
 
+    /// Files of a target dir are in use while a cargo runs in a checkout it is built from, or
+    /// builds into that dir; not by a shell there, `mmrc top`, `cargo watch`, or a cargo of
+    /// another checkout.
+    #[cfg(unix)]
+    #[test]
+    fn files_are_in_use_while_a_cargo_runs_that_may_start_them() {
+        let dir = PathBuf::from("/mm-test/build/d");
+        let co = PathBuf::from("/mm-test/co");
+        let below = Below::new(
+            &dir,
+            &[dir.join("debug/deps/a-1")],
+            std::slice::from_ref(&co),
+        );
+        let used = |exe: &str, cwd: &Path, argv: &[&str]| {
+            let p = Proc {
+                pid: 7,
+                exe: Some(PathBuf::from(exe)),
+                cwd: Some(cwd.to_path_buf()),
+                mine: true,
+                args: Some((argv.iter().map(Into::into).collect(), Vec::new())),
+                open: Vec::new(),
+            };
+            uses_any(&below.roots, &below.checkouts, false, vec![p], |_| {
+                panic!("nothing to read again")
+            })
+        };
+        let (cargo, mmrc) = ("/opt/rust/bin/cargo", "/opt/bin/mmrc");
+        let (inside, other) = (co.join("crates/a"), PathBuf::from("/mm-test/other"));
+        assert!(used(cargo, &inside, &["cargo", "test"]));
+        assert!(used(mmrc, &co, &["mmrc", "cargo", "test"]));
+        let config = "build.build-dir=\"/mm-test/build/d\"";
+        assert!(used(cargo, &other, &["cargo", "test", "--config", config]));
+        assert!(!used(cargo, &other, &["cargo", "test"]));
+        assert!(!used("/bin/zsh", &co, &["zsh"]));
+        assert!(!used(mmrc, &co, &["mmrc", "top"]));
+        assert!(!used(
+            "/opt/bin/cargo-watch",
+            &co,
+            &["cargo-watch", "watch"]
+        ));
+    }
+
     /// Hundreds of files are looked for among thousands of paths that running
     /// compiles name, and the one use there is, is found: by the file, by a file in it, and
     /// through a link.
@@ -6975,12 +7089,12 @@ mod tests {
             }
         };
         let looked_for: Vec<PathBuf> = (500..1000).map(unit).collect();
-        let below = Below::new(&t, &looked_for);
+        let below = Below::new(&t, &looked_for, &[]);
         let none = Roots::new([]);
         let used = |more: Option<PathBuf>| {
             let mut all: Vec<Proc> = (1..20).map(|pid| compile(pid, None)).collect();
             all.push(compile(99, more));
-            uses_any(&below.roots, &none, all, |_| Proc::default())
+            uses_any(&below.roots, &none, false, all, |_| Proc::default())
         };
         assert!(!used(None));
         assert!(used(Some(unit(750))));

@@ -48,6 +48,8 @@ pub enum HookPoint {
     DriveAsked,
     /// A command that is to run elsewhere, before the files it takes along are read.
     BeforeRunRead,
+    /// Such a command, once those files are read and before any is sent.
+    BeforeRunSend,
 }
 
 /// A hook: run on the daemon's thread at its [`HookPoint`].
@@ -592,6 +594,8 @@ impl Hooks {
     /// - `MMRC_TEST_ALWAYS_OFFLOAD`: [`Hooks::always_offloads`] (not with `0`);
     /// - `MMRC_TEST_DRIVE_HANGS=<file>`: the storage's drive hangs while this file exists
     ///   ([`HookPoint::DriveAsked`], [`HookPoint::BeforeRunRead`]);
+    /// - `MMRC_TEST_MOVES=<file>`: at [`HookPoint::BeforeRunSend`], the file its first line names
+    ///   is removed, or has the lines after it put in it; then `<file>` is removed;
     /// - `MMRC_TEST_PEER_OVERHEAD_MS`: [`Hooks::overhead_seed`];
     /// - `MMRC_TEST_SPECULATE_ANY`: [`Hooks::speculate_any`] (not with `0`);
     /// - `MMRC_TEST_SHARED_CODEGEN`: [`Hooks::shared_codegen`] (not with `0`);
@@ -657,6 +661,19 @@ impl Hooks {
             });
             h.on(HookPoint::DriveAsked, hangs.clone());
             h.on(HookPoint::BeforeRunRead, hangs);
+        }
+        if let Some(f) = getenv("MMRC_TEST_MOVES").map(PathBuf::from) {
+            let moves: HookFn = Arc::new(move || {
+                let Ok(says) = std::fs::read_to_string(&f) else {
+                    return;
+                };
+                let _ = match says.split_once('\n') {
+                    Some((p, text)) => std::fs::write(p, text),
+                    None => std::fs::remove_file(says),
+                };
+                let _ = std::fs::remove_file(&f);
+            });
+            h.on(HookPoint::BeforeRunSend, moves);
         }
         if let Some(v) = getenv("MMRC_TEST_PROTOCOL").and_then(|v| v.trim().parse().ok()) {
             h.set_protocol(v);

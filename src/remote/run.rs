@@ -1325,6 +1325,10 @@ pub enum RunEnd {
     Unread(String),
 }
 
+/// How often the files of a command are read as one of them changes or goes while they are sent,
+/// before the command is left where it was typed.
+const LISTS: usize = 5;
+
 /// How often a command that has not started yet looks whether the storage's drive still answers.
 const LOOK: Duration = Duration::from_millis(500);
 
@@ -1395,14 +1399,11 @@ fn ask_there(
         Ok(s) => s,
         Err(e) => return not(format!("{to}: {e}")),
     };
-    let is_file = |f: &RunFile| matches!(f.what, What::File { .. });
-    let sources: HashMap<Digest, (PathBuf, u64)> = (r.spec.files.iter().zip(&r.sources))
-        .filter(|(f, _)| is_file(f))
-        .map(|(f, p)| (f.digest, (p.clone(), f.size)))
-        .collect();
-    let first = PeerMsg::Run(r.spec.clone());
+    state.opts.hooks.fire(HookPoint::BeforeRunSend);
+    let mut sources = by_digest(&r);
     let store = state.stores.store_at(&state.opts.store_root)?;
-    let mut to_stdin = s.try_clone()?;
+    // The session its stdin goes to; none once the `mmrc` that asked is gone.
+    let there = Mutex::new(Some(s.try_clone()?));
     let mut reader = conn.reader()?;
     // An `mmrc` may take the output slowly (a pager holds it): the command waits, as it would
     // here. One that is gone closes its end.
@@ -1411,10 +1412,15 @@ fn ask_there(
     // Its stdin goes from another thread, and never inside another frame.
     let sending = Mutex::new(());
     std::thread::scope(|sc| {
-        let sending = &sending;
+        let (sending, there) = (&sending, &there);
         sc.spawn(move || {
             while let Ok(ClientMsg::Stdin(b)) = crate::protocol::read_frame(&mut reader) {
                 let _g = lock(sending);
+                // Its stdin comes once it started: this is the last session by then.
+                let mut there = lock(there);
+                let Some(to_stdin) = there.as_mut() else {
+                    break;
+                };
                 // The command reads its stdin when it gets to it.
                 let patient = to_stdin.patient();
                 if (patient.and_then(|()| to_stdin.send(&PeerMsg::Stdin(b)))).is_err() {
@@ -1422,13 +1428,16 @@ fn ask_there(
                 }
             }
             // The end of the `mmrc` that asked ends the command there.
-            to_stdin.shutdown();
+            if let Some(s) = lock(there).take() {
+                s.shutdown();
+            }
         });
         let (mut started, mut exit) = (false, None);
         let mut wrote = Vec::new();
-        let copy = r.spec.roots.first().map_or("", |(c, _)| c);
+        let copy = (r.spec.roots.first()).map_or(String::new(), |(c, _)| c.clone());
+        let mut lists = 1;
         let res = (|| -> io::Result<()> {
-            s.send(&first)?;
+            s.send(&PeerMsg::Run(r.spec.clone()))?;
             loop {
                 match s.recv(silence)? {
                     // Its stdin may wait there to be read, and its end behind it.
@@ -1445,7 +1454,28 @@ fn ask_there(
                                 format!("mmrc: sending {to} the {n} files it lacks ({mb} MB)\n");
                             conn.send(&ServerMsg::Stderr(l.into_bytes()))?;
                         }
-                        send_files(&peer, &mut s, &list, &sources)?;
+                        let why = match send_files(&peer, &mut s, &list, &sources) {
+                            Ok(()) => continue,
+                            Err(Unsent::Other(e)) => return Err(e),
+                            Err(Unsent::Moved(why)) => why,
+                        };
+                        if lists == LISTS {
+                            let why = format!("{why} each time its files were sent");
+                            return Err(io::Error::other(why));
+                        }
+                        lists += 1;
+                        tracing::info!("{why} as it went to {to}: the files are read again");
+                        s.shutdown();
+                        digest_all(state, &mut r).map_err(io::Error::other)?;
+                        state.opts.hooks.fire(HookPoint::BeforeRunSend);
+                        sources = by_digest(&r);
+                        let next = peer.open_run().map_err(io::Error::other)?;
+                        match &mut *lock(there) {
+                            Some(t) => *t = next.try_clone()?,
+                            None => return Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                        }
+                        s = next;
+                        s.send(&PeerMsg::Run(r.spec.clone()))?;
                     }
                     PeerReply::Ready { .. } => {
                         drop(starting.take());
@@ -1459,7 +1489,7 @@ fn ask_there(
                     PeerReply::Stderr(b) => conn.send(&ServerMsg::Stderr(b))?,
                     PeerReply::Exit { code } => exit = Some(exit_code(code)),
                     PeerReply::Outputs(list) if r.spec.back == Back::Changed => {
-                        let inside = |p: &str| match p.strip_prefix(copy) {
+                        let inside = |p: &str| match p.strip_prefix(copy.as_str()) {
                             Some(rest) => rest.trim_start_matches('/').to_string(),
                             None => p.to_string(),
                         };
@@ -1508,7 +1538,16 @@ fn exit_code(code: i32) -> i32 {
     }
 }
 
-/// Hash the files of `r`, several at once: the first time a checkout goes none is known.
+/// Where the content of each file of `r` is, and its length.
+fn by_digest(r: &RunRequest) -> HashMap<Digest, (PathBuf, u64)> {
+    (r.spec.files.iter().zip(&r.sources))
+        .filter(|(f, _)| matches!(f.what, What::File { .. }))
+        .map(|(f, p)| (f.digest, (p.clone(), f.size)))
+        .collect()
+}
+
+/// Hash the files of `r`, several at once: the first time a checkout goes none is known. One that
+/// is gone since it was listed (what an editor or a test writes for a moment) goes from `r` too.
 fn digest_all(state: &State, r: &mut RunRequest) -> Result<(), String> {
     if r.spec.files.len() != r.sources.len() {
         return Err("a file without its place".into());
@@ -1527,7 +1566,8 @@ fn digest_all(state: &State, r: &mut RunRequest) -> Result<(), String> {
             let got = (state.hc.hash_file(p)).and_then(|d| Ok((d, std::fs::metadata(p)?.len())));
             let mut g = lock(&done);
             match (got, &mut *g) {
-                (Ok((d, n)), Ok(all)) => all.push((i, d, n)),
+                (Ok((d, n)), Ok(all)) => all.push((i, Some((d, n)))),
+                (Err(e), Ok(all)) if e.kind() == io::ErrorKind::NotFound => all.push((i, None)),
                 (Err(e), all) => *all = Err(format!("{}: {e}", p.display())),
                 (Ok(_), Err(_)) => return,
             }
@@ -1538,11 +1578,29 @@ fn digest_all(state: &State, r: &mut RunRequest) -> Result<(), String> {
             s.spawn(work);
         }
     });
-    for (i, d, size) in done.into_inner().unwrap_or_else(|p| p.into_inner())? {
-        r.spec.files[i].digest = d;
-        r.spec.files[i].size = size;
+    let mut gone = Vec::new();
+    for (i, is) in done.into_inner().unwrap_or_else(|p| p.into_inner())? {
+        match is {
+            Some((d, size)) => {
+                r.spec.files[i].digest = d;
+                r.spec.files[i].size = size;
+            }
+            None => gone.push(i),
+        }
+    }
+    gone.sort_unstable();
+    for i in gone.into_iter().rev() {
+        r.spec.files.swap_remove(i);
+        r.sources.swap_remove(i);
     }
     Ok(())
+}
+
+/// Why files did not go.
+enum Unsent {
+    /// One of them is not what it was as they were listed: which, and what became of it.
+    Moved(String),
+    Other(io::Error),
 }
 
 /// Send the machine the files it lacks, each read again and checked: one saved meanwhile is an
@@ -1552,7 +1610,7 @@ fn send_files(
     s: &mut crate::remote::transport::Session,
     list: &[(Digest, u64)],
     sources: &HashMap<Digest, (PathBuf, u64)>,
-) -> io::Result<()> {
+) -> Result<(), Unsent> {
     let p = peer.policy(s.at(), 1, peer.spare());
     let level = |profile| xfer::choose_level_here(&p, profile);
     let enc = Encoding {
@@ -1574,16 +1632,21 @@ fn send_files(
             None => Err(io::Error::other("a file went missing")),
         },
     );
+    let at = |d: &Digest| match sources.get(d) {
+        Some((p, _)) => p.display().to_string(),
+        None => format!("file {}", hex(d)),
+    };
     match sent {
         Ok(_) => Ok(()),
-        Err(xfer::SendError::Changed(d)) => {
-            let at = sources.get(&d).map(|(p, _)| p.display().to_string());
-            Err(io::Error::other(format!(
-                "{} changed while it was sent: run it again",
-                at.unwrap_or_default()
-            )))
+        Err(xfer::SendError::Changed(d)) => Err(Unsent::Moved(format!("{} changed", at(&d)))),
+        Err(xfer::SendError::Read(d, e)) if e.kind() == io::ErrorKind::NotFound => {
+            Err(Unsent::Moved(format!("{} is gone", at(&d))))
         }
-        Err(e) => Err(e.into()),
+        Err(xfer::SendError::Read(d, e)) => {
+            let why = format!("{}: {e}", at(&d));
+            Err(Unsent::Other(io::Error::new(e.kind(), why)))
+        }
+        Err(e) => Err(Unsent::Other(e.into())),
     }
 }
 

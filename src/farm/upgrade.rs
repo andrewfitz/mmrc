@@ -581,7 +581,7 @@ pub fn upgrade(
         return Err(why);
     }
     // Several machines ask after one install: the first one's upgrade is the only one.
-    if same_build(&theirs.build, build) {
+    if same_build(&theirs.build, build) && theirs.peer_protocol == protocol {
         return Ok(format!("{} has {build} already", t.host));
     }
     progress("checking its OS and CPU");

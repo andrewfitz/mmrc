@@ -1201,6 +1201,19 @@ fn in_parallel<T: Sync>(items: &[T], f: &(dyn Fn(&T) + Sync)) {
     });
 }
 
+/// Make sure of shard dir `dir`, also while the store is emptied ([`Store::set_aside`]): the dir
+/// above it is another one from one moment to the next, so that one just found there may be gone
+/// when it is looked at.
+fn make_shard_dir(dir: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::create_dir_all(dir) {
+            Err(e) if tries < 100 && e.kind() == io::ErrorKind::AlreadyExists => tries += 1,
+            r => return r,
+        }
+    }
+}
+
 /// Create `dir` (and missing parents) private to the user, mode 0700, or make an existing one
 /// private.
 pub fn make_private_dir(dir: &Path) -> io::Result<()> {
@@ -1881,7 +1894,7 @@ impl Store {
         let res = (|| {
             keep_mtime(&tmp)?;
             if let Some(p) = to.parent() {
-                fs::create_dir_all(p)?;
+                make_shard_dir(p)?;
             }
             #[cfg(test)]
             if let Some(f) = BEFORE_MOVE.with(|h| h.take()) {
@@ -2765,7 +2778,7 @@ impl Store {
         let res = (|| {
             let stamp = stamp_of(&fs::metadata(&tmp)?);
             if let Some(p) = dst.parent() {
-                fs::create_dir_all(p)?;
+                make_shard_dir(p)?;
             }
             let mut ix = self.index();
             crate::sys::fs::rename(&tmp, dst)?;
@@ -2969,7 +2982,7 @@ impl Store {
         let dst = file_path(&self.root, sealed, Kind::Blob, d);
         let file_len = if sealed { seal::sealed_len(len) } else { len };
         if let Some(p) = dst.parent() {
-            fs::create_dir_all(p)?;
+            make_shard_dir(p)?;
         }
         crate::sys::fs::set_mode(tmp, BLOB_MODE)?;
         // Not under the index lock: on a busy drive each of these takes long, and every lookup

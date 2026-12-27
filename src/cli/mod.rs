@@ -415,7 +415,13 @@ pub fn main(argv: Vec<OsString>) -> i32 {
             // What a daemon checks before it ships this binary to a peer.
             if rest.first().is_some_and(|a| a == "--protocols") {
                 println!("wrapper protocol {}", crate::protocol::PROTOCOL_VERSION);
-                println!("peer protocol {}", crate::remote::proto::PEER_PROTOCOL);
+                let peer = crate::remote::proto::PEER_PROTOCOL;
+                // The binary of a test's older or newer machine says what its daemon does.
+                #[cfg(feature = "test-hooks")]
+                let peer = (std::env::var("MMRC_TEST_PEER_PROTOCOL").ok())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(peer);
+                println!("peer protocol {peer}");
                 println!("wire {}", crate::WIRE);
                 println!("built {}", crate::build_time());
             }

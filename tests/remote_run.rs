@@ -150,7 +150,9 @@ impl Two {
     fn client_daemon(dir: &Path, host: &str) -> Daemon {
         let hangs = drive_hangs(dir);
         let tools = tools_of(dir);
+        let moves = moves_of(dir);
         let env = [
+            ("MMRC_TEST_MOVES", moves.as_os_str()),
             ("MMRC_TEST_DRIVE_HANGS", hangs.as_os_str()),
             ("MMRC_TEST_TOOLS", tools.as_os_str()),
             ("MMRC_TEST_HOST", OsStr::new(CLIENT_HOST)),
@@ -320,6 +322,57 @@ fn tests_run_on_the_machine_of_their_platform() {
     let (code, _, err) = said(&mut two.cargo(&ws, &args));
     assert_eq!(code, Some(101), "{err}");
     assert!(err.contains("no test target named `it`"), "{err}");
+}
+
+/// A link in the project to a folder outside it does not keep the command here: what it leads to
+/// goes along. One to a folder too big to go is named and left out.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_project_goes_with_what_it_leads_to() {
+    let two = Two::start("");
+    let ws = two.checkout("app");
+    let docs = ws.with_file_name("docs");
+    std::fs::create_dir_all(docs.join("in")).unwrap();
+    std::fs::write(docs.join("in/a.txt"), "seven").unwrap();
+    std::os::unix::fs::symlink(&docs, ws.join("docs")).unwrap();
+    let big = ws.with_file_name("big one");
+    std::fs::create_dir_all(&big).unwrap();
+    let f = std::fs::File::create(big.join("f")).unwrap();
+    f.set_len(65 << 20).unwrap();
+    std::os::unix::fs::symlink(&big, ws.join("data")).unwrap();
+    std::fs::write(
+        ws.join("tests/link.rs"),
+        "#[test]\nfn it() {\n    let t = std::fs::read_to_string(\"docs/in/a.txt\");\n    \
+         assert_eq!(t.unwrap(), \"seven\");\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = said(&mut two.cargo(&ws, &["test", &target(), "--test", "link"]));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&format!("mmrc: on {PEER_HOST} (")), "{err}");
+    let named = format!("{} stays here", ws.join("data").display());
+    assert!(err.contains(&named), "{err}");
+}
+
+/// Tests the machine of their platform refuses end with its reason: nothing is built here,
+/// where they would not run, and no line says they are there.
+#[cfg(unix)]
+#[test]
+fn tests_a_machine_refuses_end_with_its_reason() {
+    let two = Two::start("");
+    let ws = two.checkout("app");
+    // A name no copy takes, as Windows could not.
+    std::fs::write(ws.join("a:b"), "").unwrap();
+    let (code, out, err) = said(&mut two.cargo(&ws, &["test", &target()]));
+    assert_eq!(code, Some(101), "{out}\n{err}");
+    assert!(err.contains(&format!("not on {PEER_HOST}: ")), "{err}");
+    assert!(err.contains("NOT RUN"), "{err}");
+    assert!(!err.contains(&format!("mmrc: on {PEER_HOST}")), "{err}");
+    assert!(!err.contains("is one but is away"), "{err}");
+    assert!(!err.contains("Compiling"), "{err}");
+    // A build is as good from here.
+    let (code, _, err) = said(&mut two.cargo(&ws, &["build", &target()]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("cross-compiled here"), "{err}");
 }
 
 /// `cargo check` for the peer's platform runs there too: its build scripts find that machine's C
@@ -651,6 +704,38 @@ fn a_full_machine_leaves_its_commands_to_an_idle_one() {
 /// While this file is there, the drive with the storage of the client in `dir` hangs.
 fn drive_hangs(dir: &Path) -> PathBuf {
     dir.join("drive-hangs")
+}
+
+/// Names a file to remove or save as the files of a command of the client in `dir` are sent.
+fn moves_of(dir: &Path) -> PathBuf {
+    dir.join("moves")
+}
+
+/// A file of the project that goes or is saved between the look at it and its sending (what an
+/// editor or a test writes for a moment) does not keep the command here: it runs there with the
+/// files as they are by then.
+#[test]
+fn a_file_that_goes_as_it_is_sent_keeps_no_command_here() {
+    let two = Two::start("");
+    let ws = two.checkout("app");
+    let args = ["test", &target(), "--test", "it", "--", "--nocapture"];
+    let runs_there = |moves: String, data: &str| {
+        std::fs::write(moves_of(&two.dir), moves).unwrap();
+        let (code, out, err) = said(&mut two.cargo(&ws, &args));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(out.contains("away=Ok(\"1\")"), "{out}\n{err}");
+        assert!(out.contains(data), "{out}\n{err}");
+        assert!(!moves_of(&two.dir).exists(), "nothing moved");
+    };
+    let brief = ws.join("src/lib.rs.tmp.1");
+    std::fs::write(&brief, "for a moment").unwrap();
+    runs_there(brief.display().to_string(), "data=one");
+    let there = two.files_there();
+    assert!(!there.iter().any(|p| p.ends_with("lib.rs.tmp.1")));
+
+    let data = ws.join("data dir/a b.txt");
+    std::fs::write(&data, "two").unwrap();
+    runs_there(format!("{}\nthree", data.display()), "data=three");
 }
 
 /// The drive here hangs as a command is about to be read and sent (macOS holds what opens a file

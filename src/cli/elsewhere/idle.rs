@@ -571,7 +571,7 @@ impl Idle {
         let to = &r.to;
         eprintln!("mmrc: on {to}: no slot is free here");
         let mut said = Said::default();
-        let end = ask(r, false, &mut |b, err| said.look(b, err));
+        let end = ask(r, false, false, &mut |b, err| said.look(b, err));
         let there = There {
             machine: to,
             ..There::default()

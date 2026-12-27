@@ -248,7 +248,10 @@ impl Job {
         // The machines that did not take it, and the wait for one that is coming back.
         let mut out = BTreeSet::new();
         let mut waits: Option<(String, Instant)> = None;
+        // A machine of the platform did not take it.
+        let mut refused = false;
         loop {
+            let mut native = false;
             let place = platforms::place(target, &self.host, &runs, own, farm);
             let away = std::env::var_os(AWAY_ENV).is_some();
             let patience = match place {
@@ -274,7 +277,19 @@ impl Job {
             if checks && !matches!(place, Place::Native(_)) {
                 return None;
             }
+            // The reason is said already, and is not that there is no such machine.
+            if refused && matches!(place, Place::Cross) && self.work == Work::Runs {
+                eprintln!(
+                    "mmrc: NOT RUN: nothing here runs {target} programs, so nothing was built \
+                     here either"
+                );
+                return Some(101);
+            }
             let line = platforms::notice(&place, target, self.work, farm);
+            let line = line.map(|l| match (&place, refused) {
+                (Place::Cross, true) => format!("cross-compiled here for {target}"),
+                _ => l,
+            });
             if let Some(line) = line.filter(|_| !away) {
                 eprintln!("mmrc: {line}");
             }
@@ -284,7 +299,7 @@ impl Job {
                 Place::Here => return self.here(target, false),
                 Place::Cross => return self.here(target, self.work == Work::Runs),
                 Place::Native(m) => {
-                    eprintln!("mmrc: on {m} ({target})");
+                    native = true;
                     m
                 }
                 Place::Emulated(m) => m,
@@ -297,15 +312,18 @@ impl Job {
                     Err(why) => {
                         eprintln!("mmrc: not on another machine: {why}");
                         farm.iter_mut().for_each(Machine::rule_out);
+                        refused = true;
                         continue;
                     }
                 },
             };
             let r = RunRequest { to, ..r };
-            match ask(&r, self.work == Work::Runs && !self.nextest, &mut |_, _| {}) {
+            let reads = self.work == Work::Runs && !self.nextest;
+            match ask(&r, reads, native, &mut |_, _| {}) {
                 RunEnd::Exit(code) => return Some(code),
                 RunEnd::NotStarted(why) => {
-                    eprintln!("mmrc: not there: {why}");
+                    eprintln!("mmrc: not on {}: {why}", r.to);
+                    refused = true;
                     // It may have gone to be upgraded meanwhile.
                     *farm = machines_but(&out);
                     let back = farm.iter().any(|m| m.name == r.to && m.coming.is_some());
@@ -318,6 +336,7 @@ impl Job {
                 RunEnd::Unread(why) => {
                     eprintln!("mmrc: not on another machine: {why}");
                     farm.iter_mut().for_each(Machine::rule_out);
+                    refused = true;
                 }
                 RunEnd::Lost(why) if again => {
                     again = false;
@@ -475,7 +494,7 @@ impl Job {
             .map_or(project.target_dir.clone(), |d| self.dir.join(d));
         let mut files = Vec::new();
         let mut sources = Vec::new();
-        for (path, what) in project.files()? {
+        for (path, what) in project.files_there()? {
             files.push(RunFile {
                 path: mirrored(&path)?,
                 what,
@@ -1105,6 +1124,41 @@ impl Project {
         }
         Ok(out)
     }
+
+    /// [`Project::files`] as another machine can have them: a link that leads out of the project
+    /// takes along what it leads to; one that can't is left out, and named.
+    fn files_there(&self) -> Result<BTreeMap<PathBuf, What>, String> {
+        let mut files = self.files()?;
+        let mut out = Vec::new();
+        for (path, what) in &files {
+            let What::Link(to) = what else { continue };
+            let leads = (path.parent()).and_then(|d| d.join(to).canonicalize().ok());
+            let goes = leads.is_none_or(|l| self.roots.iter().any(|r| l.starts_with(r)));
+            let stays = crate::away::link_stays_inside(&mirrored(path)?, to);
+            if !stays || !goes {
+                let l = crate::away::linked(path, to, &self.built);
+                out.push((path.clone(), to.clone(), stays, l.unwrap_or_default()));
+            }
+        }
+        for (path, to, stays, l) in out {
+            let Some(l) = l else {
+                // One that leads nowhere there is harmless, and as good as it is.
+                if !stays {
+                    files.remove(&path);
+                }
+                eprintln!(
+                    "mmrc: {} stays here: it links to {to}, outside the project",
+                    path.display()
+                );
+                continue;
+            };
+            files.insert(path, l.link);
+            for (p, what) in l.files {
+                files.entry(p).or_insert(what);
+            }
+        }
+        Ok(files)
+    }
 }
 
 /// The directory that goes for the package or workspace at `dir`: its git checkout, else itself.
@@ -1157,8 +1211,8 @@ fn machines_but(out: &BTreeSet<String>) -> Vec<Machine> {
 
 /// Have the daemon run `r` on its machine, its output passed on, and its input if it `reads` any
 /// (else what is piped into this process is left for who comes after). `seen` is shown its output,
-/// and whether that is its stderr.
-fn ask(r: &RunRequest, reads: bool, seen: &mut dyn FnMut(&[u8], bool)) -> RunEnd {
+/// and whether that is its stderr. `says`: where it runs is said once it does.
+fn ask(r: &RunRequest, reads: bool, says: bool, seen: &mut dyn FnMut(&[u8], bool)) -> RunEnd {
     let paths = crate::config::paths();
     let mut s = match crate::wrapper::connect_daemon(&paths, REACH, &|_| {}) {
         Ok((s, _)) => s,
@@ -1184,6 +1238,9 @@ fn ask(r: &RunRequest, reads: bool, seen: &mut dyn FnMut(&[u8], bool)) -> RunEnd
                 std::io::stderr().lock().write_all(&b)
             }
             Ok(ServerMsg::Remote { .. }) => {
+                if says && !started {
+                    eprintln!("mmrc: on {} ({})", r.to, r.spec.target);
+                }
                 started = true;
                 if !reads {
                     // None: a daemon that is gone shows at the next read.

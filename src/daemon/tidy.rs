@@ -1251,7 +1251,7 @@ pub fn prune(
     dead: &[UnitId],
     trash: &JournalLock<'_>,
 ) -> io::Result<Option<u64>> {
-    prune_paths(target_dir, &unit_paths(target_dir, dead), trash)
+    prune_paths(target_dir, &unit_paths(target_dir, dead), &[], trash)
 }
 
 /// One profile dir's moves into its trash dir.
@@ -1265,7 +1265,9 @@ struct Moves {
 /// the journaled trash, with the checks:
 /// 1. refuse a dir that is not a plain cargo target dir (an `InvalidInput` error);
 /// 2. take every `.cargo-*lock` in it, non-blocking, and hold them;
-/// 3. refuse while a process may use one of the files ([`janitor::idle_twice`]);
+/// 3. refuse while a run has the pool slot `target_dir` is, or a process may use one of the
+///    files, a cargo in one of `checkouts` among them ([`janitor::Below`]): `cargo test` holds no
+///    lock while it starts one test program after another;
 /// 4. per profile dir, journal `<profile>.mmrc-trash-<n>` as pending, write its manifest,
 ///    and move the files into it (same relative paths);
 /// 5. check again (new locks, processes on the files where they were and where they are): if
@@ -1276,6 +1278,7 @@ struct Moves {
 pub fn prune_paths(
     target_dir: &Path,
     paths: &[(PathBuf, PathBuf)],
+    checkouts: &[PathBuf],
     trash: &JournalLock<'_>,
 ) -> io::Result<Option<u64>> {
     if paths.is_empty() {
@@ -1315,7 +1318,11 @@ pub fn prune_paths(
         return Ok(None);
     }
     let files: Vec<PathBuf> = paths.iter().map(|(p, rel)| p.join(rel)).collect();
-    if !janitor::Below::new(target_dir, &files).idle_twice() {
+    // Only looked at: a run that takes the slot from now on waits for the locks held here.
+    if janitor::is_pool_slot(target_dir) && janitor::slot_lease(target_dir).is_none() {
+        return Ok(None);
+    }
+    if !janitor::Below::new(target_dir, &files, checkouts).idle_twice() {
         return Ok(None);
     }
     let mut links = HashMap::new();
@@ -1343,7 +1350,7 @@ pub fn prune_paths(
         Ok(Ok(again)) => held.take(&again.locks).unwrap_or(false),
         _ => false,
     } && matches!(
-        janitor::Below::new(target_dir, &watched).in_use(),
+        janitor::Below::new(target_dir, &watched, checkouts).in_use(),
         Ok(false)
     );
     if !still_free {
@@ -2222,6 +2229,38 @@ mod tests {
         assert!(trash[0].join(format!("deps/liba-{old}.rlib")).is_file());
         assert_eq!(j.empty(), 1);
         assert!(!trash[0].exists());
+    }
+
+    /// A run holds its pool slot's lease to its end, also while `cargo test` starts what it has
+    /// built and holds no lock of cargo's: nothing goes from the slot until then.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_goes_from_a_pool_slot_a_run_has() {
+        let td = tempfile::tempdir().unwrap();
+        let j = janitor::TrashJournal::open(&td.path().join("trash"));
+        let t = td.path().join("slot-0");
+        fs::rename(target(td.path()), &t).unwrap();
+        let lease = td.path().join("slot-0.lock");
+        fs::write(&lease, "").unwrap();
+        let d = t.join("debug");
+        let old = "0123abcd0123abcd";
+        let program = d.join(format!("deps/a-{old}"));
+        touch(&program);
+        touch(&d.join(format!(".fingerprint/a-{old}/test-lib-a")));
+        let dead = [uid(d.to_str().unwrap(), "a", old)];
+        let run = hold(&lease);
+        assert_eq!(prune(&t, &dead, &j.lock().unwrap()).unwrap(), None);
+        assert!(program.is_file());
+        drop(run);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Another test's fork may share a lock's descriptor for a moment.
+        while prune(&t, &dead, &j.lock().unwrap()).unwrap().is_none() {
+            assert!(Instant::now() < deadline, "never pruned");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!program.exists());
+        // The slot is free for the next run at once.
+        assert!(janitor::slot_lease(&t).is_some());
     }
 
     /// A prune counts what deleting its files frees, not their sizes: a file

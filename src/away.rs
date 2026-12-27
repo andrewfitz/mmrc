@@ -53,6 +53,93 @@ fn in_dot_cargo(path: &Path) -> bool {
     (path.parent().and_then(Path::file_name)).is_some_and(|n| n == ".cargo")
 }
 
+/// Whether `path` holds cargo's tokens.
+fn is_secret(path: &Path) -> bool {
+    in_dot_cargo(path) && (path.file_name()).is_some_and(|n| SECRETS.iter().any(|s| n == *s))
+}
+
+/// The most files, and bytes, a linked folder outside the project may have to go along.
+const LINKED_FILES: usize = 5_000;
+const LINKED_BYTES: u64 = 64 << 20;
+
+/// What goes in place of a link out of the project ([`linked`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Linked {
+    /// The link, as it leads to the same place in the copy.
+    pub link: What,
+    /// What it leads to: files by absolute path.
+    pub files: BTreeMap<PathBuf, What>,
+}
+
+/// For a link at `path` that says `to`, which leads out of the copy as it is (it is absolute, or
+/// climbs too far): the same link for the copy, and the files it leads to. `None` if it leads
+/// nowhere, to a folder with too much in it or around the user's home, or to a token.
+pub fn linked(path: &Path, to: &str, built: &Built) -> io::Result<Option<Linked>> {
+    let Some(real) = (path.parent()).and_then(|d| d.join(to).canonicalize().ok()) else {
+        return Ok(None);
+    };
+    let home = crate::fsutil::home_dir();
+    let home = home.canonicalize().unwrap_or(home);
+    if is_secret(&real) || home.starts_with(&real) {
+        return Ok(None);
+    }
+    let mut files = BTreeMap::new();
+    if real.is_file() {
+        let executable = executable(&real.metadata()?);
+        files.insert(real.clone(), What::File { executable });
+    } else {
+        let mut left = (LINKED_FILES, LINKED_BYTES);
+        if !real.is_dir() || !is_small(&real, &mut left)? {
+            return Ok(None);
+        }
+        for (p, what) in list(&real, built)? {
+            let at = real.join(&p);
+            if let What::Link(to) = &what
+                && !link_stays_inside(&mirrored(&at)?, to)
+            {
+                continue;
+            }
+            files.insert(at, what);
+        }
+    }
+    let (from, there) = (mirrored(path)?, mirrored(&real)?);
+    let link = What::Link(relative(&from, &there));
+    Ok(Some(Linked { link, files }))
+}
+
+/// Whether folder `dir` has no more files and bytes than are `left`, which it takes off.
+fn is_small(dir: &Path, left: &mut (usize, u64)) -> io::Result<bool> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let m = e.metadata()?;
+        if m.is_dir() {
+            if !NEVER.iter().any(|n| e.file_name() == *n) && !is_small(&e.path(), left)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        if left.0 == 0 || left.1 < m.len() {
+            return Ok(false);
+        }
+        *left = (left.0 - 1, left.1 - m.len());
+    }
+    Ok(true)
+}
+
+/// What a link at `from` says to lead to `to`, both paths in a copy.
+fn relative(from: &str, to: &str) -> String {
+    let dir: Vec<&str> = from.split('/').collect();
+    let dir = &dir[..dir.len() - 1];
+    let to: Vec<&str> = to.split('/').collect();
+    let same = dir.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut out = vec![".."; dir.len() - same];
+    out.extend(&to[same..]);
+    if out.is_empty() {
+        out.push(".");
+    }
+    out.join("/")
+}
+
 /// Directories left out where git doesn't say what is ignored; `target` beside a `Cargo.toml`
 /// too (elsewhere it is a module of that name).
 const NEVER: [&str; 3] = [".git", ".hg", "node_modules"];
@@ -198,11 +285,7 @@ fn list_into(
 /// file (a socket) is none.
 fn add(dir: &Path, prefix: &str, name: &str, out: &mut BTreeMap<String, What>) -> io::Result<()> {
     let path = dir.join(name);
-    if in_dot_cargo(&path)
-        && path
-            .file_name()
-            .is_some_and(|n| SECRETS.iter().any(|s| n == *s))
-    {
+    if is_secret(&path) {
         return Ok(());
     }
     let m = match path.symlink_metadata() {
@@ -668,6 +751,47 @@ mod tests {
         ] {
             assert!(!link_stays_inside(at, to), "{at} {to}");
         }
+    }
+
+    /// A link out of the project takes along what it leads to, and leads there in the copy; one
+    /// to a folder with too much in it, to a token or to nothing does not go.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_project_takes_along_what_it_leads_to() {
+        let td = tempfile::tempdir().unwrap();
+        let at = td.path().canonicalize().unwrap();
+        let (app, docs) = (at.join("work/app"), at.join("docs"));
+        for d in [&app, &docs.join("in"), &at.join(".cargo")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(docs.join("in/a.md"), "a").unwrap();
+        std::fs::write(at.join(".cargo/credentials.toml"), "t").unwrap();
+        std::os::unix::fs::symlink("/etc", docs.join("away")).unwrap();
+        let link = |to: &Path| linked(&app.join("l"), to.to_str().unwrap(), &Built::default());
+        let plain = What::File { executable: false };
+        let l = link(&docs).unwrap().unwrap();
+        assert_eq!(l.link, What::Link("../../docs".into()));
+        assert_eq!(
+            l.files,
+            BTreeMap::from([(docs.join("in/a.md"), plain.clone())])
+        );
+        assert!(link_stays_inside(
+            &mirrored(&app.join("l")).unwrap(),
+            "../../docs"
+        ));
+        let l = link(&docs.join("in/a.md")).unwrap().unwrap();
+        assert_eq!(l.link, What::Link("../../docs/in/a.md".into()));
+        assert_eq!(l.files, BTreeMap::from([(docs.join("in/a.md"), plain)]));
+        assert_eq!(link(&at.join("nothing")).unwrap(), None);
+        assert_eq!(link(&at.join(".cargo/credentials.toml")).unwrap(), None);
+        assert_eq!(
+            link(Path::new("/")).unwrap(),
+            None,
+            "the home folder is in it"
+        );
+        let big = std::fs::File::create(docs.join("big")).unwrap();
+        big.set_len(LINKED_BYTES + 1).unwrap();
+        assert_eq!(link(&docs).unwrap(), None);
     }
 
     #[cfg(unix)]
