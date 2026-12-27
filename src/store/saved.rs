@@ -403,6 +403,7 @@ mod tests {
         s
     }
 
+    #[cfg(feature = "test-hooks")]
     fn open_with(root: &Path, on: bool, key: Option<SealKey>) -> Store {
         let s = Store::open_sealed(root, u64::MAX, false, Sealing::with_key(on, key)).unwrap();
         s.wait_indexed();

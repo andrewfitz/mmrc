@@ -53,6 +53,8 @@ pub(crate) struct Admit {
     pub(super) level: Option<crate::daemon::levels::Unit>,
     /// The memory it is predicted to need.
     pub(super) predicted: u64,
+    /// It goes before what waits for a slot already ([`goes_first`]).
+    pub(super) first: bool,
     /// Its build as [`crate::daemon::critical::Critical`] follows it, once its unit is known.
     pub(super) critical_build: Option<u64>,
     /// Its unit, pending in its build's critical path while the request lasts.
@@ -111,6 +113,7 @@ impl Handler<'_> {
                 class: None,
                 level: None,
                 predicted: memory::DEFAULT_OTHER,
+                first: false,
                 critical_build: None,
                 _pending: None,
                 borrowed: false,
@@ -1390,6 +1393,19 @@ fn admit_predicted(kind: AdmitKind, ran: Option<std::time::Duration>) -> u64 {
     }
 }
 
+/// A build script that ran for this long lately takes its turn like a compile.
+const SCRIPT_LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether admitted work of `kind`, a build script that `ran` for so long lately (`None`: never
+/// seen), goes before the compiles that wait for a slot. A build script mostly ends in a moment,
+/// and all that depends on its package waits for it, compiles that could go to a peer too. How
+/// long it ran does not measure its work while the machine or its drive is slow (seen: 7 to 19 s
+/// on a drive that throttled, for scripts of a tenth of a second, which then waited 14 minutes
+/// behind 90 compiles), so only one that takes a minute or more waits its turn.
+fn goes_first(kind: AdmitKind, ran: Option<std::time::Duration>) -> bool {
+    matches!(kind, AdmitKind::BuildScript) && ran.is_none_or(|d| d < SCRIPT_LONG)
+}
+
 /// Why admitted work of `kind` that waits for a slot is on no peer: `status` lists it by its
 /// crate's name, like a compile.
 fn runs_here(kind: AdmitKind) -> crate::daemon::conn::Kept {
@@ -1423,7 +1439,9 @@ impl Handler<'_> {
         self.admit._cargo = Some(st.admission.cargo(cargo_pid));
         // Its client's environment is not sent: its own off switch drops them there.
         self.notices_on(true, a.kind != AdmitKind::BuildScript);
-        self.admit.predicted = admit_predicted(a.kind, st.script_runs.expected(&a.krate));
+        let ran = st.script_runs.expected(&a.krate);
+        self.admit.predicted = admit_predicted(a.kind, ran);
+        self.admit.first = goes_first(a.kind, ran);
         self.admit.used = match a.kind {
             AdmitKind::Test => Use::Test,
             AdmitKind::BuildScript | AdmitKind::Rustdoc => Use::Work,
@@ -1728,6 +1746,17 @@ mod tests {
         assert_eq!(script(Some(ms(1000))), 256 << 20);
         assert_eq!(script(None), 256 << 20, "never seen");
         assert_eq!(admit_predicted(AdmitKind::Test, Some(ms(80))), 512 << 20);
+    }
+
+    #[test]
+    fn a_build_script_goes_first_unless_it_takes_a_minute() {
+        let secs = std::time::Duration::from_secs;
+        let first = |ran| goes_first(AdmitKind::BuildScript, ran);
+        assert!(first(None) && first(Some(secs(0))));
+        assert!(first(Some(secs(19))), "on a slow drive");
+        assert!(!first(Some(secs(60))));
+        assert!(!goes_first(AdmitKind::Test, None));
+        assert!(!goes_first(AdmitKind::Rustdoc, None));
     }
 
     #[test]

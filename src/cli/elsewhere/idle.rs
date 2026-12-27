@@ -437,6 +437,7 @@ impl Idle {
         if args
             .iter()
             .any(|a| a.to_str().is_none_or(|a| a.contains(here)))
+            || names_a_file_outside(&args, &dir, &root)
         {
             return None;
         }
@@ -740,6 +741,33 @@ impl Said {
     }
 }
 
+/// One of `args`, or what follows its first `=`, is a file or folder of this machine outside the
+/// checkout at `root` (`--config-file /tmp/x.toml`, `../x`; `dir` is where the command runs): the
+/// other machine has none there, or another one. Not one that is left out for the other machine
+/// ([`Job::args_from`]), nor a device.
+fn names_a_file_outside(args: &[OsString], dir: &Path, root: &Path) -> bool {
+    let mut left_out = false;
+    args.iter().filter_map(|a| a.to_str()).any(|a| {
+        if std::mem::replace(
+            &mut left_out,
+            ["--target-dir", "-C", "--directory"].contains(&a),
+        ) || ["--target-dir=", "--directory="]
+            .iter()
+            .any(|f| a.starts_with(f))
+        {
+            return false;
+        }
+        let value = a.split_once('=').map(|(_, v)| v.trim());
+        [Some(a), value].into_iter().flatten().any(|p| {
+            let p = Path::new(p.trim_matches('"'));
+            let up = p.components().any(|c| c == std::path::Component::ParentDir);
+            (p.is_absolute() || up)
+                && !p.starts_with("/dev")
+                && (dir.join(p).canonicalize()).is_ok_and(|at| !at.starts_with(root))
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,6 +861,32 @@ mod tests {
         assert!(!out("../../core/x"));
         assert!(!out("b") && !out("../b/c") && !out("./x/../y"));
         assert!(out("/w/one/b") && out("../../two/b") && out("../../one-more"));
+    }
+
+    #[test]
+    fn a_file_outside_the_checkout_keeps_a_command_here() {
+        let td = tempfile::tempdir().unwrap();
+        let top = td.path().canonicalize().unwrap();
+        let root = top.join("co");
+        let dir = root.join("crates/a");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [top.join("x.toml"), root.join("in.toml")] {
+            std::fs::write(f, "").unwrap();
+        }
+        let out = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            names_a_file_outside(&args, &dir, &root)
+        };
+        let x = top.join("x.toml").to_str().unwrap().to_string();
+        assert!(out(&["nextest", "run", "--config-file", &x]));
+        assert!(out(&["nextest", "run", &format!("--config-file={x}")]));
+        assert!(out(&["test", "--config", &format!("env.X=\"{x}\"")]));
+        assert!(out(&["test", "--", "../../../x.toml"]));
+        assert!(!out(&["test", "--config-file", "../../in.toml"]));
+        assert!(!out(&["test", "--target-dir", top.to_str().unwrap()]));
+        assert!(!out(&["test", "--", "a/b", "/no/such/file", "mod::name=1"]));
+        #[cfg(unix)]
+        assert!(!out(&["test", "--", "/dev/null"]));
     }
 
     #[test]

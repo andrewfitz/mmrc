@@ -29,10 +29,15 @@ pub const STOPPED_FOR: Duration = Duration::from_secs(10);
 /// How often a waiting wrapper hears from us (at least every 5 s; the wrapper gives up
 /// after 30 s of silence). Below 5 s so scheduling jitter cannot stretch a gap past it.
 pub const HEARTBEAT: Duration = Duration::from_secs(4);
+/// A leader's handler that makes no progress for this long once its rustc has exited is stuck.
+pub const STALL: Duration = Duration::from_secs(60);
 /// A handler that makes no progress for this long (outside legitimate waits for a slot or a
 /// leader) is given up by the watchdog: its wrapper gets `GiveUp(Stalled)` and runs the
-/// compile through the fallback cap.
-pub const STALL: Duration = Duration::from_secs(60);
+/// compile through the fallback cap. Long, as that is worse than waiting where it is a drive that
+/// is slow: one that got hot and throttles writes a few megabytes a second, a step takes minutes
+/// there, and rustc beside it, uncached and out of the queue, writes to the same drive. One that
+/// does not answer at all is told sooner ([`crate::daemon::drive::HUNG_AFTER`]).
+pub const STUCK: Duration = Duration::from_secs(300);
 /// How often every open store is evicted regardless of writes (writes past the cap, and a
 /// volume below the free-space floor, start a pass at once; so does opening a store).
 pub const EVICT_EVERY: Duration = Duration::from_secs(600);
@@ -202,7 +207,7 @@ pub struct Options {
     /// its followers move on. See [`STALL`].
     pub stall: Duration,
     /// The watchdog gives up on a request's handler after this long without progress. See
-    /// [`STALL`].
+    /// [`STUCK`].
     pub watchdog: Duration,
     /// The default store (target dirs on its device, or without a store of their own).
     pub store_root: PathBuf,
@@ -325,7 +330,7 @@ impl Options {
         Options {
             heartbeat: HEARTBEAT,
             stall: STALL,
-            watchdog: STALL,
+            watchdog: STUCK,
             store_root: paths.dir.join("store"),
             scratch_root: paths.dir.join("scratch"),
             storage: None,
@@ -3261,7 +3266,7 @@ mod tests {
         assert_eq!(o.peer_stale, Duration::from_secs(10));
         assert_eq!(o.member_grace, Duration::from_secs(30));
         assert_eq!(o.stall, Duration::from_secs(60));
-        assert_eq!(o.watchdog, Duration::from_secs(60));
+        assert_eq!(o.watchdog, Duration::from_secs(300));
         assert_eq!(o.drain_max, Duration::from_secs(120));
         assert_eq!(o.leader_stall, Duration::from_secs(120));
         assert_eq!(o.liveness_every, Duration::from_secs(5));

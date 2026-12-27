@@ -28,7 +28,8 @@
 //! Fairness: waiting compiles queue as [`Ticket`]s per build (cargo pid, target dir).
 //! Every fourth admission goes to the oldest ticket queued for [`AGED`] (120 s) or more, if
 //! any (none starves, and overload never turns this into FIFO); if there is no memory for it
-//! then, it stays the head until it goes in, and what comes free is saved for it. Of the
+//! then, or no room on its drive, it stays the head until it goes in, and what comes free is
+//! saved for it. Of the
 //! others, those of the folder the user puts first ([`Ticket::prefer`], `mmrc priority`) go
 //! next, the one with the most work after it first: three of four admissions, so that other
 //! builds keep every fourth. Any other admission goes to the boosted ticket queued first; else the oldest ticket of a build
@@ -645,7 +646,8 @@ struct Queues {
     rr: BTreeSet<(bool, u64, u64)>,
     /// Admissions so far (orders `last_admit`).
     admits: u64,
-    /// The aged ticket the memory that comes free is saved for ([`Queues::save_for`]).
+    /// The aged ticket the memory or the room on its drive that comes free is saved for
+    /// ([`Queues::save_for`]).
     saved: Option<u64>,
     /// Queued tickets with when they were queued, oldest first, local and remote apart (so the
     /// oldest admissible one is a front); entries no longer queued are skipped lazily.
@@ -892,8 +894,8 @@ impl Queues {
         }
     }
 
-    /// Queued ticket `t` had its turn as the oldest and there was no memory for it: it stays the
-    /// head until it goes in. Its turn would else go to a small one that passes it, and the
+    /// Queued ticket `t` had its turn as the oldest and there was no memory for it, or no room on
+    /// its drive: it stays the head until it goes in. Its turn would else go to a small one that passes it, and the
     /// memory and the place that come free next to whichever ticket is the head then, again and
     /// again (seen: over half an hour, for a compile no peer could take).
     fn save_for(&mut self, t: u64) {
@@ -1983,7 +1985,7 @@ impl Admission {
             {
                 self.memory_waits.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some((id, WaitOn::Memory { .. })) = next.held
+            if let Some((id, WaitOn::Memory { .. } | WaitOn::Drive { .. })) = next.held
                 && g.q.saved.is_none()
                 && g.q.aged_turn(g.remote < g.remote_cap, (g.clock)()) == Some(id)
             {
@@ -7085,6 +7087,42 @@ mod tests {
         }
         assert!(rounds <= 4, "{rounds}");
         assert!(!admitted(&sibling), "one place, one compile");
+    }
+
+    /// The same where its drive runs low: those for other drives, which pass it, use up no turn of
+    /// its, and it goes in before a newer one for that drive that the order puts first.
+    #[test]
+    fn an_aged_compile_has_the_next_place_on_its_drive() {
+        let adm = pool(8, 8);
+        memory(&adm, 64 * GIB, 64 * GIB);
+        low_drive(&adm, 1);
+        let offset = moving_clock(&adm);
+        let ask = |n| adm.ticket_for(Kind::Local, build(n), 0);
+        let mut running = Some(ask(1).wait(&|| false).unwrap());
+        let oldest = ask(2);
+        let sibling = ask(2);
+        *offset.lock().unwrap() = AGED;
+        let mut later = Vec::new();
+        let at_turn = || adm.lock().q.admits % AGED_SHARE == AGED_SHARE - 1;
+        let mut rounds = 0;
+        while !admitted(&oldest) {
+            assert!(rounds < 6, "never went in");
+            later.push(ask(3 + rounds));
+            while !at_turn() {
+                assert!(admitted(&ask(11)));
+            }
+            // Its turn, and no room there: another drive's goes in.
+            assert!(admitted(&ask(12)));
+            assert!(!at_turn());
+            running = None;
+            if let Some(i) = later.iter().position(admitted) {
+                running = Some(later.remove(i).wait(&|| false).unwrap());
+            }
+            rounds += 1;
+        }
+        assert_eq!(rounds, 1, "newer ones went first");
+        assert!(!admitted(&sibling), "one place, one compile");
+        drop(running);
     }
 
     /// What a compile is predicted to need counts in full while it is young. One that ran for a

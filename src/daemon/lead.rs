@@ -2465,8 +2465,8 @@ impl Handler<'_> {
     /// wrapper went away, its cargo died or the daemon drains (see there).
     pub(super) fn slot_guard(&self, flight: Option<&Flight>) -> io::Result<Option<SlotGuard>> {
         // What is over in a moment goes first: its build waits for it.
-        let quick = self.admit.predicted <= slots::TRIFLE;
-        Ok(match self.slot_or::<()>(flight, quick, None, None)? {
+        let first = self.admit.first || self.admit.predicted <= slots::TRIFLE;
+        Ok(match self.slot_or::<()>(flight, first, None, None)? {
             Taken::Slot(g) => Some(g),
             Taken::Alt((), _) | Taken::Gone => None,
         })

@@ -864,6 +864,13 @@ impl Roots {
 }
 
 impl Proc {
+    /// Its program is one of `names`.
+    fn runs(&self, names: &[&str]) -> bool {
+        (self.exe.as_deref().and_then(Path::file_name))
+            .and_then(crate::sys::fs::program_name)
+            .is_some_and(|n| names.contains(&n))
+    }
+
     fn cargo_like(&self) -> bool {
         let named = |p: &Path| p.file_name().is_some_and(cargo_like);
         if self.only_watches() {
@@ -1111,7 +1118,7 @@ struct Ask<'a> {
 ///   (once it is done with programs or tests to start, it has none open);
 /// - one of `elsewhere`, whose arguments name another build dir, and an `mmrc cargo` with a
 ///   pool's slot;
-/// - what those run, and the `mmrc cargo` and `cargo nextest` that wait for such a cargo to end.
+/// - what those run, and the `cargo nextest` that waits for such a cargo to end.
 ///
 /// A program between them (a test that runs cargo) says nothing of the cargo that started it.
 struct AtABuild<'a> {
@@ -1125,21 +1132,16 @@ struct AtABuild<'a> {
 
 impl<'a> AtABuild<'a> {
     fn new(all: &[Proc], elsewhere: HashSet<crate::sys::Pid>, ask: &'a Ask<'a>) -> AtABuild<'a> {
-        let is = |p: &Proc, names: &[&str]| {
-            (p.exe.as_deref().and_then(Path::file_name))
-                .and_then(crate::sys::fs::program_name)
-                .is_some_and(|n| names.contains(&n))
-        };
         let mine = || all.iter().filter(|p| p.mine && p.cargo_like());
         let mut b = AtABuild {
             like: mine()
-                .map(|p| (p.pid, is(p, &["mmrc", "cargo-nextest", "nextest"])))
+                .map(|p| (p.pid, p.runs(&["cargo-nextest", "nextest"])))
                 .collect(),
             elsewhere,
             above: HashSet::new(),
             ask,
         };
-        for p in mine().filter(|p| is(p, &["cargo"])) {
+        for p in mine().filter(|p| p.runs(&["cargo"])) {
             if b.elsewhere.contains(&p.pid) || (ask.builds)(p.pid) {
                 let mut at = p.pid;
                 while let Some(up) = (ask.parent)(at).filter(|up| b.like.get(up) == Some(&true)) {
@@ -1200,6 +1202,9 @@ fn uses_any(dirs: &Roots, checkouts: &Roots, any_cwd: bool, all: Vec<Proc>, ask:
             Some(c) if c.name(dirs) => Use::Yes,
             Some(c) if !c.touch(dirs, checkouts) => Use::No,
             Some(_) if any_cwd => Use::Yes,
+            // It starts none of them itself: its cargo does, which is another of these. While
+            // that has another machine do the work, there is none for as long as it takes.
+            Some(_) if p.runs(&["mmrc"]) => Use::No,
             Some(c) => match &c.build_dir {
                 Some(d) if !dirs.are_in(d) => Use::Elsewhere,
                 _ => Use::Claimed,
@@ -2013,6 +2018,8 @@ pub fn reclaim(r: &TargetRecord, trash: &JournalLock<'_>) -> io::Result<Option<u
         ))
     };
     if let Some(why) = unsafe_to_reclaim(r) {
+        // Gone, or its drive is: there is nothing to refuse.
+        fs::symlink_metadata(&r.dir)?;
         return refuse(why);
     }
     if holds_foreign(&r.dir)? {
@@ -5060,10 +5067,15 @@ impl Janitor {
 
     /// Target dir `r` was not reclaimed, and why.
     fn not_reclaimed(&self, r: &TargetRecord, e: &io::Error) {
-        if e.kind() == io::ErrorKind::InvalidInput {
+        // One that is not there (it, or its drive) is no news: nothing to say, nor to look into
+        // again soon.
+        let gone = e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(&r.dir).is_err();
+        if gone || e.kind() == io::ErrorKind::InvalidInput {
             self.leave_alone(r, REFUSED_RETRY);
         }
-        self.refused(&r.dir, e);
+        if !gone {
+            self.refused(&r.dir, e);
+        }
     }
 
     /// Report each trash dir that could not be deleted, once (`status`, `doctor`).
@@ -7074,6 +7086,17 @@ mod tests {
         assert!(!j.left_alone(&record(&t.dir, &co, DAY)), "used since");
         j.leave_alone(&t, Duration::ZERO);
         assert!(!j.left_alone(&t), "long enough ago");
+
+        // One that is gone (a pool's slot, a drive taken off) is reported to nobody.
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let seen = said.clone();
+        j.set_maintenance(Arc::new(move |w| lock(&seen).push(w)));
+        let gone = record(&td.path().join("a/gone"), &co, 50 * DAY);
+        let e = reclaim(&gone, &journal(td.path()).lock().unwrap()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        j.not_reclaimed(&gone, &e);
+        assert!(j.left_alone(&gone));
+        assert!(lock(&said).is_empty(), "{:?}", lock(&said));
     }
 
     /// A dir once found built lately is not walked again to tell that it stays; one that would
@@ -7729,7 +7752,8 @@ mod tests {
         let (cargo, mmrc) = ("/opt/rust/bin/cargo", "/opt/bin/mmrc");
         let (inside, other) = (co.join("crates/a"), PathBuf::from("/mm-test/other"));
         assert!(used(cargo, &inside, &["cargo", "test"]));
-        assert!(used(mmrc, &co, &["mmrc", "cargo", "test"]));
+        // Its cargo does.
+        assert!(!used(mmrc, &co, &["mmrc", "cargo", "test"]));
         let config = "build.build-dir=\"/mm-test/build/d\"";
         assert!(used(cargo, &other, &["cargo", "test", "--config", config]));
         assert!(!used(cargo, &other, &["cargo", "test"]));
@@ -7792,6 +7816,7 @@ mod tests {
         assert!(used(&by_a_test, &[32]));
         // A pool's slot: by the lease `mmrc cargo` has, and by what cargo is told.
         assert!(!used(&run[..2], &[10]));
+        assert!(used(&run[..2], &[]));
         let slot = "build.build-dir=\"/mm-test/build/slot-0\"";
         let pooled = [(10, 1, "mmrc", "cargo"), (12, 10, "cargo", slot)];
         assert!(!used(&pooled, &[]));
@@ -7802,7 +7827,7 @@ mod tests {
     }
 
     /// The same of real processes: a cargo in the checkout uses its programs, but not while it
-    /// has a lock file of a build dir open or, as `mmrc cargo`, the lease of a pool's slot.
+    /// has a lock file of a build dir open, or the lease of a pool's slot.
     #[cfg(unix)]
     #[test]
     fn a_running_cargo_with_a_lock_open_uses_no_files() {
@@ -7835,8 +7860,9 @@ mod tests {
         assert!(used_by("cargo", None));
         assert!(!used_by("cargo", Some(&dir.join("debug/.cargo-lock"))));
         assert!(used_by("cargo", Some(&dir.join("debug/other"))));
-        assert!(used_by("mmrc", None));
-        assert!(!used_by("mmrc", Some(&root.join("slot-3.lock"))));
+        assert!(!used_by("mmrc", None));
+        assert!(used_by("cargo-nextest", None));
+        assert!(!used_by("cargo-nextest", Some(&root.join("slot-3.lock"))));
     }
 
     /// Hundreds of files are looked for among thousands of paths that running

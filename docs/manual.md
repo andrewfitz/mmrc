@@ -565,7 +565,8 @@ plain folders beside each other.
   storage hangs: the files to send could not be read.
 
 **These always stay here:** `build`, `run`, `bench` and `doc`; `--fix`, `--no-run`, `--timings` and
-`--message-format`; commands started by cargo; a build with a compiler that is not
+`--message-format`; commands started by cargo; one whose arguments name a file of this machine
+outside the checkout (`--config-file /tmp/x.toml`); a build with a compiler that is not
 rustup's, a rustc wrapper of its own or a manifest that names a path of this machine; sources of
 more than 1 GB or 50,000 files; builds with a [placement rule](#compile-on), `MMRC_SEND_TO` or
 `MMRC_LOCAL_COMPILES`; test runs with `UPDATE_EXPECT`, `TRYBUILD`, `INSTA_*` or coverage
