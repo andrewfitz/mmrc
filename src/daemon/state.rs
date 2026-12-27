@@ -243,7 +243,7 @@ impl State {
         // One pool: the FIFO holds `cores` tokens and every compile's implicit token is one of
         // them. FIFOs of earlier daemons go once a drain could have ended.
         let grace = if crate::daemon::handoff::predecessor().is_some() {
-            opts.drain_max + crate::daemon::handoff::FIFO_GRACE
+            crate::daemon::server::HANDED_MAX + crate::daemon::handoff::FIFO_GRACE
         } else {
             opts.drain_max
         };

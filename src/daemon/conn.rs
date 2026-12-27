@@ -737,6 +737,13 @@ struct RegistryInner {
     ended: VecDeque<EndedEntry>,
 }
 
+impl RegistryInner {
+    /// Whether a connection of this machine's own remains.
+    fn own(&self) -> bool {
+        self.conns.len() > self.peers.len()
+    }
+}
+
 impl Registry {
     fn add(&self, out: &Arc<OutInner>) -> u64 {
         let mut g = lock(&self.inner);
@@ -751,6 +758,7 @@ impl Registry {
         let mut g = lock(&self.inner);
         g.conns.remove(&id);
         let last_peer = g.peers.remove(&id) && g.peers.is_empty();
+        let last_own = !g.own();
         if let Some((id, end)) = ended {
             let at = Instant::now();
             Self::prune(&mut g.ended, at);
@@ -759,7 +767,7 @@ impl Registry {
             }
             g.ended.push_back(EndedEntry { id, end, at });
         }
-        if g.conns.is_empty() || last_peer {
+        if last_own || last_peer {
             self.gone.notify_all();
         }
     }
@@ -874,6 +882,17 @@ impl Registry {
             .wait_timeout_while(g, limit, |g| !g.peers.is_empty())
             .unwrap_or_else(|p| p.into_inner());
         g.peers.is_empty()
+    }
+
+    /// Wait until no request of this machine's own remains, or `limit` passes. True if none
+    /// does.
+    pub(crate) fn wait_own(&self, limit: Duration) -> bool {
+        let g = lock(&self.inner);
+        let (g, _) = self
+            .gone
+            .wait_timeout_while(g, limit, |g| g.own())
+            .unwrap_or_else(|p| p.into_inner());
+        !g.own()
     }
 
     /// The daemon is draining: no request is admitted or followed any more.
@@ -1863,7 +1882,17 @@ mod tests {
             assert!(reg.wait_peers(Duration::from_secs(60)));
         });
         assert!(!reg.wait_empty(short), "a request of this machine's own");
-        drop(own);
+        let job = reg.hold_for_peer();
+        assert!(!reg.wait_own(short));
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(own);
+            });
+            assert!(reg.wait_own(Duration::from_secs(60)));
+        });
+        assert!(!reg.wait_empty(short), "the other machine's job");
+        drop(job);
         assert!(reg.wait_empty(short));
     }
 

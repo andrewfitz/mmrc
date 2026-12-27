@@ -91,9 +91,9 @@ pub const MEMBER_GRACE: Duration = Duration::from_secs(30);
 /// A draining daemon (SIGTERM, SIGINT, a replaced binary) waits at most this long for the
 /// requests it admitted before it exits. Service stop timeouts are 10 s longer.
 pub const DRAIN_MAX: Duration = Duration::from_secs(120);
-/// How long a daemon that handed over stays, past its drain, for the jobs and whole builds it
-/// still runs for other machines.
-const HANDED_PEERS_MAX: Duration = Duration::from_secs(4 * 3600);
+/// How long a daemon that handed over stays, past its drain, for the compiles and commands it
+/// still runs, this machine's own and other machines': all of them end with it.
+pub(crate) const HANDED_MAX: Duration = Duration::from_secs(4 * 3600);
 /// A drain a signal began ends the process this long after `drain_max` at the latest, whatever
 /// still runs (inside the service managers' 10 s).
 const EXIT_GRACE: Duration = Duration::from_secs(5);
@@ -760,7 +760,10 @@ impl Daemon {
     /// Windows the connections still in this listener's backlog are told to resubmit. Queued
     /// requests, and followers that have relayed nothing, get `GiveUp(Restarting)` and
     /// resubmit to the successor. Then wait until no request connection remains, or
-    /// `drain_max`, publishing what is still held meanwhile.
+    /// `drain_max`; from then on for this machine's own and then for other machines', at most
+    /// [`HANDED_MAX`] each: a command that runs on another machine, or a compile, is lost with
+    /// this process, and the successor serves all else. What is held is published until this
+    /// machine's own are over.
     pub fn drain_handed_off(&self, listener: UnixListener) {
         let st = &self.state;
         #[cfg(windows)]
@@ -772,18 +775,22 @@ impl Daemon {
             st.opts.drain_max,
             st.conns.len()
         );
+        let every = Duration::from_secs(1);
         if !st.conns.wait_empty(st.opts.drain_max) {
-            tracing::warn!(
-                "drain: {} connections still open after {:?}",
+            tracing::info!(
+                "drain: {} connections still open after {:?}: staying until they end",
                 st.conns.len(),
                 st.opts.drain_max
             );
+            stay(st, "requests of this machine", HANDED_MAX, || {
+                st.conns.wait_own(every)
+            });
         }
         st.handoff.leave_counts(st);
         st.handoff.unpublish();
-        // What runs for another machine would be lost with this process. The successor has all
-        // else, so nothing here waits for the end of it.
-        wait_for_peers(st, HANDED_PEERS_MAX, Duration::from_secs(1));
+        stay(st, "jobs of other machines", HANDED_MAX, || {
+            st.conns.wait_peers(every)
+        });
     }
 
     /// Drain, accepting already stopped: new connections go to the next daemon
@@ -2292,22 +2299,22 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
     res.map(drop).context("accepting connections")
 }
 
-/// Wait until nothing runs for another machine any more, or `limit` passes, or (looked at
-/// `every` so often) the daemon that took over has ended: mmrc was stopped, and this process
-/// must not hold `daemon.lock` against the next one.
-fn wait_for_peers(st: &State, limit: Duration, every: Duration) {
+/// Wait until `over` (which itself waits a moment) says that `what` have ended, or `limit`
+/// passes, or the daemon that took over has ended: mmrc was stopped, and this process must not
+/// hold `daemon.lock` against the next one.
+fn stay(st: &State, what: &str, limit: Duration, over: impl Fn() -> bool) {
     let until = Instant::now() + limit;
     let pid_file = st.paths.dir.join(PID_FILE);
-    while !st.conns.wait_peers(every) {
+    while !over() {
         let serving = std::fs::read_to_string(&pid_file)
             .ok()
             .and_then(|t| t.trim().parse::<crate::sys::Pid>().ok());
         if serving.is_some_and(|p| !crate::sys::alive(p)) {
-            tracing::info!("drain: the new daemon has ended; other machines' jobs end here too");
+            tracing::info!("drain: the new daemon has ended; {what} end here too");
             return;
         }
         if Instant::now() >= until {
-            tracing::warn!("drain: jobs of other machines still run after {limit:?}");
+            tracing::warn!("drain: {what} still run after {limit:?}");
             return;
         }
     }
@@ -3122,7 +3129,7 @@ mod tests {
         let every = Duration::from_millis(20);
         let waits = |limit| {
             let t = Instant::now();
-            wait_for_peers(&st, limit, every);
+            stay(&st, "jobs", limit, || st.conns.wait_peers(every));
             t.elapsed()
         };
         let mut new = std::process::Command::new("sleep")

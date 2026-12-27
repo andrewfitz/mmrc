@@ -51,8 +51,8 @@ pub const READY: &str = "ready";
 pub const READY_WAIT: Duration = Duration::from_secs(30);
 /// How often the predecessor's file is written (when it changed) and read.
 pub const PUBLISH_EVERY: Duration = Duration::from_millis(100);
-/// A successor keeps the jobserver FIFOs of earlier daemons this much longer than a daemon
-/// started afresh: its predecessor may still drain.
+/// A successor keeps the jobserver FIFOs of earlier daemons this much longer than its
+/// predecessor may stay ([`crate::daemon::server::HANDED_MAX`]).
 pub const FIFO_GRACE: Duration = Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -472,12 +472,13 @@ fn pass_stop(pid: Pid) {
     }
 }
 
-/// What this daemon holds now: its local compiles' slots and its flights.
+/// What this daemon holds now: its local compiles' slots and its flights, and what its own
+/// predecessor still does (two replaced soon after each other).
 fn held_now(state: &State) -> Held {
-    Held {
-        slots: state.admission.local_in_use(),
-        keys: state.flights.list().into_iter().map(|(k, _)| k).collect(),
-    }
+    let mut held = lock(&state.handoff.pred).held.clone();
+    held.slots += state.admission.local_in_use();
+    (held.keys).extend(state.flights.list().into_iter().map(|(k, _)| k));
+    held
 }
 
 /// Writes `<dir>/handoff.<pid>` every [`PUBLISH_EVERY`] when what this daemon holds changed;

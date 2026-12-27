@@ -1225,6 +1225,50 @@ fn exe_replaced_daemon_hands_over() {
     drop(daemon);
 }
 
+/// A compile that takes longer than a drain waits, when the daemon's binary is replaced: the old
+/// daemon stays until it ends, its slot counted by the new one, and stores what it made.
+#[test]
+fn a_replaced_daemon_stays_for_a_compile_longer_than_its_drain() {
+    let _one = heavy();
+    let mut b = Bench::new(2, true);
+    let bin = b.root.join("bin").join(mmrc::sys::fs::exe_name("mmrc"));
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    common::program::copy_program(Path::new(BIN), &bin);
+    let daemon = b.supervised(&bin, &[("MMRC_TEST_DRAIN_MAX_MS", "200")]);
+    let old = daemon.pid().unwrap();
+    if cfg!(windows) {
+        daemon.no_restart();
+    }
+    let mut w = Wrappers(vec![b.wrapper(0, &[])]);
+    wait_for("the compile running", || b.at_gate() == 1);
+    replace_binary(&bin);
+    // The next connection shows the replacement.
+    let _ = status_json(&b.dir);
+    wait_for("the new daemon", || answers_after(&b.dir, old));
+    std::thread::sleep(Duration::from_secs(2));
+    let holds = b.dir.join(format!("handoff.{old}"));
+    let held = std::fs::read_to_string(&holds).unwrap_or_default();
+    assert!(held.starts_with("slots 1\n"), "{held:?}");
+    let status = status_json(&b.dir).unwrap_or_default();
+    assert_eq!(status["slots_in_use"].as_u64(), Some(1), "{status}");
+    b.open_gate();
+    assert_eq!(w.wait(), [0], "{}", b.stderr_of(0));
+    wait_for("the old daemon's drain over", || !holds.exists());
+    let runs = b.runs();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].1, "{runs:?}");
+    assert_eq!(b.max_unmanaged(), 0);
+    if cfg!(windows) {
+        let new = daemon_pid(&b.dir).unwrap();
+        mmrc::sys::terminate(new).unwrap();
+        wait_for("the new daemon stopped", || !running(new));
+        return;
+    }
+    assert!(daemon.terminate());
+    second_daemon(&b.dir, &daemon);
+    drop(daemon);
+}
+
 /// A binary that can't start put in the daemon's place: the old daemon drains as on a stop. Its
 /// compiles finish where they run, its queued one goes to the next daemon, nothing runs
 /// unmanaged, and `daemon.pid`, which the failed one had written, names the old daemon again.
