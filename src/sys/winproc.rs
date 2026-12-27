@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, mpsc};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{
     PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
@@ -381,7 +383,9 @@ fn file_type_index(table: &[HandleEntry], own: &std::fs::File) -> Option<u16> {
         .map(|e| e.type_index)
 }
 
-/// The path of open file handle `h` (a duplicate of ours), if it is a file on disk.
+/// The path of open file handle `h` (a duplicate of ours), if it is a file on disk. While a
+/// call on that open file waits (for a file's lock, for a change in a dir), the system lets no
+/// other one on it through, this one neither: only a [`Teller`] asks.
 fn disk_path(h: HANDLE) -> Option<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
@@ -405,11 +409,76 @@ fn disk_path(h: HANDLE) -> Option<PathBuf> {
         .then(|| super::fs::simplified(&PathBuf::from(OsString::from_wide(&buf[..n]))))
 }
 
+/// How long the path of an open file may take to tell. The system answers at once, or once what
+/// the file's owner waits for has come.
+const TELLS_WITHIN: Duration = Duration::from_secs(2);
+
+/// The handles (a process and its number for it) whose path is still waited for by a thread of
+/// this process, left alone: they are not asked for again until then.
+static MUTE: Mutex<Vec<(Pid, usize)>> = Mutex::new(Vec::new());
+
+fn mute() -> MutexGuard<'static, Vec<(Pid, usize)>> {
+    MUTE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A thread that asks for the paths of open files, so that one that does not tell ([`disk_path`])
+/// holds up no one else: a cargo that waits for the lock of a build dir this process has would
+/// wait for ever, and this process for it.
+struct Teller {
+    asks: mpsc::Sender<((Pid, usize), Handle)>,
+    told: mpsc::Receiver<Option<PathBuf>>,
+}
+
+impl Teller {
+    fn start() -> std::io::Result<Teller> {
+        let (asks, asked) = mpsc::channel::<((Pid, usize), Handle)>();
+        let (tell, told) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("open-files".into())
+            .spawn(move || {
+                for (of, h) in asked {
+                    let path = disk_path(h.0);
+                    drop(h);
+                    // In this order: `path_of` looks for the answer once more before it notes
+                    // the handle as mute.
+                    let heard = tell.send(path).is_ok();
+                    mute().retain(|m| *m != of);
+                    if !heard {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Teller { asks, told })
+    }
+}
+
+/// The path of the file on disk `h` is, a duplicate of handle `of`. None if it does not tell in
+/// time; the thread that waits for it is then left to it, and `teller` empty.
+fn path_of(teller: &mut Option<Teller>, of: (Pid, usize), h: Handle) -> Option<PathBuf> {
+    if teller.is_none() {
+        *teller = Teller::start().ok();
+    }
+    let t = teller.as_ref()?;
+    t.asks.send((of, h)).ok()?;
+    if let Ok(path) = t.told.recv_timeout(TELLS_WITHIN) {
+        return path;
+    }
+    let mut mute = mute();
+    if let Ok(path) = t.told.try_recv() {
+        return path;
+    }
+    mute.push(of);
+    drop(mute);
+    *teller = None;
+    None
+}
+
 /// The files and dirs on disk that processes `pids` hold open now (their current dirs among
 /// them), each with its process: what the system's handle table holds for them, as far as
-/// this user may duplicate their handles.
+/// this user may duplicate their handles. Not those a process waits on at this moment, such as
+/// a lock file whose lock another one has.
 pub fn open_files(pids: &HashSet<Pid>) -> Vec<(Pid, PathBuf)> {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::Foundation::DuplicateHandle;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let Ok(own) = std::fs::File::open(std::env::current_exe().unwrap_or_default()) else {
         return Vec::new();
@@ -422,9 +491,16 @@ pub fn open_files(pids: &HashSet<Pid>) -> Vec<(Pid, PathBuf)> {
     };
     let mut procs: HashMap<Pid, Option<Handle>> = HashMap::new();
     let mut out = Vec::new();
+    let mut teller = None;
+    let before = mute().clone();
     for e in table {
         let pid = e.pid as Pid;
-        if e.type_index != file_type || !pids.contains(&pid) {
+        let of = (pid, e.value);
+        if e.type_index != file_type || !pids.contains(&pid) || before.contains(&of) {
+            continue;
+        }
+        // A duplicate made below, of this process or of another mmrc: not a use of the file.
+        if e.access == 0 {
             continue;
         }
         let Some(p) = procs
@@ -434,6 +510,7 @@ pub fn open_files(pids: &HashSet<Pid>) -> Vec<(Pid, PathBuf)> {
             continue;
         };
         let mut dup: HANDLE = std::ptr::null_mut();
+        // With no access: a path needs none, and no program's own handle has none.
         // SAFETY: duplicating a handle of a process we hold open into this one; it fails for
         // one that is gone.
         let ok = unsafe {
@@ -444,14 +521,13 @@ pub fn open_files(pids: &HashSet<Pid>) -> Vec<(Pid, PathBuf)> {
                 &mut dup,
                 0,
                 0,
-                DUPLICATE_SAME_ACCESS,
+                0,
             )
         };
         if ok == 0 {
             continue;
         }
-        let dup = Handle(dup);
-        if let Some(path) = disk_path(dup.0) {
+        if let Some(path) = path_of(&mut teller, of, Handle(dup)) {
             out.push((pid, path));
         }
     }
@@ -524,6 +600,55 @@ mod tests {
         );
         let _ = c.kill();
         let _ = c.wait();
+    }
+
+    /// A file whose owner waits for its lock tells its path only once the lock is had: it is
+    /// passed over, the others are told, and it is asked for again after that.
+    #[test]
+    fn a_file_whose_lock_is_waited_for_holds_up_nobody() {
+        use crate::sys::{LOCK_EX, LOCK_UN, flock};
+        let d = tempfile::tempdir().unwrap();
+        let lock = d.path().join("lock");
+        std::fs::write(&lock, "").unwrap();
+        let open = || {
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true).write(true).open(&lock).unwrap()
+        };
+        let (held, waits) = (open(), open());
+        flock(&held, LOCK_EX).unwrap();
+        let handle = {
+            use std::os::windows::io::AsRawHandle;
+            waits.as_raw_handle() as usize
+        };
+        let waiter = std::thread::spawn(move || {
+            flock(&waits, LOCK_EX).unwrap();
+            waits
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let _other = std::fs::File::create(d.path().join("other")).unwrap();
+        let me = crate::sys::pid();
+        let is_mute = || mute().contains(&(me, handle));
+        let names = || -> Vec<_> {
+            (open_files(&HashSet::from([me])).iter())
+                .filter_map(|(_, p)| Some(p.file_name()?.to_string_lossy().into_owned()))
+                .collect()
+        };
+        for _ in 0..4 {
+            let files = names();
+            assert!(files.iter().any(|f| f == "other"), "{files:?}");
+            assert!(is_mute(), "it told its path while its lock was waited for");
+        }
+        // Nor is the duplicate that waits there asked for in turn: another one each time.
+        let mine = mute().iter().filter(|(pid, _)| *pid == me).count();
+        assert!(mine < 4, "{mine}");
+        flock(&held, LOCK_UN).unwrap();
+        let waits = waiter.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while is_mute() {
+            assert!(std::time::Instant::now() < deadline, "never told");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(waits);
     }
 
     #[test]
