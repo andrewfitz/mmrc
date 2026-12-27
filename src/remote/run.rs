@@ -647,7 +647,7 @@ fn serve_on(
     if ignores_case(&trees)
         && let Err((a, b)) = fold_case(&mut wants)
     {
-        let why = format!("{me}'s disk can't hold both {a} and {b}: they differ only in case");
+        let why = format!("{me}'s disk cannot hold both {a} and {b}: they differ only in case");
         return refuse(conn, why);
     }
     prune(&trees, KEEP);

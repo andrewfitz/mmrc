@@ -2065,7 +2065,7 @@ fn encrypted_store_end_to_end() {
         .find(|l| l.contains("encryption:"))
         .unwrap_or_else(|| panic!("no encryption line:\n{doc}"));
     assert!(
-        line.starts_with("warn") && line.contains("can't be read now") && line.contains("miss"),
+        line.starts_with("warn") && line.contains("cannot be read now") && line.contains("miss"),
         "{line}"
     );
     d.stop();

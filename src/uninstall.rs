@@ -153,7 +153,7 @@ impl Uninstall {
 
     fn run(&mut self) {
         if self.args.dry_run && !self.planning {
-            println!("mmrc uninstall --dry-run: planning only; nothing is changed");
+            println!("mmrc uninstall --dry-run: planning only. Nothing is changed");
         }
         self.cargo_config();
         self.service();
@@ -206,7 +206,7 @@ impl Uninstall {
     /// undo, its record and its empty dirs go (not on a dry run).
     fn what_stays(&mut self, home: &Path) {
         let steps: Vec<String> = (self.changes.steps())
-            .map(|s| format!("left: {}, which mmrc ran; to undo it: {}", s.did, s.undo))
+            .map(|s| format!("left: {}, which mmrc ran. To undo it: {}", s.did, s.undo))
             .collect();
         for s in steps {
             self.line(&s);
@@ -229,7 +229,7 @@ impl Uninstall {
                 .map(|b| format!("\n    {}", b.display()))
                 .collect();
             self.line(&format!(
-                "left: the backups made before each change; delete them once all is well:{names}"
+                "left: the backups made before each change. Delete them once all is well:{names}"
             ));
         }
         if self.failed || self.args.dry_run {
@@ -278,7 +278,7 @@ impl Uninstall {
                 if text.contains(crate::setup::AGENT_POINTER_MARK) {
                     any = true;
                     self.line(&format!(
-                        "agent instructions: {} mentions mmrc in lines setup didn't write \
+                        "agent instructions: {} mentions mmrc in lines setup did not write \
                          as they are now: left for you to edit",
                         md.display()
                     ));
@@ -317,10 +317,10 @@ impl Uninstall {
                 continue;
             };
             self.line(&format!(
-                "left (optional): setup's PATH line in {} puts rustup's rustc first; remove it by \
+                "left (optional): setup's PATH line in {} puts rustup's rustc first. Remove it by \
                  hand if you want another rustc in new shells: {}",
                 f.display(),
-                lines.join("; ")
+                lines.join(", ")
             ));
         }
     }
@@ -475,7 +475,7 @@ impl Uninstall {
                     Go::Planned => {}
                 }
             }
-            Err(e) => self.failed(&format!("firewall: its rules can't be read: {e}")),
+            Err(e) => self.failed(&format!("firewall: its rules cannot be read: {e}")),
         }
     }
 
@@ -602,7 +602,7 @@ impl Uninstall {
                                     act::BLOCK_END
                                 );
                                 self.kept(&format!(
-                                    "plain cargo: the PATH block in {} (no end marker; remove \
+                                    "plain cargo: the PATH block in {} (no end marker, remove \
                                      by hand:{lines})",
                                     f.display()
                                 ));
@@ -753,7 +753,7 @@ impl Uninstall {
                     Ok(Purged::Kept(left)) => {
                         partly = true;
                         println!(
-                            "  deleted mmrc's files in {}; kept it for what else is there: {}",
+                            "  deleted mmrc's files in {}. Kept it for what else is there: {}",
                             what.display(),
                             left.join(", ")
                         );
@@ -794,7 +794,7 @@ impl Uninstall {
                 if !ok {
                     self.failed("state: not all deleted (see above)");
                 } else if partly {
-                    self.line("state: mmrc's files deleted; dirs with other files kept");
+                    self.line("state: mmrc's files deleted. Dirs with other files kept");
                 } else {
                     self.line("state: deleted");
                 }

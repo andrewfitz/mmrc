@@ -1239,7 +1239,7 @@ mod tests {
         assert!(q.turn(first, t0));
         q.sent(first, 3 * MB, 3 * MB, Duration::ZERO, t0);
         q.rests(first, false, t0);
-        assert!(q.small(second, 57), "the first can't start without it");
+        assert!(q.small(second, 57), "the first cannot start without it");
         assert!(!q.small(second, 3 * MB), "a large one waits its turn");
         q.sent(second, 57, 98, Duration::ZERO, t0);
         assert!(!q.small(second, 57));

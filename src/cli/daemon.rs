@@ -25,7 +25,7 @@ pub(super) fn run_daemon() -> anyhow::Result<i32> {
             .args(std::env::args_os().skip(1))
             .exec();
         eprintln!(
-            "mmrc: running the signed {} failed ({e}); going on",
+            "mmrc: running the signed {} failed ({e}). Continuing",
             exe.display()
         );
     }
@@ -78,7 +78,7 @@ fn stop_at(paths: &Paths, timeout: Duration, settle: Duration, service_installed
         // socket never goes away: nothing to wait for.
         Ok(_) if service_installed => {
             println!(
-                "mmrc: daemon stopped; the service starts it again (on the next connect at \
+                "mmrc: daemon stopped. The service starts it again (on the next connect at \
                  the latest). `mmrc service uninstall` stops it for good"
             );
             0
@@ -121,32 +121,32 @@ fn stop_other_version(
     if service_installed {
         return match service::restart() {
             Ok(()) => {
-                println!("mmrc: {e}; restarted the service, which runs the installed binary");
+                println!("mmrc: {e}. Restarted the service, which runs the installed binary");
                 0
             }
             Err(err) => {
-                eprintln!("mmrc: {e}; restarting the service failed: {err:#}");
+                eprintln!("mmrc: {e}. Restarting the service failed: {err:#}");
                 1
             }
         };
     }
     let Some(pid) = lock_holder_pid(&paths.dir) else {
         eprintln!(
-            "mmrc: {e}, and {} names no running daemon; stop it by hand",
+            "mmrc: {e}, and {} names no running daemon. Stop it by hand",
             paths.dir.join(PID_FILE).display()
         );
         return 1;
     };
     // SIGTERM (Windows: the daemon's termination event).
     if let Err(err) = crate::sys::terminate(pid) {
-        eprintln!("mmrc: {e}; signalling pid {pid} failed: {err}");
+        eprintln!("mmrc: {e}. Signalling pid {pid} failed: {err}");
         return 1;
     }
     if wait_until_gone_within(&paths.socket, settle) {
-        println!("mmrc: {e}; stopped it (pid {pid})");
+        println!("mmrc: {e}. Stopped it (pid {pid})");
         0
     } else {
-        eprintln!("mmrc: {e}; sent pid {pid} SIGTERM, but it still answers after {settle:?}");
+        eprintln!("mmrc: {e}. Sent pid {pid} SIGTERM, but it still answers after {settle:?}");
         1
     }
 }

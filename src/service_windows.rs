@@ -351,7 +351,7 @@ pub fn install(exe: &Path) -> anyhow::Result<()> {
         }
         std::fs::write(paths.dir.join(super::STAMP), super::binary_stamp(exe))?;
         println!(
-            "mmrc: the service's definition is unchanged: not reloaded; its daemon restarts \
+            "mmrc: the service's definition is unchanged: not reloaded. Its daemon restarts \
              on {} by itself",
             exe.display()
         );
@@ -483,8 +483,8 @@ pub fn uninstall() -> anyhow::Result<()> {
 /// Why Task Scheduler keeps the task, and what to do.
 fn admins_task() -> String {
     format!(
-        "the {TASK} task can't be changed from here: one registered from an administrator's \
-         terminal takes one to change or remove; run this again there"
+        "the {TASK} task cannot be changed from here: one registered from an administrator's \
+         terminal takes one to change or remove. Run this again there"
     )
 }
 

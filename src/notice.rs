@@ -355,7 +355,7 @@ pub fn render_ending(n: &Notice, end: Ending) -> Option<String> {
                 unreachable!()
             };
             format!(
-                "{} did not finish it after {w} s; this build compiles it here; nothing to do",
+                "{} did not finish it after {w} s. This build compiles it here. Nothing to do",
                 tail(peer)
             )
         }
@@ -365,8 +365,8 @@ pub fn render_ending(n: &Notice, end: Ending) -> Option<String> {
                 unreachable!()
             };
             format!(
-                "the identical compile on {} was not shared after {w} s; this build compiles \
-                 it itself; nothing to do",
+                "the identical compile on {} was not shared after {w} s. This build compiles \
+                 it itself. Nothing to do",
                 tail(peer)
             )
         }
@@ -381,8 +381,8 @@ pub fn render_ending(n: &Notice, end: Ending) -> Option<String> {
             ) =>
         {
             format!(
-                "the identical compile was not shared after {w} s; this build compiles it \
-                 itself; nothing to do"
+                "the identical compile was not shared after {w} s. This build compiles it \
+                 itself. Nothing to do"
             )
         }
         Ending::Done | Ending::RunsHere => {
@@ -391,20 +391,20 @@ pub fn render_ending(n: &Notice, end: Ending) -> Option<String> {
             return Some(render(&c));
         }
         Ending::Restarted => format!(
-            "the daemon restarted after {w} s of waiting; nothing to do; this build resubmits and \
+            "the daemon restarted after {w} s of waiting. Nothing to do. This build resubmits and \
              mmrc is reconnecting"
         ),
         Ending::QueueTimeout => format!(
-            "still queued after {w} s, past the queue limit; nothing to do; this build runs \
-             uncached under the fallback cap; mmrc will retry"
+            "still queued after {w} s, past the queue limit. Nothing to do. This build runs \
+             uncached under the fallback cap. mmrc will retry"
         ),
         Ending::Silent => format!(
-            "the daemon stopped answering after {w} s; nothing to do; mmrc checks on it and \
+            "the daemon stopped answering after {w} s. Nothing to do. mmrc checks on it and \
              this build carries on"
         ),
         Ending::Fallback(why) => format!(
-            "stopped waiting after {w} s ({}); nothing to do; this build runs uncached under the \
-             fallback cap; mmrc will retry",
+            "stopped waiting after {w} s ({}). Nothing to do. This build runs uncached under the \
+             fallback cap. mmrc will retry",
             tail(why)
         ),
     };
@@ -453,21 +453,21 @@ pub fn render(n: &Notice) -> String {
                 // Demoted: the first waiting build to join again compiles it, the others
                 // follow that one.
                 (Some(s), Some(0)) => format!(
-                    "{head}; leader made no progress for {s} s; a waiting build takes the \
-                     compile over now; nothing to do"
+                    "{head}. Leader made no progress for {s} s. A waiting build takes the \
+                     compile over now. Nothing to do"
                 ),
                 (Some(s), Some(d)) => format!(
-                    "{head}; leader made no progress for {s} s; a waiting build takes the \
-                     compile over in {d} s unless it moves; nothing to do"
+                    "{head}. Leader made no progress for {s} s. A waiting build takes the \
+                     compile over in {d} s unless it moves. Nothing to do"
                 ),
                 (Some(s), None) => format!(
-                    "{head}; leader made no progress for {s} s and stays the leader, as this \
-                     crate's last compiles stalled the same way; nothing to do; if it never moves, \
+                    "{head}. Leader made no progress for {s} s and stays the leader, as this \
+                     crate's last compiles stalled the same way. Nothing to do. If it never moves, \
                      the compile itself hangs (as it would under cargo alone), e.g. a proc \
                      macro waiting on a service"
                 ),
                 (None, _) => format!(
-                    "{head}; nothing to do; this build continues with the shared result — don't \
+                    "{head}. Nothing to do. This build continues with the shared result. Do not \
                      cancel it"
                 ),
             }
@@ -479,7 +479,7 @@ pub fn render(n: &Notice) -> String {
             },
             true,
         ) => format!(
-            "identical compile on {peer} done after {w} s; this build continues with the \
+            "identical compile on {peer} done after {w} s. This build continues with the \
              shared result"
         ),
         (
@@ -489,7 +489,7 @@ pub fn render(n: &Notice) -> String {
             },
             true,
         ) => format!(
-            "identical compile done after {w} s (leader CPU {cpu} s); this build continues \
+            "identical compile done after {w} s (leader CPU {cpu} s). This build continues \
              with the shared result"
         ),
         (
@@ -511,8 +511,8 @@ pub fn render(n: &Notice) -> String {
                 format!("got a compile slot after {w} s (was {place})")
             } else {
                 format!(
-                    "queued {w} s for a compile slot, {place}; {busy} of {total} slots busy, \
-                     {}; nothing to do; this build will proceed — avoid starting more builds in \
+                    "queued {w} s for a compile slot, {place}. {busy} of {total} slots busy, \
+                     {}. Nothing to do. This build will proceed. Avoid starting more builds in \
                      parallel",
                     builds(*running)
                 )
@@ -530,15 +530,15 @@ pub fn render(n: &Notice) -> String {
                 format!("memory freed after {w} s ({fact})")
             } else {
                 format!(
-                    "waiting for memory {w} s: {fact}; nothing to do; this build will proceed when \
-                     memory frees up — avoid starting more builds in parallel"
+                    "waiting for memory {w} s: {fact}. Nothing to do. This build will proceed when \
+                     memory frees up. Avoid starting more builds in parallel"
                 )
             }
         }
         (WaitState::DriveFull { free_mb, running }, false) => format!(
             "waiting {w} s for disk space: its drive has {free_mb} MB free, so only {} at once \
-             there while mmrc frees space; nothing to do; this build will proceed — delete what \
-             you don't need on that drive, and avoid starting more builds",
+             there while mmrc frees space. Nothing to do. This build will proceed. Delete what \
+             you do not need on that drive, and avoid starting more builds",
             match running {
                 1 => "1 compile runs".to_string(),
                 n => format!("{n} compiles run"),
@@ -548,7 +548,7 @@ pub fn render(n: &Notice) -> String {
             format!("got a compile slot after {w} s (its drive had {free_mb} MB free)")
         }
         (WaitState::Fetching { step }, false) => format!(
-            "waiting {w} s on {step}; nothing to do; dependencies are fetched once for all builds"
+            "waiting {w} s on {step}. Nothing to do. Dependencies are fetched once for all builds"
         ),
         (WaitState::Fetching { step }, true) => format!("{step} done after {w} s"),
         (
@@ -558,7 +558,7 @@ pub fn render(n: &Notice) -> String {
             },
             false,
         ) => format!(
-            "compiling on {peer} for {w} s, {} received; nothing to do",
+            "compiling on {peer} for {w} s, {} received. Nothing to do",
             bytes(*bytes_received)
         ),
         (
@@ -572,25 +572,25 @@ pub fn render(n: &Notice) -> String {
             bytes(*bytes_received)
         ),
         (WaitState::PeerFallback { peer, reason }, false) => format!(
-            "{}, building here after {w} s; nothing to do; mmrc keeps retrying the peer and \
+            "{}, building here after {w} s. Nothing to do. mmrc keeps retrying the peer and \
              builds here meanwhile",
             peer_failed(peer, reason, "")
         ),
         (WaitState::PeerFallback { peer, reason }, true) => {
             format!(
-                "built here after {w} s; {}",
+                "built here after {w} s. {}",
                 peer_failed(peer, reason, "was ")
             )
         }
         (WaitState::Restarting { waited_secs: s }, false) => {
-            format!("the daemon is restarting, waited {s} s; nothing to do; mmrc is reconnecting")
+            format!("the daemon is restarting, waited {s} s. Nothing to do. mmrc is reconnecting")
         }
         (WaitState::Restarting { waited_secs: s }, true) => {
             format!("the daemon is back after {s} s")
         }
         (WaitState::Unmanaged { reason, cap }, false) => format!(
-            "unmanaged mode ({reason}); nothing to do; this build runs uncached, capped at {cap} at \
-             once; mmrc will retry"
+            "unmanaged mode ({reason}). Nothing to do. This build runs uncached, capped at {cap} at \
+             once. mmrc will retry"
         ),
         (WaitState::Unmanaged { reason, cap }, true) => {
             format!("ran unmanaged ({reason}), capped at {cap} at once, {w} s")
@@ -608,7 +608,7 @@ pub fn render(n: &Notice) -> String {
                 fact
             } else {
                 format!(
-                    "{fact}; nothing to do; mmrc caches nothing new and reclaims space until \
+                    "{fact}. Nothing to do. mmrc caches nothing new and reclaims space until \
                      there is room"
                 )
             }
@@ -622,32 +622,32 @@ pub fn render(n: &Notice) -> String {
             if closing {
                 fact
             } else {
-                format!("{fact}; nothing for this build; `mmrc doctor` shows the fix")
+                format!("{fact}. Nothing for this build. `mmrc doctor` shows the fix")
             }
         }
         (WaitState::TargetDir { busy }, false) => format!(
-            "waiting {w} s for a free target dir, {busy} of {busy} busy; nothing to do; this run \
-             starts when another `mmrc cargo` run of this checkout ends — avoid starting \
+            "waiting {w} s for a free target dir, {busy} of {busy} busy. Nothing to do. This run \
+             starts when another `mmrc cargo` run of this checkout ends. Avoid starting \
              more in parallel"
         ),
         (WaitState::TargetDir { busy }, true) => {
             format!("got a free target dir after {w} s ({busy} were busy)")
         }
         (WaitState::PeerFlight { peer }, false) => format!(
-            "waiting {w} s for an identical compile on {peer}, which owns this unit; nothing to do; \
-             this build continues with its result, or compiles it here if {peer} has none or \
-             goes away — don't cancel it"
+            "waiting {w} s for an identical compile on {peer}, which owns this unit. Nothing to do. \
+             This build continues with its result, or compiles it here if {peer} has none or \
+             goes away. Do not cancel it"
         ),
         (WaitState::PeerFlight { peer }, true) => format!(
-            "identical compile on {peer} done after {w} s; this build continues with its \
+            "identical compile on {peer} done after {w} s. This build continues with its \
              result"
         ),
         (WaitState::Predecessor, false) => format!(
             "waiting {w} s for an identical compile that the daemon before the restart still \
-             runs; nothing to do; this build continues with its result — don't cancel it"
+             runs. Nothing to do. This build continues with its result. Do not cancel it"
         ),
         (WaitState::Predecessor, true) => format!(
-            "identical compile of the previous daemon done after {w} s; this build continues \
+            "identical compile of the previous daemon done after {w} s. This build continues \
              with its result"
         ),
         (
@@ -657,14 +657,14 @@ pub fn render(n: &Notice) -> String {
             },
             _,
         ) => format!(
-            "the drive of the storage folder {} has not answered for {s} s; tell the user ({}); \
-             this build runs uncached until it does",
+            "the drive of the storage folder {} has not answered for {s} s. Tell the user ({}). \
+             This build runs uncached until it does",
             dir.display(),
             crate::daemon::drive::hint()
         ),
         (WaitState::StorageMissing { dir, .. }, _) => format!(
             "the storage folder {} is missing (its drive unplugged?, or a move `mmrc setup` \
-             has not finished); nothing to do; this build runs uncached until it is back",
+             has not finished). Nothing to do. This build runs uncached until it is back",
             dir.display()
         ),
         (
@@ -675,14 +675,14 @@ pub fn render(n: &Notice) -> String {
             _,
         ) => format!(
             "{} copied between drives this week instead of cloned (target dirs on {}, the \
-             store on another drive); nothing for this build; `mmrc doctor` shows the \
+             store on another drive). Nothing for this build. `mmrc doctor` shows the \
              one-line fix",
             gib(*copied_week_bytes),
             mount.display()
         ),
         (WaitState::PeerWait { peers }, false) => format!(
-            "waiting {w} s for {peers} to take it (local_compiles keeps it off this machine); \
-             nothing to do; it compiles here if no chosen peer can"
+            "waiting {w} s for {peers} to take it (local_compiles keeps it off this machine). \
+             Nothing to do. It compiles here if no chosen peer can"
         ),
         (WaitState::PeerWait { peers }, true) => {
             format!("waited {w} s for {peers} (local_compiles)")
@@ -695,7 +695,7 @@ pub fn render(n: &Notice) -> String {
                 format!(" ({why})")
             };
             format!(
-                "waiting {w} s for {machines}{why}, as a placement rule says; `mmrc send \
+                "waiting {w} s for {machines}{why}, as a placement rule says. `mmrc send \
                  release` compiles waiting units here, `mmrc send auto` turns the rule off \
                  (a folder's rule: with `--dir <path>`)"
             )
@@ -1094,7 +1094,7 @@ mod tests {
         let hour = Duration::from_secs(3600);
         let opened = |l: &String| {
             l.starts_with("mmrc: ws: waiting ")
-                && l.contains(" s on the fetch lock; nothing to do;")
+                && l.contains(" s on the fetch lock. Nothing to do.")
         };
         // Two notices on a short cadence, then the wait ends: the closing line.
         let (tx, rx) = channel();
@@ -1159,12 +1159,12 @@ mod tests {
         assert_eq!(
             open(following.clone()),
             "mmrc: core_lib: waiting 35 s for an identical compile led by /w/main on this \
-             machine (leader CPU 42 s); nothing to do; this build continues with the shared result — \
-             don't cancel it"
+             machine (leader CPU 42 s). Nothing to do. This build continues with the shared result. \
+             Do not cancel it"
         );
         assert_eq!(
             closing(following),
-            "mmrc: core_lib: identical compile done after 47 s (leader CPU 42 s); this \
+            "mmrc: core_lib: identical compile done after 47 s (leader CPU 42 s). This \
              build continues with the shared result"
         );
         // A remote leader's CPU isn't sampled here: never "leader CPU 0 s".
@@ -1178,12 +1178,12 @@ mod tests {
         assert_eq!(
             open(remote_leader.clone()),
             "mmrc: core_lib: waiting 35 s for an identical compile led by /w/other on \
-             build-box.local; nothing to do; this build continues with the shared result — don't \
+             build-box.local. Nothing to do. This build continues with the shared result. Do not \
              cancel it"
         );
         assert_eq!(
             closing(remote_leader),
-            "mmrc: core_lib: identical compile on build-box.local done after 47 s; this \
+            "mmrc: core_lib: identical compile on build-box.local done after 47 s. This \
              build continues with the shared result"
         );
         // A peer's compile this machine stands in for (it owns the unit): no leader dir is
@@ -1197,8 +1197,8 @@ mod tests {
         };
         assert_eq!(
             open(stand_in),
-            "mmrc: core_lib: waiting 35 s for an identical compile on build-box.local; \
-             nothing to do; this build continues with the shared result — don't cancel it"
+            "mmrc: core_lib: waiting 35 s for an identical compile on build-box.local. \
+             Nothing to do. This build continues with the shared result. Do not cancel it"
         );
         let stalled = |demoted_in_secs| WaitState::Following {
             leader_dir: "/w/main".into(),
@@ -1210,14 +1210,14 @@ mod tests {
         assert_eq!(
             open(stalled(Some(60))),
             "mmrc: core_lib: waiting 35 s for an identical compile led by /w/main on this \
-             machine (leader CPU 3 s); leader made no progress for 60 s; a waiting build takes \
-             the compile over in 60 s unless it moves; nothing to do"
+             machine (leader CPU 3 s). Leader made no progress for 60 s. A waiting build takes \
+             the compile over in 60 s unless it moves. Nothing to do"
         );
         assert_eq!(
             open(stalled(None)),
             "mmrc: core_lib: waiting 35 s for an identical compile led by /w/main on this \
-             machine (leader CPU 3 s); leader made no progress for 60 s and stays the leader, \
-             as this crate's last compiles stalled the same way; nothing to do; if it never moves, \
+             machine (leader CPU 3 s). Leader made no progress for 60 s and stays the leader, \
+             as this crate's last compiles stalled the same way. Nothing to do. If it never moves, \
              the compile itself hangs (as it would under cargo alone), e.g. a proc macro \
              waiting on a service"
         );
@@ -1231,8 +1231,8 @@ mod tests {
         };
         assert_eq!(
             open(queued.clone()),
-            "mmrc: core_lib: queued 35 s for a compile slot, 3 of 9, ~30 s; 8 of 8 slots \
-             busy, 3 builds; nothing to do; this build will proceed — avoid starting more builds in \
+            "mmrc: core_lib: queued 35 s for a compile slot, 3 of 9, ~30 s. 8 of 8 slots \
+             busy, 3 builds. Nothing to do. This build will proceed. Avoid starting more builds in \
              parallel"
         );
         assert_eq!(
@@ -1249,8 +1249,8 @@ mod tests {
         };
         assert_eq!(
             open(no_eta),
-            "mmrc: core_lib: queued 35 s for a compile slot, 1 of 2; 4 of 4 slots busy, \
-             1 build; nothing to do; this build will proceed — avoid starting more builds in parallel"
+            "mmrc: core_lib: queued 35 s for a compile slot, 1 of 2. 4 of 4 slots busy, \
+             1 build. Nothing to do. This build will proceed. Avoid starting more builds in parallel"
         );
         let memory = WaitState::Memory {
             need_mb: 1536,
@@ -1258,8 +1258,8 @@ mod tests {
         };
         assert_eq!(
             open(memory.clone()),
-            "mmrc: core_lib: waiting for memory 35 s: needs 1536 MB, 900 MB to spare; \
-             nothing to do; this build will proceed when memory frees up — avoid starting more \
+            "mmrc: core_lib: waiting for memory 35 s: needs 1536 MB, 900 MB to spare. \
+             Nothing to do. This build will proceed when memory frees up. Avoid starting more \
              builds in parallel"
         );
         assert_eq!(
@@ -1273,8 +1273,8 @@ mod tests {
         assert_eq!(
             open(drive(3)),
             "mmrc: core_lib: waiting 35 s for disk space: its drive has 5120 MB free, so only 3 \
-             compiles run at once there while mmrc frees space; nothing to do; this build will \
-             proceed — delete what you don't need on that drive, and avoid starting more builds"
+             compiles run at once there while mmrc frees space. Nothing to do. This build will \
+             proceed. Delete what you do not need on that drive, and avoid starting more builds"
         );
         assert!(open(drive(1)).contains("only 1 compile runs at once"));
         assert_eq!(
@@ -1286,8 +1286,8 @@ mod tests {
         };
         assert_eq!(
             open(fetching.clone()),
-            "mmrc: core_lib: waiting 35 s on another build's dependency fetch; nothing to do; \
-             dependencies are fetched once for all builds"
+            "mmrc: core_lib: waiting 35 s on another build's dependency fetch. Nothing to do. \
+             Dependencies are fetched once for all builds"
         );
         assert_eq!(
             closing(fetching),
@@ -1299,8 +1299,8 @@ mod tests {
         };
         assert_eq!(
             open(remote.clone()),
-            "mmrc: core_lib: compiling on build-box.local for 35 s, 3.0 MiB received; \
-             nothing to do"
+            "mmrc: core_lib: compiling on build-box.local for 35 s, 3.0 MiB received. \
+             Nothing to do"
         );
         assert_eq!(
             closing(remote),
@@ -1313,11 +1313,11 @@ mod tests {
         assert_eq!(
             open(fallback.clone()),
             "mmrc: core_lib: build-box.local unavailable (it stopped answering), building here after 35 \
-             s; nothing to do; mmrc keeps retrying the peer and builds here meanwhile"
+             s. Nothing to do. mmrc keeps retrying the peer and builds here meanwhile"
         );
         assert_eq!(
             closing(fallback),
-            "mmrc: core_lib: built here after 47 s; build-box.local was unavailable (it stopped answering)"
+            "mmrc: core_lib: built here after 47 s. build-box.local was unavailable (it stopped answering)"
         );
         // A peer whose result was not used (a scan hit, an env mismatch) compiled
         // it; it is neither unavailable nor unable to compile.
@@ -1331,14 +1331,14 @@ mod tests {
                 open(unused.clone()),
                 format!(
                     "mmrc: core_lib: build-box.local's result was not used ({why}), \
-                     building here after 35 s; nothing to do; mmrc keeps retrying the peer and \
+                     building here after 35 s. Nothing to do. mmrc keeps retrying the peer and \
                      builds here meanwhile"
                 )
             );
             assert_eq!(
                 closing(unused),
                 format!(
-                    "mmrc: core_lib: built here after 47 s; build-box.local's result was \
+                    "mmrc: core_lib: built here after 47 s. build-box.local's result was \
                      not used ({why})"
                 )
             );
@@ -1355,14 +1355,14 @@ mod tests {
                 open(failed.clone()),
                 format!(
                     "mmrc: core_lib: build-box.local could not compile it ({why}), \
-                     building here after 35 s; nothing to do; mmrc keeps retrying the peer and \
+                     building here after 35 s. Nothing to do. mmrc keeps retrying the peer and \
                      builds here meanwhile"
                 )
             );
             assert_eq!(
                 closing(failed),
                 format!(
-                    "mmrc: core_lib: built here after 47 s; build-box.local could not \
+                    "mmrc: core_lib: built here after 47 s. build-box.local could not \
                      compile it ({why})"
                 )
             );
@@ -1370,7 +1370,7 @@ mod tests {
         let restarting = WaitState::Restarting { waited_secs: 12 };
         assert_eq!(
             open(restarting.clone()),
-            "mmrc: core_lib: the daemon is restarting, waited 12 s; nothing to do; mmrc is \
+            "mmrc: core_lib: the daemon is restarting, waited 12 s. Nothing to do. mmrc is \
              reconnecting"
         );
         assert_eq!(
@@ -1383,8 +1383,8 @@ mod tests {
         };
         assert_eq!(
             open(unmanaged.clone()),
-            "mmrc: core_lib: unmanaged mode (no daemon); nothing to do; this build runs \
-             uncached, capped at 8 at once; mmrc will retry"
+            "mmrc: core_lib: unmanaged mode (no daemon). Nothing to do. This build runs \
+             uncached, capped at 8 at once. mmrc will retry"
         );
         assert_eq!(
             closing(unmanaged),
@@ -1396,8 +1396,8 @@ mod tests {
         };
         assert_eq!(
             open(disk.clone()),
-            "mmrc: core_lib: disk low, 1800 MB free, 3 idle target dirs reclaimed; \
-             nothing to do; mmrc caches nothing new and reclaims space until there is room"
+            "mmrc: core_lib: disk low, 1800 MB free, 3 idle target dirs reclaimed. \
+             Nothing to do. mmrc caches nothing new and reclaims space until there is room"
         );
         assert_eq!(
             closing(disk),
@@ -1410,7 +1410,7 @@ mod tests {
         assert_eq!(
             open(drift.clone()),
             "mmrc: core_lib: cargo's rustc-wrapper is /a/mmrc, the daemon runs \
-             /b/mmrc; nothing for this build; `mmrc doctor` shows the fix"
+             /b/mmrc. Nothing for this build. `mmrc doctor` shows the fix"
         );
         assert_eq!(
             closing(drift),
@@ -1420,8 +1420,8 @@ mod tests {
         let pool = WaitState::TargetDir { busy: 4 };
         assert_eq!(
             open(pool.clone()),
-            "mmrc: core_lib: waiting 35 s for a free target dir, 4 of 4 busy; nothing to do; \
-             this run starts when another `mmrc cargo` run of this checkout ends — avoid \
+            "mmrc: core_lib: waiting 35 s for a free target dir, 4 of 4 busy. Nothing to do. \
+             This run starts when another `mmrc cargo` run of this checkout ends. Avoid \
              starting more in parallel"
         );
         assert_eq!(
@@ -1434,19 +1434,19 @@ mod tests {
         assert_eq!(
             open(owned.clone()),
             "mmrc: core_lib: waiting 35 s for an identical compile on build-box.local, \
-             which owns this unit; nothing to do; this build continues with its result, or compiles \
-             it here if build-box.local has none or goes away — don't cancel it"
+             which owns this unit. Nothing to do. This build continues with its result, or compiles \
+             it here if build-box.local has none or goes away. Do not cancel it"
         );
         assert_eq!(
             closing(owned.clone()),
-            "mmrc: core_lib: identical compile on build-box.local done after 47 s; this \
+            "mmrc: core_lib: identical compile on build-box.local done after 47 s. This \
              build continues with its result"
         );
         // Its compile ended without a result for this build: it compiles here.
         assert_eq!(
             render_ending(&n(owned.clone(), 47, false), Ending::RunsHere).unwrap(),
             "mmrc: core_lib: the identical compile on build-box.local was not shared after 47 \
-             s; this build compiles it itself; nothing to do"
+             s. This build compiles it itself. Nothing to do"
         );
     }
 
@@ -1501,8 +1501,8 @@ mod tests {
         );
         assert_eq!(
             render_ending(&remote, Ending::RunsHere).unwrap(),
-            "mmrc: core_lib: build-box did not finish it after 12 s; this build compiles it \
-             here; nothing to do"
+            "mmrc: core_lib: build-box did not finish it after 12 s. This build compiles it \
+             here. Nothing to do"
         );
         // A follower is only ever told `RunLocal` to compile the crate itself (a rerun, or
         // re-elected to lead): never the shared result's line.
@@ -1510,8 +1510,8 @@ mod tests {
         assert!(matches!(following.state, WaitState::Following { .. }));
         assert_eq!(
             render_ending(&following, Ending::RunsHere).unwrap(),
-            "mmrc: core_lib: the identical compile was not shared after 40 s; this build \
-             compiles it itself; nothing to do"
+            "mmrc: core_lib: the identical compile was not shared after 40 s. This build \
+             compiles it itself. Nothing to do"
         );
         // A peer's flight that ended without its result has its own line (`render_table`).
         for (s, _) in every_state() {
@@ -1532,7 +1532,7 @@ mod tests {
         let q = n(every_state()[1].0.clone(), 40, false);
         assert_eq!(
             render_ending(&q, Ending::Restarted).unwrap(),
-            "mmrc: core_lib: the daemon restarted after 40 s of waiting; nothing to do; this \
+            "mmrc: core_lib: the daemon restarted after 40 s of waiting. Nothing to do. This \
              build resubmits and mmrc is reconnecting"
         );
     }
@@ -1567,8 +1567,8 @@ mod tests {
         let line = render(&n(s(Some(4)), 70, false));
         assert!(line.contains("no progress for 60 s"), "{line}");
         assert!(line.contains("takes the compile over in 4 s"), "{line}");
-        assert!(line.ends_with("nothing to do"), "{line}");
-        assert!(!line.contains("don't cancel"), "{line}");
+        assert!(line.ends_with("Nothing to do"), "{line}");
+        assert!(!line.contains("ot cancel"), "{line}");
         let line = render(&n(s(Some(0)), 200, false));
         assert!(line.contains("takes the compile over now"), "{line}");
         let line = render(&n(s(None), 200, false));

@@ -60,7 +60,7 @@ impl Handler<'_> {
                 && unit.args.crate_types == [crate::args::CrateType::ProcMacro]
                 && st.peers.connected().iter().any(|h| self.chosen(h)) =>
             {
-                Some("a proc macro the chosen machines can't run")
+                Some("a proc macro the chosen machines cannot run")
             }
             _ => None,
         }

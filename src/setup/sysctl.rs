@@ -344,7 +344,7 @@ impl Setup {
             }
         }
         if denied && took.is_empty() {
-            return self.not_raised(plan, "sudo refused; optional: mmrc works without");
+            return self.not_raised(plan, "sudo refused. mmrc works without it");
         }
         for f in &took {
             rec.refused.remove(f.key());
@@ -405,7 +405,7 @@ impl Setup {
             Err(BootPlist::NotLoaded(e)) => {
                 println!("  [{LOCAL}] {e}");
                 line.push_str(&format!(
-                    " (kept across reboots: {} is installed and runs at the next boot; loading \
+                    " (kept across reboots: {} is installed and runs at the next boot. Loading \
                      it now failed, see above)",
                     crate::service::SYSCTL_PLIST
                 ));

@@ -1,6 +1,6 @@
 //! The `cache-first` mode end to end: real `cargo` through the built `mmrc` on copies of
 //! `tests/fixtures/ws` (see `tests/e2e.rs`). A workspace unit is looked up in the cache
-//! first; a miss compiles with `-C incremental` and is not stored. `-p app` builds five
+//! first. A miss compiles with `-C incremental` and is not stored. `-p app` builds five
 //! workspace units (macros, gen's build script, gen, core_lib, app) and one out-of-tree path
 //! crate (`ext`), which is cached as in any mode.
 

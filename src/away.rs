@@ -328,7 +328,7 @@ fn utf8(p: &Path) -> io::Result<String> {
 }
 
 fn not_utf8(name: &str) -> io::Error {
-    let why = format!("{name} is no UTF-8 name: it can't go to another machine");
+    let why = format!("{name} is no UTF-8 name: it cannot go to another machine");
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
@@ -362,7 +362,7 @@ fn git_files(dir: &Path, which: &[&str]) -> io::Result<Option<Vec<String>>> {
         Ok(o) => o,
         Err(_) if !in_checkout(dir) => return Ok(None),
         Err(why) => {
-            let why = format!("git can't say which files it ignores: {why}");
+            let why = format!("git cannot say which files it ignores: {why}");
             return Err(io::Error::other(why));
         }
     };

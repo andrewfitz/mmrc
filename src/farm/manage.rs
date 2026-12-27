@@ -421,7 +421,7 @@ pub fn token_create(state: &State, ephemeral: bool, expires: Option<Duration>) -
     }
     match join::make_token(state, ephemeral, expires) {
         Ok(t) => FarmControlReply::Done(format!(
-            "{}\n(shown once; this machine admits with it: on a new machine, \
+            "{}\n(shown once. This machine admits with it. On a new machine, \
              mmrc setup --join-token <token>, or MMRC_JOIN_TOKEN=<token> mmrc setup --yes)",
             t.text()
         )),

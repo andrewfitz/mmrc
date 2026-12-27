@@ -793,7 +793,7 @@ mod tests {
         let st = State::new(&paths, cfg, Options::for_paths(&paths));
         assert!(st.jobserver().is_none());
         assert!(st.jobserver_off.lock().unwrap().is_some());
-        assert!(!st.retry_jobserver(), "still can't");
+        assert!(!st.retry_jobserver(), "still cannot");
         assert!(st.jobserver().is_none());
         mode(0o755);
         // Not while a slot is held by count.

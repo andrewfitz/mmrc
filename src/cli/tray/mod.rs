@@ -544,7 +544,7 @@ pub(super) const CONSOLE_PROGRAM_ENV: &str = "MMRC_CONSOLE_PROGRAM";
 pub(super) fn console_args(args: &[String]) -> Result<String, String> {
     if let Some(a) = (args.iter()).find(|a| a.contains(['"', '%']) || a.contains(char::is_control))
     {
-        return Err(format!("{a:?} can't be passed to a console window"));
+        return Err(format!("{a:?} cannot be passed to a console window"));
     }
     let quote = |a: &str| {
         if a.is_empty() || a.contains([' ', '\t', '&', '|', '<', '>', '^', '(', ')']) {
@@ -885,18 +885,18 @@ mod tests {
         shown(&entries(&c), 0, &mut got);
         let at = got
             .iter()
-            .position(|l| l == "ⓘ mmrc machines on a new network")
+            .position(|l| l == "ⓘ New Network")
             .unwrap_or_else(|| panic!("{got:#?}"));
         assert_eq!(
             got[at..at + 9],
             [
-                "ⓘ mmrc machines on a new network",
+                "ⓘ New Network",
                 ">2 mmrc machines on this network. Is it private?",
                 ">On a private network, new machines join without a code.",
                 ">-",
                 ">Mark Network Private",
                 ">Not Private",
-                "ⓘ 2 mmrc machines of another farm nearby",
+                "ⓘ Other Farm Nearby",
                 ">Join their farm to share compiles and the cache.",
                 ">-",
             ]

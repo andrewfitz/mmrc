@@ -54,7 +54,7 @@ impl Choice for Mode {
                 "workspace crates build without incremental and every unit is cached and shared"
             }
             Mode::CacheFirst => {
-                "each workspace unit is looked up in the cache first; a miss compiles here with \
+                "each workspace unit is looked up in the cache first. A miss compiles here with \
                  incremental on (fast edits) and is not stored"
             }
         }

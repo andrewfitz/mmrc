@@ -36,8 +36,8 @@ pub fn path_fit(client: &str, peer: &str) -> PathFit {
 pub fn never_text(peer: &str) -> String {
     format!(
         "no compile of this machine: rustc hashes a Windows machine's source paths by \
-         components a {peer} machine doesn't split them into, so no output would be the same; \
-         a Windows peer (of any architecture) takes them"
+         components a {peer} machine does not split them into, so no output would be the same. \
+         A Windows peer (of any architecture) takes them"
     )
 }
 
@@ -127,7 +127,7 @@ mod tests {
         assert_eq!(path_fit(win, mac), PathFit::Never);
         assert_eq!(path_fit(win_arm, linux), PathFit::Never);
         assert!(windows("x86_64-pc-windows-gnu"));
-        assert!(never_text(linux).contains("a Windows peer"));
+        assert!(never_text(linux).contains("A Windows peer"));
     }
 
     #[test]

@@ -860,8 +860,8 @@ mod tests {
         });
         assert_eq!(
             line,
-            "mmrc: x: waiting 5 s for an identical compile on another machine; nothing to do; \
-             this build continues with the shared result — don't cancel it"
+            "mmrc: x: waiting 5 s for an identical compile on another machine. Nothing to do. \
+             This build continues with the shared result. Do not cancel it"
         );
         // Its host known: named.
         l.flight().set_stand_in(Some("build-box"));

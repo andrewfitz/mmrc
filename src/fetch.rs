@@ -238,7 +238,7 @@ fn fetch_lock(state_dir: &Path, max: std::time::Duration) -> Option<File> {
         crate::pool::Wait::Got(_, lock) => Some(lock),
         crate::pool::Wait::GaveUp => {
             eprintln!(
-                "mmrc: another build has been fetching for {} min; building online",
+                "mmrc: another build has been fetching for {} min. Building online",
                 max.as_secs() / 60
             );
             None
@@ -353,11 +353,11 @@ fn run_fetch(ws_root: &Path, cargo: &OsStr, args: &[OsString]) -> bool {
     match st {
         Ok(s) if s.success() => true,
         Ok(s) => {
-            eprintln!("mmrc: `cargo fetch --locked` failed ({s}); building online");
+            eprintln!("mmrc: `cargo fetch --locked` failed ({s}). Building online");
             false
         }
         Err(e) => {
-            eprintln!("mmrc: cannot run `cargo fetch` ({e}); building online");
+            eprintln!("mmrc: cannot run `cargo fetch` ({e}). Building online");
             false
         }
     }
@@ -424,7 +424,7 @@ fn fetch_locked(ws_root: &Path, cargo: &OsStr, state_dir: &Path, args: &[OsStrin
     if failed_recently() {
         return Net::Online;
     }
-    eprintln!("mmrc: fetching (cargo can't resolve this workspace offline)");
+    eprintln!("mmrc: fetching (cargo cannot resolve this workspace offline)");
     let fetching = notices("cargo fetch");
     if run_fetch(ws_root, cargo, args) {
         drop(fetching);
@@ -523,7 +523,7 @@ pub fn net_and_overlay(
             Ok(None) => Err(false),
             Err(e) => {
                 eprintln!(
-                    "mmrc: no CARGO_HOME overlay ({e}); using {}",
+                    "mmrc: no CARGO_HOME overlay ({e}). Using {}",
                     real.display()
                 );
                 Err(false)

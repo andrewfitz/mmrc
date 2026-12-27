@@ -172,7 +172,7 @@ fn strangers_raise_the_network_question_once() {
         .expect("the question");
     assert_eq!(
         q,
-        "network en0 (gateway 1a:2b:…): 1 mmrc machine here; private? mmrc farm network private|not-private"
+        "network en0 (gateway 1a:2b:…): 1 mmrc machine here. Is it private? Use mmrc farm network private|not-private"
     );
     // Two farms on one network never merge, and neither learns the other's key.
     assert_ne!(a.membership.farm_id(), b.membership.farm_id());

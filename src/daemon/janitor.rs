@@ -2093,7 +2093,7 @@ pub fn reclaim(r: &TargetRecord, trash: &JournalLock<'_>) -> io::Result<Option<u
             && trash.add(&t).and_then(|()| trash.ready(&t)).is_err()
         {
             tracing::error!(
-                "reclaiming {}: {} could not be deleted nor journaled; delete it by hand",
+                "reclaiming {}: {} could not be deleted nor journaled. Delete it by hand",
                 r.dir.display(),
                 t.display()
             );
@@ -5083,7 +5083,7 @@ impl Janitor {
         let stuck = [&self.trash, &self.waited].map(TrashJournal::take_stuck);
         for (p, why) in stuck.into_iter().flatten() {
             self.maintenance.report(format!(
-                "can't delete {} ({why}): it is retried; delete it by hand if it stays",
+                "cannot delete {} ({why}): it is retried. Delete it by hand if it stays",
                 p.display()
             ));
         }

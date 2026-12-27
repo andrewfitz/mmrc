@@ -757,7 +757,7 @@ pub(crate) fn untar(archive: &Path, to: &Path) -> Result<(), String> {
     quietly(&tar, std::env::vars_os().collect()).map_err(|e| {
         let xz = archive.extension().is_some_and(|x| x == "xz");
         if cfg!(target_os = "linux") && xz && !on_path("xz") {
-            format!("{e}; tar may need `xz`: install it (xz-utils or xz), then try again")
+            format!("{e}. Tar may need `xz`: install it (xz-utils or xz), then try again")
         } else {
             e
         }
@@ -824,7 +824,7 @@ mod tests {
             .into_iter()
             .map(|e| {
                 let steps: Vec<String> = e.steps.iter().map(Step::text).collect();
-                format!("{}: {}", e.name, steps.join("; "))
+                format!("{}: {}", e.name, steps.join(", "))
             })
             .collect()
     }
@@ -836,7 +836,7 @@ mod tests {
             of(MAC, &[]),
             [
                 "cargo-nextest: cargo install --locked cargo-nextest".to_string(),
-                format!("cargo-zigbuild: {zig}; cargo install --locked cargo-zigbuild"),
+                format!("cargo-zigbuild: {zig}, cargo install --locked cargo-zigbuild"),
                 "cargo-xwin: cargo install --locked cargo-xwin".into(),
             ]
         );

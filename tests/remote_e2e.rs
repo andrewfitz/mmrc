@@ -822,9 +822,9 @@ fn peer_killed_mid_job_falls_back_locally() {
     );
     assert!(
         said[0].ends_with(
-            "building here after 0 s; nothing to do; mmrc keeps retrying the peer and builds \
+            "building here after 0 s. Nothing to do. mmrc keeps retrying the peer and builds \
              here meanwhile"
-        ) || said[0].contains(" s; nothing to do; mmrc keeps retrying the peer"),
+        ) || said[0].contains(" s. Nothing to do. mmrc keeps retrying the peer"),
         "{said:?}"
     );
 }
@@ -966,7 +966,7 @@ fn remote_compile_sends_notices() {
         c.stats()
     );
     assert!(
-        open.iter().all(|l| l.contains(" received; nothing to do")),
+        open.iter().all(|l| l.contains(" received. Nothing to do")),
         "{open:#?}"
     );
     let compiled: Vec<&str> = stderr
@@ -1421,12 +1421,12 @@ fn toolchain_change_resyncs_and_never_mixes() {
         APP_UNITS,
         "{after}"
     );
-    wait_until("status says why the peer can't take them", || {
+    wait_until("status says why the peer cannot take them", || {
         c.peer_field("toolchain").starts_with("local only: ")
     });
     let why = c.peer_field("toolchain");
     assert!(
-        why.contains("not from rustup can't be installed there"),
+        why.contains("not from rustup cannot be installed there"),
         "{why}"
     );
     let now: Vec<String> = peer

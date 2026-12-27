@@ -4819,7 +4819,7 @@ mod tests {
             assert_eq!(prefix[2], twin, "{user}");
             assert_eq!(prefix.len(), plain_prefix.len() + 2);
             assert!(!plain_bound && !bound, "{user}");
-            assert_eq!(over, plain, "{user}: the twin isn't keyed");
+            assert_eq!(over, plain, "{user}: the twin is not keyed");
         }
         // Unrelated remaps get no twin.
         let unrelated = rm(&f.root.join("elsewhere"), "/e");

@@ -650,7 +650,7 @@ fn setup_switches_local_to_rustup() {
     );
     assert!(
         out.contains("this machine: PATH: added ")
-            && out.contains("; new login shells use rustup's rustc"),
+            && out.contains(". New login shells use rustup's rustc"),
         "{}",
         shown(&o)
     );
@@ -1452,7 +1452,7 @@ fn setup_writes_no_runner_or_rustdoc() {
     let cfg = under(&proj, ".cargo/config.toml");
     assert!(
         out.contains(&format!(
-            "this project sets its own runner ({}); its tests run unadmitted",
+            "this project sets its own runner ({}). Its tests run unadmitted",
             cfg.display()
         )),
         "{out}"
@@ -1566,7 +1566,7 @@ fn encryption_asked_until_answered_never_on_by_yes() {
     let o = w.setup(&["--yes"], "");
     assert!(!asked(&o), "{}", shown(&o));
     assert!(
-        text(&o.stdout).contains("encryption: off (the default; --yes doesn't turn it on)"),
+        text(&o.stdout).contains("encryption: off (the default). --yes does not turn it on"),
         "{}",
         shown(&o)
     );
@@ -1967,7 +1967,7 @@ fn service_always_installed() {
     let o = run(&mut w.mmrc(&["setup", "--ask-each"]), &"n\n".repeat(40));
     assert_eq!(o.status.code(), Some(1), "{}", shown(&o));
     assert!(
-        text(&o.stderr).contains("mmrc needs its service; rerun mmrc setup"),
+        text(&o.stderr).contains("mmrc needs its service. Rerun mmrc setup"),
         "{}",
         shown(&o)
     );
@@ -3274,7 +3274,7 @@ fn agents_guide_prints() {
         "mmrc cargo",
         "mmrc help <command>",
         "mmrc status --here",
-        "don't cancel",
+        "Do not cancel",
         "cargo clean",
         "CARGO_TARGET_DIR",
         "parallel",

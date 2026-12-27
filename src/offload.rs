@@ -69,7 +69,7 @@ impl Choice for Mode {
             Mode::Off => "every command runs here",
             Mode::Checks => {
                 "while compiles wait for a slot here, cargo check and clippy run on an idle \
-                 machine of the farm; tests run here"
+                 machine of the farm. Tests run here"
             }
             Mode::Tests => {
                 "while compiles wait for a slot here, cargo check, clippy, test and nextest run \

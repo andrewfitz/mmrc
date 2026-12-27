@@ -777,9 +777,9 @@ const NOT_THERE: [&str; 19] = [
     "needs to be installed",
     "need to install",
     "could not find",
-    "couldn't find",
+    "could not find",
     "cannot find",
-    "can't find",
+    "cannot find",
     "could not be found",
     "unable to find",
     "failed to find",
@@ -905,6 +905,7 @@ fn notice(r: &Row, host: &str, mine: &Tools, theirs: &Tools, notes: &Notes) -> O
     Some(Problem {
         code: MISSING.into(),
         text,
+        // `offered` reads the part before the semicolon, in other versions too.
         fix: fix.join("; "),
     })
 }
@@ -1157,7 +1158,7 @@ pub fn asked(state: &State, names: &[String], without: bool) -> Result<String, S
         list(&names)
     );
     if !cannot.is_empty() {
-        out.push_str(&format!("; {}", by_hand(&cannot, &host, " there")));
+        out.push_str(&format!(". {}", by_hand(&cannot, &host, " there")));
     }
     Ok(out)
 }

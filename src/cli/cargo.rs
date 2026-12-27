@@ -192,7 +192,7 @@ pub fn shim(args: &[OsString]) -> i32 {
         }
         eprintln!(
             "mmrc: cargo shim loop ({DEPTH_ENV}={depth}): the cargo it finds leads back to \
-             it; put the real cargo first on PATH or remove {}",
+             it. Put the real cargo first on PATH or remove {}",
             crate::activation::bin_dir().display()
         );
         return 126;
@@ -214,7 +214,7 @@ pub fn shim(args: &[OsString]) -> i32 {
     );
     let Some(real) = real else {
         eprintln!(
-            "mmrc: no cargo on PATH but mmrc's shim; install Rust (rustup) or remove {}",
+            "mmrc: no cargo on PATH but mmrc's shim. Install Rust (rustup) or remove {}",
             crate::activation::bin_dir().display()
         );
         return 127;

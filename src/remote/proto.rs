@@ -562,7 +562,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::Protocol { peer, build, .. } if *peer == PEER_PROTOCOL => write!(
                 f,
-                "the peer runs mmrc {build}, which can't talk to this one ({})",
+                "the peer runs mmrc {build}, which cannot talk to this one ({})",
                 crate::build()
             ),
             Refusal::Protocol { peer, .. } => write!(

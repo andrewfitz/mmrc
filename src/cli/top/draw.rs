@@ -491,7 +491,7 @@ fn machine_table(app: &App, names: &Names, pal: Pal, w: usize) -> MachineTable {
             Some(e) => {
                 let mut b = vec![line(
                     vec![Span::styled(
-                        "  ✕ No answer from this machine's mmrc daemon",
+                        "  ✕ Daemon not answering",
                         pal.fg(Color::Red).add_modifier(Modifier::BOLD),
                     )],
                     w,
@@ -500,13 +500,11 @@ fn machine_table(app: &App, names: &Names, pal: Pal, w: usize) -> MachineTable {
                     b.push(line(vec![Span::raw(format!("    {l}"))], w));
                 }
                 b.push(Line::raw(""));
-                b.push(note(
-                    "Builds still work: they run as plain cargo until it answers.",
-                ));
+                b.push(note("Builds use plain cargo until the daemon answers."));
                 b.push(note(if app.refused {
-                    "Asked again every 10 seconds."
+                    "Retrying every 10 seconds"
                 } else {
-                    "Asked again every second."
+                    "Retrying every second"
                 }));
                 b
             }
@@ -529,7 +527,7 @@ fn machine_table(app: &App, names: &Names, pal: Pal, w: usize) -> MachineTable {
     title.push(Span::styled(format!(" {total}"), DIM));
     if !app.filter.is_empty() {
         title.push(Span::styled(
-            format!(" · filter “{}”: {} shown", clean(&app.filter), rows.len()),
+            format!(" · filter \"{}\": {} shown", clean(&app.filter), rows.len()),
             DIM,
         ));
     }
@@ -641,7 +639,7 @@ fn machine_table(app: &App, names: &Names, pal: Pal, w: usize) -> MachineTable {
         body.push(line(
             vec![Span::styled(
                 format!(
-                    "  No machine matches “{}”. Esc clears the filter.",
+                    "  No machine matches \"{}\". Press Esc to clear.",
                     clean(&app.filter)
                 ),
                 DIM,
@@ -652,7 +650,7 @@ fn machine_table(app: &App, names: &Names, pal: Pal, w: usize) -> MachineTable {
     } else if alone && app.filter.is_empty() {
         body.push(line(
             vec![
-                Span::styled("    Add another machine to share the work: ", DIM),
+                Span::styled("    Add a machine with ", DIM),
                 Span::styled("mmrc farm invite", BOLD),
             ],
             w,
@@ -973,7 +971,7 @@ fn progress(b: &crate::farm::BuildRow, pal: Pal) -> Vec<Span<'static>> {
     const CELLS: usize = 8;
     if b.waits {
         return vec![Span::styled(
-            "waits for another cargo",
+            "waits for another build",
             pal.fg(Color::Yellow),
         )];
     }
@@ -1130,9 +1128,9 @@ fn jobs_lines(app: &App, r: &Row, names: &Names, pal: Pal, w: usize) -> JobLines
     let mut out = JobLines::default();
     let Some(d) = app.details_of(r) else {
         let t = if matches!(r.link, Link::Via(_) | Link::Client) {
-            "  its jobs show only on machines linked to it".to_string()
+            "  jobs show on linked machines only".to_string()
         } else if r.link == Link::Stub {
-            "  not connected: no jobs to show".to_string()
+            "  not connected, no jobs to show".to_string()
         } else {
             match app.no_details.as_ref().filter(|(m, _)| *m == r.name) {
                 Some((_, why)) => format!("  no jobs to show: {}", names.text(why)),
@@ -1531,11 +1529,11 @@ fn detail_has(
     kv.text("disk free", s.disk_free.map_or("—".into(), bytes));
     let link = match &r.link {
         Link::Me => "this machine".to_string(),
-        Link::Peer if r.manageable => "a peer: you can act on it".to_string(),
-        Link::Peer => "a peer, view only (its remote_admin is off)".to_string(),
-        Link::Client => "connects to this machine: view only".to_string(),
-        Link::Via(v) => format!("relayed by {}: view only", names.machine(v)),
-        Link::Stub => "a configured peer, not connected: only an upgrade works".to_string(),
+        Link::Peer if r.manageable => "peer, actions available".to_string(),
+        Link::Peer => "peer, view only (its remote_admin is off)".to_string(),
+        Link::Client => "connects to this machine, view only".to_string(),
+        Link::Via(v) => format!("relayed by {}, view only", names.machine(v)),
+        Link::Stub => "configured peer, not connected, upgrade only".to_string(),
     };
     kv.text("link", link);
     if let Some(n) = &s.net {
@@ -1551,7 +1549,7 @@ fn detail_has(
         kv.text("network", clean(&t));
     }
     if let Some(us) = r.rtt_us {
-        kv.text("ping", format!("{} there and back", ping_text(us)));
+        kv.text("ping", format!("{} round trip", ping_text(us)));
     }
     if let Some(c) = r.costs.as_ref().and_then(super::super::status::costs_text) {
         kv.text("jobs there", c);
@@ -1891,7 +1889,7 @@ fn message_line(app: &App, names: &Names, pal: Pal, w: usize) -> Option<Line<'st
         return Some(line(
             vec![Span::styled(
                 format!(
-                    " filter “{}”: {} shown · / changes it · Esc clears it",
+                    " filter \"{}\": {} shown · / changes it · Esc clears it",
                     clean(&app.filter),
                     app.rows().len()
                 ),
@@ -1910,7 +1908,7 @@ fn help_lines(words: bool, pal: Pal) -> Vec<Line<'static>> {
     let key = |k: &str, what: &str| {
         Line::from(vec![
             Span::styled(
-                format!("  {k:<12}"),
+                format!("  {k:<13}"),
                 pal.fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ),
             Span::raw(what.to_string()),
@@ -1948,7 +1946,7 @@ fn help_lines(words: bool, pal: Pal) -> Vec<Line<'static>> {
             key("remote", "sent to the machine named, which compiles it"),
             key(
                 "queued",
-                "waits here; ⏎ says why it is not sent (\"not sent\")",
+                "waits here. ⏎ shows why it is not sent (\"not sent\")",
             ),
             key("served", "compiled here for another machine"),
             key(
@@ -1956,13 +1954,10 @@ fn help_lines(words: bool, pal: Pal) -> Vec<Line<'static>> {
                 "waits for another build's compile of the same thing",
             ),
             key("fell back", "sent away, then compiled here after all"),
-            key(
-                "outside mmrc",
-                "a compile no mmrc ran; it takes slots all the same",
-            ),
+            key("outside mmrc", "a compile without mmrc still uses slots"),
             Line::raw(""),
             key(
-                "~64% ~2m left",
+                "~64%  ~2m",
                 "a guess from the last builds of the same command",
             ),
             key("saved", "compile time the cache and other machines spared,"),
@@ -1975,7 +1970,7 @@ fn help_lines(words: bool, pal: Pal) -> Vec<Line<'static>> {
         key("⏎  ← →", "its detail, or back to its jobs"),
         key("PgUp PgDn", "scroll what is below it (the wheel does too)"),
         key("/  Esc", "filter the machines, show them all again"),
-        key("o  g", "sort, group the machines"),
+        key("o  g", "sort or group the machines"),
         key("l  d", "its log, its doctor report"),
         key("p", "pause the screen, or go on"),
         key(
@@ -2220,7 +2215,7 @@ pub(super) fn draw(app: &App, f: &mut Frame) {
         if detail {
             t.push(Span::styled(" on other machines", DIM));
         }
-        let more = (count < n).then(|| format!("{} more: ⏎ on its machine", n - count));
+        let more = (count < n).then(|| format!("{} more: press ⏎ on its machine", n - count));
         let mut lines = vec![section(t, more, w)];
         lines.extend(shown);
         put(f, y, prob_h, lines);

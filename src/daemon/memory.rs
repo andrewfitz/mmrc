@@ -541,7 +541,7 @@ fn linux_now(
     device: &dyn Fn(&Path) -> Option<(u64, u64)>,
 ) -> io::Result<MemInputs> {
     let meminfo = read(Path::new("/proc/meminfo"))
-        .ok_or_else(|| io::Error::other("/proc/meminfo can't be read"))?;
+        .ok_or_else(|| io::Error::other("/proc/meminfo cannot be read"))?;
     let cgroup = cgroup_mem(levels, read);
     let vmstat = linux_vmstat(&meminfo, cgroup, levels, read);
     let level = linux_level(&meminfo, cgroup, levels, read);

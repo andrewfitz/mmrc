@@ -217,7 +217,7 @@ fn fifo_dir(dir: &Path, bases: &[PathBuf]) -> io::Result<PathBuf> {
             Ok(()) => {
                 let d = own.join(&digest.as_str()[..16]);
                 tracing::info!(
-                    "the state dir's path can't be passed to rustc (whitespace or not UTF-8): \
+                    "the state dir's path cannot be passed to rustc (whitespace or not UTF-8): \
                      jobserver FIFOs in {}",
                     d.display()
                 );

@@ -148,7 +148,7 @@ impl ProcWatch {
     /// be cancelled). `f` must not block for long: every other watch waits.
     pub fn on_exit(&self, pid: crate::sys::Pid, f: Box<dyn FnOnce() + Send>) -> WatchId {
         self.register(pid, f, IfLost::Run)
-            .expect("a watch that can't be had runs at once")
+            .expect("a watch that cannot be had runs at once")
     }
 
     /// [`ProcWatch::on_exit`] for a process whose watch must never be mistaken for its exit:

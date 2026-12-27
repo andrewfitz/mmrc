@@ -79,7 +79,7 @@ pub fn apply(state: &State, action: &Action, by: &str, from: &str) -> Result<Str
                 ))
             } else {
                 Err(format!(
-                    "no job {id} here (only jobs served for other machines can be cancelled; a \
+                    "no job {id} here (only jobs served for other machines can be cancelled. A \
                      compile of a build running here never is)"
                 ))
             }
@@ -154,7 +154,7 @@ pub fn apply(state: &State, action: &Action, by: &str, from: &str) -> Result<Str
                             let _ = tx.send(crate::daemon::state::End::Handoff);
                         });
                     Ok(
-                        "restarting: a new daemon takes over; this one ends once its \
+                        "restarting: a new daemon takes over, and this one ends once its \
                         compiles do"
                             .into(),
                     )
@@ -192,7 +192,7 @@ fn installing(own: &[crate::extras::Extra], rest: &[crate::extras::Extra]) -> St
         if own.is_empty() {
             out = "nothing it can install alone".into();
         }
-        out.push_str(&format!("; run `mmrc install` there for {}", names(rest)));
+        out.push_str(&format!(". Run `mmrc install` there for {}", names(rest)));
     }
     out
 }
@@ -251,7 +251,7 @@ fn clear_cache(state: &State) -> Result<String, String> {
         format!("cache cleared: freed {freed} so far, the rest is still being deleted")
     };
     if let Some(why) = cleared.failures() {
-        said = format!("{said}; {why}");
+        said = format!("{said}. {why}");
         if cleared.freed() == 0 {
             return Err(said);
         }

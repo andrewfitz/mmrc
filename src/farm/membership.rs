@@ -231,7 +231,7 @@ fn set_aside(path: &Path, e: &io::Error, so: &str) {
         .find(|p| !p.exists())
         .unwrap_or_else(|| path.to_path_buf());
     tracing::warn!(
-        "{} can't be read ({e}): moved to {}; {so}",
+        "{} cannot be read ({e}): moved to {}. {so}",
         path.display(),
         aside.display()
     );
@@ -354,8 +354,8 @@ impl Membership {
         match Membership::open(dir, name) {
             Ok(m) => m,
             Err(e) => {
-                let why = format!("the farm in {} can't be opened: {e}", dir.display());
-                tracing::error!("{why}; this machine has no peers until it can");
+                let why = format!("the farm in {} cannot be opened: {e}", dir.display());
+                tracing::error!("{why}. This machine has no peers until it can");
                 let me = Identity::generate();
                 let name = name.map_or_else(|| own_name(&me), str::to_string);
                 let records = Records::found(&me, &name);
@@ -796,7 +796,7 @@ impl Membership {
         records.whole()?;
         let mut view = records.view();
         if !view.is_member(&self.me.public()) {
-            return Err("the farm's records don't include this machine".into());
+            return Err("the farm's records do not include this machine".into());
         }
         let mut g = self.lock();
         let same = g.records.same_farm(&records);

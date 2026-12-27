@@ -496,11 +496,11 @@ impl App {
         match self.selected_row() {
             Some(r) => Some(r.clone()),
             None if self.filter.is_empty() => {
-                self.message = "the selected machine is gone: select one (↑↓)".into();
+                self.message = "Selected machine is gone. Select one with ↑↓".into();
                 None
             }
             None => {
-                self.message = "the filter hides the selected machine: select one (↑↓)".into();
+                self.message = "Filter hides the selected machine. Select one with ↑↓".into();
                 None
             }
         }
@@ -531,25 +531,21 @@ impl App {
         let n = self.shown(&r);
         let names = fit::Names::new(self.view.as_ref());
         if r.link == Link::Stub {
-            self.message = format!(
-                "{n} is not connected ({}): only an upgrade (u) works",
-                names.text(&r.state)
-            );
+            self.message = format!("{n}: offline. Press u to upgrade");
             return None;
         }
         if !r.manageable || matches!(r.link, Link::Via(_) | Link::Client) {
             self.message = match &r.link {
                 Link::Via(via) => {
-                    format!("{n} is relayed by {}: view-only", names.machine(via))
+                    format!("{n}: view only, relayed by {}", names.machine(via))
                 }
                 Link::Client => {
                     format!(
-                        "{n} links to this machine, not this one to it: view-only (mmrc farm \
-                         peer local {} on links to it)",
+                        "{n}: view only. To manage it, run mmrc farm peer local {} on",
                         crate::farm::book::code_in(&r.name)
                     )
                 }
-                _ => format!("{n} is view-only (remote_admin = false)"),
+                _ => format!("{n}: view only (its remote_admin is off)"),
             };
             return None;
         }
@@ -742,7 +738,7 @@ impl App {
             KeyCode::Char('p') | KeyCode::Char(' ') => {
                 self.paused = !self.paused;
                 self.message = if self.paused {
-                    "paused: the screen stays as it is (p resumes)".into()
+                    "paused (p resumes)".into()
                 } else {
                     "resumed".into()
                 };
@@ -786,7 +782,7 @@ impl App {
                 self.message = if self.group {
                     "grouped by label".into()
                 } else {
-                    "not grouped".into()
+                    "ungrouped".into()
                 };
             }
             KeyCode::Char('s') => {
@@ -819,7 +815,7 @@ impl App {
                 let own = self.selected_row().filter(has).map(row_key);
                 let first = || self.view.as_ref()?.rows.iter().find(has).map(row_key);
                 let Some(key) = own.or_else(first) else {
-                    self.message = "no machine is missing something mmrc can install".into();
+                    self.message = "No machine needs an install".into();
                     return None;
                 };
                 self.select(key);
@@ -846,9 +842,7 @@ impl App {
                             names.origin(&j.origin)
                         );
                     }
-                    None => {
-                        self.message = "no job to pick (only jobs served for other machines)".into()
-                    }
+                    None => self.message = "No served job to pick".into(),
                 }
             }
             KeyCode::Char('c') => {
@@ -862,8 +856,7 @@ impl App {
                     .or(jobs.first())
                     .map(|j| (j.id, j.krate.clone(), names.origin(&j.origin)));
                 let Some((id, krate, origin)) = job else {
-                    self.message =
-                        format!("{name}: no job to cancel (only jobs served for other machines)");
+                    self.message = format!("{name}: no served job to cancel");
                     return None;
                 };
                 let r = self.act(|_| Some(Action::Cancel(id)), true);
@@ -880,21 +873,18 @@ impl App {
                 if !r.manageable || r.link != Link::Peer && r.link != Link::Stub {
                     let names = fit::Names::new(self.view.as_ref());
                     self.message = match &r.link {
-                        Link::Me => {
-                            "this machine: cargo install --locked mmrc (its daemon restarts on it)"
-                                .into()
-                        }
+                        Link::Me => "Upgrade here with cargo install --locked mmrc".into(),
                         Link::Via(via) => {
-                            format!("{n} is relayed by {}: view-only", names.machine(via))
+                            format!("{n}: view only, relayed by {}", names.machine(via))
                         }
                         Link::Stub if newer => {
-                            format!("{n} runs a newer mmrc: upgrade this machine instead")
+                            format!("{n} runs a newer mmrc. Upgrade this machine")
                         }
                         Link::Peer | Link::Stub => {
-                            format!("{n} is view-only (remote_admin = false)")
+                            format!("{n}: view only (its remote_admin is off)")
                         }
                         Link::Client => {
-                            format!("{n}: upgrade it there (cargo install --locked mmrc)")
+                            format!("{n}: upgrade there with cargo install --locked mmrc")
                         }
                     };
                     return None;
@@ -1973,13 +1963,10 @@ mod tests {
                 .ends_with("✕ daemon not answering"),
             "{s}"
         );
-        assert!(
-            s.contains("No answer from this machine's mmrc daemon"),
-            "{s}"
-        );
+        assert!(s.contains("Daemon not answering"), "{s}");
         assert!(s.contains("start it: mmrc daemon"), "{s}");
-        assert!(s.contains("Asked again every second"), "{s}");
-        assert!(s.contains("run as plain cargo"), "{s}");
+        assert!(s.contains("Retrying every second"), "{s}");
+        assert!(s.contains("Builds use plain cargo"), "{s}");
         assert!(screen(&App::new(false), 80, 20).contains("connecting to the mmrc daemon"));
     }
 
@@ -2024,7 +2011,7 @@ mod tests {
         );
         let s = screen(&a, 100, 20);
         assert!(s.lines().next().unwrap().contains(" PAUSED "), "{s}");
-        assert!(line_with(&s, "paused:").contains("p resumes"), "{s}");
+        assert!(line_with(&s, "paused").contains("p resumes"), "{s}");
         a.key(KeyCode::Char('p'), KeyModifiers::NONE);
         a.got_view(Ok(crate::farm::view::sample_view()));
         assert_eq!(a.view.as_ref().unwrap().me, "node-m");
@@ -2036,17 +2023,14 @@ mod tests {
     fn empty_states_say_what_to_do() {
         let (_, a) = states().into_iter().nth(2).unwrap();
         let s = screen(&a, 80, 20);
-        assert!(
-            s.contains("Add another machine to share the work: mmrc farm invite"),
-            "{s}"
-        );
+        assert!(s.contains("Add a machine with mmrc farm invite"), "{s}");
         let mut a = three();
         a.key(KeyCode::Char('/'), KeyModifiers::NONE);
         for c in "zzz".chars() {
             a.key(KeyCode::Char(c), KeyModifiers::NONE);
         }
         let s = screen(&a, 80, 20);
-        assert!(s.contains("No machine matches “zzz”"), "{s}");
+        assert!(s.contains("No machine matches \"zzz\""), "{s}");
         assert!(line_with(&s, "zzz▏").starts_with(" filter "), "{s}");
         assert!(!s.contains("MACHINE"), "no header over no rows: {s}");
         a.key(KeyCode::Esc, KeyModifiers::NONE);
@@ -2398,7 +2382,7 @@ mod tests {
         let s = screen(&a, 120, 30);
         assert!(line_with(&s, "slot-3").contains("  core "), "{s}");
         assert!(
-            line_with(&s, "slot-4").contains("waits for another cargo"),
+            line_with(&s, "slot-4").contains("waits for another build"),
             "{s}"
         );
     }
@@ -2715,7 +2699,7 @@ mod tests {
         a.select_name("node-l");
         assert_eq!(a.key(KeyCode::Char('s'), KeyModifiers::NONE), None);
         assert!(
-            a.message.contains("relayed by node-s: view-only"),
+            a.message.contains("view only, relayed by node-s"),
             "{}",
             a.message
         );
@@ -2803,7 +2787,7 @@ mod tests {
         a.key(KeyCode::Enter, KeyModifiers::NONE);
         let names: Vec<_> = a.rows().iter().map(|r| r.name.clone()).collect();
         assert_eq!(names, ["node-l", "node-s"]);
-        assert!(screen(&a, 100, 20).contains("filter “linux”: 2 shown"));
+        assert!(screen(&a, 100, 20).contains("filter \"linux\": 2 shown"));
         a.key(KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(a.rows().len(), 4);
         assert!(!a.quit);
@@ -3019,7 +3003,7 @@ mod tests {
         a.select_name("node-s");
         a.filter = "node-m".into();
         assert_eq!(a.key(KeyCode::Char('s'), KeyModifiers::NONE), None);
-        assert!(a.message.contains("filter hides"), "{}", a.message);
+        assert!(a.message.contains("Filter hides"), "{}", a.message);
     }
 
     /// A request under way keeps its message until its answer comes, whatever is said between.
@@ -3139,7 +3123,7 @@ mod tests {
         }
         a.select_name("ci-03");
         assert_eq!(a.key(KeyCode::Char('s'), KeyModifiers::NONE), None);
-        assert!(a.message.contains("only an upgrade"), "{}", a.message);
+        assert!(a.message.contains("offline"), "{}", a.message);
         a.key(KeyCode::Char('u'), KeyModifiers::NONE);
         assert_eq!(a.confirm, Some(Pending::Upgrade("ci-03".into())));
         a.key(KeyCode::Char('n'), KeyModifiers::NONE);
@@ -3362,7 +3346,11 @@ mod tests {
             r.summary.problems.clear();
         }
         assert_eq!(a.key(KeyCode::Char('i'), KeyModifiers::NONE), None);
-        assert!(a.message.contains("no machine is missing"), "{}", a.message);
+        assert!(
+            a.message.contains("No machine needs an install"),
+            "{}",
+            a.message
+        );
         let v = a.view.as_mut().unwrap();
         let r = (v.rows.iter_mut())
             .find(|r| r.link == Link::Peer && r.manageable)

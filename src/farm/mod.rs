@@ -232,7 +232,23 @@ pub const WAITS_FOR_MEMORY: &str = "waiting for memory";
 /// The state of a unit that waits here for room on the drive it writes to.
 pub const WAITS_FOR_SPACE: &str = "waiting for disk space";
 
+/// `s` with its first letter a capital, unless it starts with a command (`mmrc`, `cargo`).
+pub(crate) fn capital(s: &str) -> String {
+    if ["mmrc", "cargo"]
+        .iter()
+        .any(|c| s.split_whitespace().next() == Some(c))
+    {
+        return s.to_string();
+    }
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 /// Stands in a [`JobRow::state`] between what holds a unit here and why it is not on a peer.
+/// Machines of other versions read it: it stays as it is.
 pub const NOT_SENT: &str = "; not sent: ";
 
 impl JobRow {

@@ -1631,7 +1631,7 @@ impl Handler<'_> {
             return Err(kept("stays here", format!("no peer may compile {}", why.0)));
         }
         let store = (st.stores.store_for(unit.roots.target.as_deref()))
-            .map_err(|_| kept("no store", "its store can't be opened"))?;
+            .map_err(|_| kept("no store", "its store cannot be opened"))?;
         if !st.stores.store_has_room(&store) {
             return Err(kept("store full", "its store has no room for the result"));
         }
@@ -1708,7 +1708,7 @@ impl Handler<'_> {
             &unit.args,
             &unit.env,
         )
-        .ok_or_else(|| kept("links here", "its linker can't be matched on a peer"))?;
+        .ok_or_else(|| kept("links here", "its linker cannot be matched on a peer"))?;
         Ok(Route {
             wants,
             link: Some(link),
@@ -2039,7 +2039,7 @@ impl Handler<'_> {
             return kept(
                 "link busy",
                 format!(
-                    "{} units send to {} before it; about {:.1} MB to send",
+                    "{} units send to {} before it, about {:.1} MB to send",
                     sending,
                     h.host(),
                     up as f64 / 1e6
@@ -2319,7 +2319,7 @@ impl Handler<'_> {
             tell(
                 "placement_bad_local",
                 format!(
-                    "{}={v:?} is not \"all\" or a count; using local_compiles = {}; nothing \
+                    "{}={v:?} is not \"all\" or a count. Using local_compiles = {}. Nothing \
                      else changes",
                     crate::placement::LOCAL_ENV,
                     rules.local
@@ -2350,7 +2350,7 @@ impl Handler<'_> {
             if !up.iter().any(|h| self.chosen(h)) {
                 tell(
                     "placement_none",
-                    "no chosen peer is connected; this build compiles here; `mmrc farm \
+                    "no chosen peer is connected. This build compiles here. `mmrc farm \
                      status` shows the peers"
                         .into(),
                 );
@@ -3531,7 +3531,7 @@ impl Handler<'_> {
         let prepared = prepared.and_then(|p| {
             match job_client::unwritable_there(&p, &peer.welcome().host_triple) {
                 Some(_) => Err(job_client::NotEligible(
-                    "an input a Windows machine can't write",
+                    "an input a Windows machine cannot write",
                 )),
                 None => Ok(p),
             }

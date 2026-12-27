@@ -33,7 +33,7 @@ impl std::fmt::Display for KeyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             KeyError::Missing => f.write_str("the cache key is missing"),
-            KeyError::Locked(why) => write!(f, "the cache key can't be read now ({why})"),
+            KeyError::Locked(why) => write!(f, "the cache key cannot be read now ({why})"),
             KeyError::Damaged(why) => write!(f, "the cache key is damaged ({why})"),
             KeyError::Io(e) => write!(f, "the cache key's store failed ({e})"),
         }

@@ -2446,7 +2446,7 @@ fn stopped_leader_follower_told_no_progress() {
     let line = || {
         f.log(fb)
             .lines()
-            .find(|l| l.contains("leader made no progress for"))
+            .find(|l| l.contains("Leader made no progress for"))
             .map(str::to_owned)
     };
     f.wait_or_diagnose("the follower's no-progress notice", &mut builds, || {
@@ -2458,7 +2458,7 @@ fn stopped_leader_follower_told_no_progress() {
     assert!(
         line.starts_with("mmrc: core_lib: waiting ")
             && line.contains("for an identical compile led by")
-            && line.ends_with("nothing to do"),
+            && line.ends_with("Nothing to do"),
         "{line}"
     );
     let left: u32 = if line.contains("takes the compile over now") {
@@ -2608,7 +2608,7 @@ fn committed_followers_after_leader_killed(perturb: bool) -> (Fleet, serde_json:
     kill_tree(&mut builds.0[lb]);
     let codes = exits(&mut builds, Some(lb), PATIENCE);
     let as_meant = |&(i, c): &(usize, i32)| match perturb {
-        true => c == 101 && f.log(i).contains("run the build again"),
+        true => c == 101 && f.log(i).contains("Run the build again"),
         false => c == 0,
     };
     assert!(

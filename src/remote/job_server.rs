@@ -365,7 +365,7 @@ fn serve(
         }
         if path_fit(&spec.toolchain_id.host, &host) == PathFit::Never {
             bail!(
-                "a job of a {} client, whose paths a {host} machine doesn't write",
+                "a job of a {} client, whose paths a {host} machine does not write",
                 spec.toolchain_id.host
             );
         }
@@ -1500,7 +1500,7 @@ fn set_own(env: &mut Vec<(String, String)>, own: Vec<(String, String)>) {
 fn job_outputs(args: &RustcArgs, roots: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     let outputs = crate::outputs::expected_outputs(args);
     if outputs.is_empty() {
-        bail!("a job whose outputs can't be worked out");
+        bail!("a job whose outputs cannot be worked out");
     }
     if let Some(o) = outputs.iter().find(|o| !under_roots(o, roots)) {
         bail!("a job output lies outside its roots: {}", o.display());
@@ -1945,7 +1945,7 @@ impl std::fmt::Display for OneFileHere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "its disk can't hold {} beside a file whose name differs only in case",
+            "its disk cannot hold {} beside a file whose name differs only in case",
             self.0
         )
     }

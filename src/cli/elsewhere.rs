@@ -345,7 +345,7 @@ impl Job {
                 // Only told of a command that asked for it.
                 RunEnd::Wrote(_) => return Some(0),
                 RunEnd::Lost(why) => {
-                    eprintln!("mmrc: lost {why}; the command did not finish: run it again");
+                    eprintln!("mmrc: lost {why}. The command did not finish. Run it again");
                     return Some(101);
                 }
             }
@@ -438,7 +438,7 @@ impl Job {
         }
         Some(match run {
             Ok(st) if st.success() && only_build => {
-                eprintln!("mmrc: it builds for {target}; NOT RUN: no machine here runs it");
+                eprintln!("mmrc: it builds for {target}. Not run because no machine here runs it");
                 101
             }
             run => ended(&c, run),
@@ -621,7 +621,7 @@ impl Job {
         let mut args = (args.into_iter())
             .map(|a| a.into_string())
             .collect::<Result<Vec<String>, _>>()
-            .map_err(|a| format!("{a:?} is no UTF-8: it can't go to another machine"))?;
+            .map_err(|a| format!("{a:?} is no UTF-8: it cannot go to another machine"))?;
         if args[0].starts_with('+') {
             args.remove(0);
         }
@@ -1182,7 +1182,7 @@ fn root_of(dir: &Path) -> Result<PathBuf, String> {
     match top.filter(|t| !too_wide(t)) {
         Some(t) => Ok(t),
         None if too_wide(&real(dir)) => Err(format!(
-            "{} holds your home directory: its files don't go to another machine",
+            "{} holds your home directory: its files do not go to another machine",
             dir.display()
         )),
         None => Ok(real(dir)),

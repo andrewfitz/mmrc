@@ -1674,7 +1674,7 @@ fn run_caught(args: Vec<OsString>, inv: Option<Inv>, busy: Option<OwnDir>) -> i3
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match state {
         Cargo::NotStarted => {
-            eprintln!("mmrc: internal error; running cargo without the pool");
+            eprintln!("mmrc: internal error. Running cargo without the pool");
             let err = crate::sys::exec(Command::new(cargo_bin()).args(&args));
             eprintln!("mmrc: cannot run cargo: {err}");
             127
@@ -1716,7 +1716,7 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
         } else {
             "last good config"
         };
-        eprintln!("mmrc: config error: {}; using {using}", one_line(&e));
+        eprintln!("mmrc: config error: {}. Using {using}", one_line(&e));
     }
     let state_dir = paths.dir;
     let cargo = cargo_bin();
@@ -1785,7 +1785,7 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
     if let Err(e) = state
         && pool_root.starts_with(&state_dir)
     {
-        eprintln!("mmrc: pool unavailable ({e}); running without a pool");
+        eprintln!("mmrc: pool unavailable ({e}). Running without a pool");
         return run_cargo(&args, None, decide(), &[], inv);
     }
     // Fetch before leasing, so runs waiting on the fetch lock hold no slot. An offline run's
@@ -1830,7 +1830,7 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
                     && l.index >= k
                 {
                     eprintln!(
-                        "mmrc: every slot of {name}'s pool is busy; this run builds in {} (crates \
+                        "mmrc: every slot of {name}'s pool is busy. This run builds in {} (crates \
                          the cache has are restored, not rebuilt)",
                         l.dir.display()
                     );
@@ -1846,7 +1846,7 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
             return run_cargo(&args, None, net, &[], inv);
         }
         Err(e) => {
-            eprintln!("mmrc: pool unavailable ({e}); running without a pool");
+            eprintln!("mmrc: pool unavailable ({e}). Running without a pool");
             // The overlay's pre-check passed with the real CARGO_HOME's contents linked.
             drop(overlay);
             return run_cargo(&args, None, net, &[], inv);

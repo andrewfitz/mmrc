@@ -48,7 +48,7 @@ impl Target {
                 Ok(root.display().to_string())
             }
             _ => Err(format!(
-                "{} is not a cargo install (<root>/bin/{}): cargo can't replace it",
+                "{} is not a cargo install (<root>/bin/{}): cargo cannot replace it",
                 self.bin,
                 crate::sys::fs::exe_name("mmrc")
             )),
@@ -572,7 +572,7 @@ pub fn upgrade(
     };
     let theirs = parse_probe(&ver, &config).map_err(|e| {
         format!(
-            "can't tell which mmrc {} runs ({e}): not upgrading it; on that machine run \
+            "cannot tell which mmrc {} runs ({e}): not upgrading it. On that machine, run \
              cargo install --locked mmrc",
             t.host
         )
@@ -607,7 +607,7 @@ pub fn upgrade(
     }
     let Some(m) = done else {
         return Err(format!(
-            "upgrading {} failed: {}; on that machine run cargo install --locked mmrc",
+            "upgrading {} failed: {}. On that machine run cargo install --locked mmrc",
             t.host,
             failed.join("; ")
         ));
@@ -1477,13 +1477,13 @@ mod tests {
     #[test]
     fn a_failed_build_says_its_error() {
         let cargo = "   Compiling mmrc v1.0.0\nerror: could not compile `ring` (lib)\n\n\
-                     Caused by:\n  process didn't exit successfully: `rustc` (signal: 9, SIGKILL)\n\
+                     Caused by:\n  process did not exit successfully: `rustc` (signal: 9, SIGKILL)\n\
                      warning: build failed, waiting for other jobs to finish...\n\
                      error: failed to compile `mmrc v1.0.0`, artifacts are at `/tmp/x`.\n\
                      To reuse those artifacts, set `CARGO_BUILD_BUILD_DIR` to that path.\n";
         assert_eq!(
             why_of(cargo),
-            "error: could not compile `ring` (lib); process didn't exit successfully: `rustc` \
+            "error: could not compile `ring` (lib); process did not exit successfully: `rustc` \
              (signal: 9, SIGKILL); error: failed to compile `mmrc v1.0.0`, artifacts are at `/tmp/x`."
         );
         assert_eq!(

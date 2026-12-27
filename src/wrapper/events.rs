@@ -74,7 +74,7 @@ impl WrapperFallback {
             WrapperFallback::Overloaded => "the daemon is overloaded",
             WrapperFallback::ReconnectBudget => "the daemon stayed unreachable",
             WrapperFallback::JobserverGone => "the daemon restarted",
-            WrapperFallback::NoRequest => "this compile can't be sent to the daemon",
+            WrapperFallback::NoRequest => "this compile cannot be sent to the daemon",
             WrapperFallback::QueueTimeout => "queued over 10 min",
         }
     }

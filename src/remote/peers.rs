@@ -71,7 +71,7 @@ impl ToolchainState {
             ToolchainState::Unavailable(why) => why.clone(),
             ToolchainState::LocalOnly(l) => {
                 format!(
-                    "local only: this machine's {} can't be installed there",
+                    "local only: this machine's {} cannot be installed there",
                     l.what
                 )
             }
@@ -309,7 +309,7 @@ impl std::fmt::Display for NoRoom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NoRoom::OtherHost => write!(f, "another platform, and it links or loads a proc macro"),
-            NoRoom::Silent(None) => write!(f, "hasn't said how busy it is yet"),
+            NoRoom::Silent(None) => write!(f, "has not said how busy it is yet"),
             NoRoom::Silent(Some(d)) => write!(f, "last said {} s ago how busy it is", d.as_secs()),
             NoRoom::Toolchain(s) => write!(f, "its toolchain there: {s}"),
             NoRoom::Links => write!(f, "links differently"),
@@ -6050,7 +6050,7 @@ pub(crate) mod tests {
     }
 
     /// A Windows peer takes a unit of a Unix machine's that crosses hosts only when that unit
-    /// may go to a machine that writes paths otherwise ([`Cross::any_style`]); a Windows
+    /// may go to a machine that writes paths otherwise ([`Cross::any_style`]). A Windows
     /// machine's units never go to a Unix peer, and Windows machines take each other's.
     #[test]
     fn wants_follow_the_path_styles() {

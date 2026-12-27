@@ -383,7 +383,7 @@ fn restart_during_queued_wait_says_so() {
     );
     assert_eq!(lines[0], render(&queued(5)), "{lines:#?}");
     assert!(
-        lines[1].starts_with("mmrc: demo: the daemon restarted after 5 s of waiting; "),
+        lines[1].starts_with("mmrc: demo: the daemon restarted after 5 s of waiting. "),
         "{lines:#?}"
     );
 }
@@ -582,7 +582,7 @@ fn queue_timeout_says_so() {
         "{lines:#?}"
     );
     assert!(
-        lines[1].starts_with("mmrc: demo: still queued after 5 s, past the queue limit; "),
+        lines[1].starts_with("mmrc: demo: still queued after 5 s, past the queue limit. "),
         "{lines:#?}"
     );
 }
@@ -630,7 +630,7 @@ fn follower_compiles_itself(reply: ServerMsg) {
     );
     assert!(
         lines[1].starts_with(
-            "mmrc: demo: the identical compile was not shared after 5 s; this build \
+            "mmrc: demo: the identical compile was not shared after 5 s. This build \
              compiles it itself"
         ),
         "{lines:#?}"
@@ -808,7 +808,7 @@ fn follower_sees_following_notice() {
         )),
         "{open}"
     );
-    assert!(open.ends_with("don't cancel it"), "{open}");
+    assert!(open.ends_with("Do not cancel it"), "{open}");
     assert!(
         lines
             .iter()
@@ -1000,7 +1000,7 @@ fn memory_wait_notice() {
         open.starts_with("mmrc: macros: waiting for memory "),
         "{open}"
     );
-    assert!(open.contains(" MB to spare; nothing to do;"), "{open}");
+    assert!(open.contains(" MB to spare. Nothing to do."), "{open}");
 }
 
 /// the ETA: 3 builds with 3 compiles queued each, cores 1, compiles timed at 10 s: the

@@ -753,8 +753,8 @@ pub fn ask_on<S: Read + Write>(
                     "binary" => own_binary(),
                     "source" => match crate::build_checkout() {
                         Some(dir) => crate::setup::upgrade::source_tar_of(dir, &ask.build, scratch),
-                        None => Err("this mmrc doesn't know the checkout it was built from: \
-                                     no source to send; on that machine run cargo install \
+                        None => Err("this mmrc does not know the checkout it was built from: \
+                                     no source to send. On that machine run cargo install \
                                      --locked mmrc"
                             .to_string()),
                     },

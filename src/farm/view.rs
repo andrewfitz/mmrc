@@ -3,7 +3,7 @@
 //! node_exporter's textfile collector). Every figure a platform can't give shows `—`.
 
 use super::book::{FarmView, Link, Row};
-use super::{Summary, ago, arch_text, bytes, cache};
+use super::{Summary, ago, arch_text, bytes, cache, capital};
 use serde_json::{Value, json};
 
 /// The dash for a figure that is not known.
@@ -215,7 +215,7 @@ pub fn cells(r: &Row, mine: Option<&crate::net::iface::Iface>) -> Vec<String> {
 }
 
 /// The problems of every row, or with `notices` what is only worth knowing
-/// ([`Problem::is_notice`]), one line each: `machine: text — fix`.
+/// ([`Problem::is_notice`]), one line each: `machine: text. Fix`.
 pub fn problem_lines(v: &FarmView, notices: bool) -> Vec<String> {
     v.rows
         .iter()
@@ -224,7 +224,7 @@ pub fn problem_lines(v: &FarmView, notices: bool) -> Vec<String> {
                 .problems
                 .iter()
                 .filter(move |p| p.is_notice() == notices)
-                .map(move |p| format!("{}: {} — {}", r.name, p.text, p.fix))
+                .map(move |p| format!("{}: {}. {}", r.name, p.text, capital(&p.fix)))
         })
         .collect()
 }
@@ -722,7 +722,7 @@ mod tests {
             "{t}"
         );
         assert!(
-            lines[3].contains(" — "),
+            lines[3].contains("  —  "),
             "no CPU from that machine: a dash: {t}"
         );
         assert!(

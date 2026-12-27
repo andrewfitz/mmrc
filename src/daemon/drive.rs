@@ -245,7 +245,7 @@ fn ask_forever(weak: &Weak<DriveWatch>) {
 pub fn hint() -> &'static str {
     if cfg!(target_os = "macos") {
         "answer any open macOS dialog about files on a drive, another app's too: mmrc may be \
-         waiting behind it; else reconnect the drive"
+         waiting behind it. Otherwise reconnect the drive"
     } else {
         "check the drive or its mount"
     }

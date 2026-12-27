@@ -69,7 +69,7 @@ pub(super) fn run(paths: Paths) -> anyhow::Result<i32> {
     let mut shown = hosted.load(Ordering::Relaxed);
     if !shown {
         eprintln!(
-            "mmrc menubar: no tray host yet: waiting up to {} s for one; {NEEDS_HOST}",
+            "mmrc menubar: no tray host yet: waiting up to {} s for one. {NEEDS_HOST}",
             HOST_WAIT.as_secs()
         );
     }

@@ -148,7 +148,7 @@ impl Setup {
                     return self.todo(
                         LOCAL,
                         &format!(
-                            "storage: {} is missing; plug its drive in (compiles run uncached \
+                            "storage: {} is missing. Plug its drive in (compiles run uncached \
                              meanwhile)",
                             owned.display()
                         ),
@@ -303,7 +303,7 @@ impl Setup {
                     LOCAL,
                     &format!(
                         "storage: the previous storage folder {} is missing (its drive \
-                         unplugged?): nothing was moved from it; delete it yourself once you no \
+                         unplugged?): nothing was moved from it. Delete it yourself once you no \
                          longer need what it holds",
                         f.display()
                     ),
@@ -320,7 +320,7 @@ impl Setup {
                         }
                         // `mmrc clean` would empty the store in use too.
                         StoreMove::LeftOld(p) => format!(
-                            "a store was there already and is the one in use; the old one is \
+                            "a store was there already and is the one in use. The old one is \
                              left at {}: delete that folder yourself once you no longer need it",
                             p.display()
                         ),

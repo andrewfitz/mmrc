@@ -143,7 +143,7 @@ pub fn install(out: &Path, mmrc: &Path) -> io::Result<()> {
         if std::env::var_os("MMRC_TEST_TRAMPOLINE_WRITE_FAILS").is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "test hook: the trampoline can't be written",
+                "test hook: the trampoline cannot be written",
             ));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -259,7 +259,7 @@ fn install_windows(out: &Path, mmrc: &Path) -> io::Result<()> {
     if std::env::var_os("MMRC_TEST_TRAMPOLINE_WRITE_FAILS").is_some() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "test hook: the trampoline can't be written",
+            "test hook: the trampoline cannot be written",
         ));
     }
     let real = real_path(out);
@@ -316,7 +316,7 @@ fn install_copied(out: &Path, mmrc: &Path) -> io::Result<()> {
     if std::env::var_os("MMRC_TEST_TRAMPOLINE_WRITE_FAILS").is_some() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "test hook: the trampoline can't be written",
+            "test hook: the trampoline cannot be written",
         ));
     }
     let real = real_path(out);
@@ -357,7 +357,7 @@ fn install_native(out: &Path, mmrc: &Path) -> io::Result<()> {
     if std::env::var_os("MMRC_TEST_TRAMPOLINE_WRITE_FAILS").is_some() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "test hook: the trampoline can't be written",
+            "test hook: the trampoline cannot be written",
         ));
     }
     let real = real_path(out);
@@ -674,7 +674,7 @@ pub fn run_build_script(real: &Path, args: &[OsString]) -> i32 {
     // Started after our cargo died: run once admitted, it would rewrite its
     // OUT_DIR under a rerun of the build ([`admit::started_orphaned`]).
     if admit::started_orphaned(AdmitKind::BuildScript) {
-        eprintln!("mmrc: cargo exited; not running the build script of {krate}");
+        eprintln!("mmrc: cargo exited. Not running the build script of {krate}");
         return 1;
     }
     let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
@@ -690,7 +690,7 @@ pub fn run_build_script(real: &Path, args: &[OsString]) -> i32 {
             std::thread::sleep(pause);
             pause = (pause * 2).min(ASK_OTHERS * 8);
             if admit::started_orphaned(AdmitKind::BuildScript) {
-                eprintln!("mmrc: cargo exited; not running the build script of {krate}");
+                eprintln!("mmrc: cargo exited. Not running the build script of {krate}");
                 return 1;
             }
             looked = lookup(&paths, &run, true);
@@ -735,7 +735,7 @@ pub fn run_build_script(real: &Path, args: &[OsString]) -> i32 {
         // Uncapped (no usable state dir): nothing granted, so cargo's bounds stand.
         Admission::Capped(None) => Ok((Vec::new(), None)),
         Admission::CargoGone => {
-            eprintln!("mmrc: cargo exited; not running the build script of {krate}");
+            eprintln!("mmrc: cargo exited. Not running the build script of {krate}");
             return 1;
         }
     };

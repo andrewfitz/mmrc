@@ -501,10 +501,10 @@ impl LocalOnly {
     pub fn text(&self, machine: &str) -> String {
         let what = &self.what;
         if self.homebrew {
-            format!("{machine} builds with {what}, which other machines can't install")
+            format!("{machine} builds with {what}, which other machines cannot install")
         } else {
             format!(
-                "{machine} builds with {what}, which other machines can't install: it compiles \
+                "{machine} builds with {what}, which other machines cannot install: it compiles \
                  its own work and still serves others"
             )
         }
@@ -4041,7 +4041,7 @@ fi
         let b = of(brew, "/opt/homebrew/Cellar/rust/1.100.1_1").unwrap();
         assert_eq!(
             format!("{}: {}", b.text("studio"), b.fix("studio")),
-            "studio builds with Homebrew rust 1.100.1, which other machines can't install: \
+            "studio builds with Homebrew rust 1.100.1, which other machines cannot install: \
              run `mmrc setup` on studio to switch it to rustup's 1.100.1"
         );
         let other = |s: &str| of(ToolchainOrigin::Other, s).unwrap();
@@ -4055,7 +4055,7 @@ fi
         assert!(!custom.homebrew);
         assert_eq!(
             custom.text("box"),
-            "box builds with a rust 1.100.1 not from rustup, which other machines can't \
+            "box builds with a rust 1.100.1 not from rustup, which other machines cannot \
              install: it compiles its own work and still serves others"
         );
         let fix = custom.fix("box");

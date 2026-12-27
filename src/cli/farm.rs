@@ -748,7 +748,7 @@ pub(super) fn details_text(d: &crate::farm::Details) -> String {
                 n.machine,
                 n.state,
                 n.load_age_ms
-                    .map_or_else(|| "—".to_string(), |ms| format!("{ms}ms ago")),
+                    .map_or_else(|| "unknown".to_string(), |ms| format!("{ms}ms ago")),
                 n.session_drops,
                 n.compiles,
                 n.fallbacks,
@@ -1065,7 +1065,7 @@ fn follow_upgrade(
                 if errors >= FOLLOW_ERRORS {
                     let _ = writeln!(
                         err,
-                        "mmrc farm: the daemon stopped answering ({e:#}); see mmrc farm \
+                        "mmrc farm: the daemon stopped answering ({e:#}). See mmrc farm \
                          status"
                     );
                     return 1;
@@ -1078,7 +1078,7 @@ fn follow_upgrade(
             if missing >= FOLLOW_ERRORS {
                 let _ = writeln!(
                     err,
-                    "mmrc farm: {machine} is not shown here, so its upgrade can't be followed: \
+                    "mmrc farm: {machine} is not shown here, so its upgrade cannot be followed: \
                      see mmrc farm status"
                 );
                 return 1;
@@ -1106,7 +1106,7 @@ fn follow_upgrade(
     }
     let _ = writeln!(
         err,
-        "mmrc farm: still upgrading {machine}; see mmrc farm status"
+        "mmrc farm: still upgrading {machine}. See mmrc farm status"
     );
     1
 }

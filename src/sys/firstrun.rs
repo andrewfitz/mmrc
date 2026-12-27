@@ -48,7 +48,7 @@ impl FirstRun {
             "macOS checks each new program the first time it runs: {ms} ms here, about \
              {suite:.0} s for a `cargo test` with 34 test binaries. To skip the check, open \
              System Settings > Privacy & Security > Developer Tools and switch on your \
-             terminal app (and the app your agents run in); mmrc never changes this itself."
+             terminal app (and the app your agents run in). mmrc never changes this itself."
         ))
     }
 }

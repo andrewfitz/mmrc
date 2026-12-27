@@ -175,7 +175,7 @@ fn show(r: &Report, here: Option<&RuleView>, cwd: &std::path::Path) -> String {
     let mut out = String::new();
     if let Some(e) = &r.error {
         out.push_str(&format!(
-            "the rules can't be read ({e}): none is in force\n"
+            "the rules cannot be read ({e}): none is in force\n"
         ));
     }
     match &r.machine {

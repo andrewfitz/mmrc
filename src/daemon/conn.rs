@@ -1849,7 +1849,7 @@ mod tests {
         );
         assert!(read_frame::<_, ServerMsg>(&mut q).is_err(), "then EOF");
         assert!(queued.dead() && !leader.dead());
-        assert!(!queued.drainable(false), "given up: it can't go on");
+        assert!(!queued.drainable(false), "given up: it cannot go on");
         // Arriving at a queue while draining: given back at once.
         let (late, mut l) = pair();
         assert!(late.draining());

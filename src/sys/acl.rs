@@ -294,7 +294,7 @@ pub fn others_can_write(path: &Path) -> io::Result<Option<String>> {
 /// parent), full control for this user, SYSTEM and Administrators, inherited by all it holds.
 fn private_sddl() -> io::Result<String> {
     let me = super::windows::own_sid_text()
-        .ok_or_else(|| io::Error::other("this user's SID can't be read"))?;
+        .ok_or_else(|| io::Error::other("this user's SID cannot be read"))?;
     Ok(format!(
         "D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
     ))
@@ -331,7 +331,7 @@ pub fn make_private(path: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let me = super::windows::own_sid_ptr()
-        .ok_or_else(|| io::Error::other("this user's SID can't be read"))?;
+        .ok_or_else(|| io::Error::other("this user's SID cannot be read"))?;
     let w = wide_path(path);
     // SAFETY: a NUL-terminated path, this process's SID (a valid owner) and a valid list.
     let rc = unsafe {
@@ -364,7 +364,7 @@ pub struct PrivateAttributes {
 /// [`PrivateAttributes`] for this user.
 pub fn private_attributes() -> io::Result<PrivateAttributes> {
     let me = super::windows::own_sid_text()
-        .ok_or_else(|| io::Error::other("this user's SID can't be read"))?;
+        .ok_or_else(|| io::Error::other("this user's SID cannot be read"))?;
     let sd = descriptor(&format!("O:{me}D:P(A;;GA;;;{me})(A;;GA;;;SY)"))?;
     let attrs = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,

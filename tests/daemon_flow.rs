@@ -1519,7 +1519,7 @@ fn bitcode_only_compile_with_target_env_is_dir_bound() {
     let mut c = h.connect(ra.clone());
     assert_eq!(lead(&mut c, &ra).code, 0);
     let rlib_a = ta.join("debug/deps/libltoenv-abc.rlib");
-    // The path's bytes are bit-packed in the bitcode here; a Windows path can show whole.
+    // The path's bytes are bit-packed in the bitcode here. A Windows path can show whole.
     if !cfg!(windows) {
         assert!(
             !std::fs::read(&rlib_a)

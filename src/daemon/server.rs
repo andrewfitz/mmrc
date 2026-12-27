@@ -510,7 +510,7 @@ impl Daemon {
             && let Err(e) = crate::daemon::listen::start(&state, port)
         {
             tracing::error!(
-                "the farm listener can't start: {e}; no other machine can reach this one"
+                "the farm listener cannot start: {e}; no other machine can reach this one"
             );
             *state
                 .farm_listen_error
@@ -1864,7 +1864,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
     }
     if let Err(e) = pid_written {
         tracing::warn!(
-            "writing {}: {e} (`mmrc stop` can't stop this daemon once its protocol differs)",
+            "writing {}: {e} (`mmrc stop` cannot stop this daemon once its protocol differs)",
             pid_file.display()
         );
     }
@@ -3126,7 +3126,7 @@ mod tests {
             cap: true,
             pid: true,
         };
-        assert!(!pending.retry(dir, 6, 4242), "still can't");
+        assert!(!pending.retry(dir, 6, 4242), "still cannot");
         assert_eq!(
             pending,
             StartFiles {

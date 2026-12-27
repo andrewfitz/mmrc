@@ -381,7 +381,7 @@ fn refusal(state: &State, from: SocketAddr) -> Option<String> {
         return Some("too many join attempts from this address: wait a minute".into());
     }
     if !state.membership.view().is_admin(&state.membership.key()) {
-        return Some("that machine is not an admin of its farm: it can't add machines".into());
+        return Some("that machine is not an admin of its farm: it cannot add machines".into());
     }
     None
 }

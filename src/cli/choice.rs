@@ -75,10 +75,10 @@ pub(super) fn main<M: Choice>(
     let mut book = match Choices::<M>::load(&file) {
         Ok(b) => b,
         Err(e) if matches!(ask, Ask::Show { .. }) => {
-            eprintln!("mmrc {name}: the choices can't be read ({e}): none is in force");
+            eprintln!("mmrc {name}: the choices cannot be read ({e}): none is in force");
             Choices::default()
         }
-        Err(e) => anyhow::bail!("the choices can't be read ({e}); fix or remove that file"),
+        Err(e) => anyhow::bail!("the choices cannot be read ({e}). Fix or remove that file"),
     };
     match ask {
         Ask::Show { json } => {

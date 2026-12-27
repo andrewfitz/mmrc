@@ -408,7 +408,7 @@ pub fn start(state: &Arc<State>) {
             }
         });
     if let Err(e) = spawned {
-        tracing::warn!("the VPN watch can't start: {e}");
+        tracing::warn!("the VPN watch cannot start: {e}");
     }
 }
 

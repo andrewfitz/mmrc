@@ -204,7 +204,7 @@ fn set(
         None => text.push_str(" until changed"),
     }
     if matches!(scope, Scope::Machine) && r.keeps_here_free() && !keep_serving {
-        text.push_str("; this machine takes no work from others meanwhile");
+        text.push_str(". This machine takes no work from others meanwhile");
     }
     if let Err(e) = saved {
         text.push_str(&format!(" ({e}: it ends when the daemon does)"));
@@ -288,7 +288,7 @@ fn auto(state: &State, scope: Option<Scope>) -> PlacementReply {
             .set(crate::farm::switches::Which::Send, true, &by)
             .is_ok()
         {
-            text.push_str("; sending to other machines is on again");
+            text.push_str(". Sending to other machines is on again");
         }
     }
     state.peers.wake_waiting();

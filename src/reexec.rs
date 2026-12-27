@@ -173,7 +173,7 @@ pub fn rerun(daemon: &Hello, channel: Channel) -> Option<Rerun> {
     cmd.env(REEXEC_VAR, &daemon.build);
     crate::sys::set_arg0(&mut cmd, &argv0);
     tracing::debug!(
-        "mmrc {} can't talk to the daemon's {}: running the installed {} again",
+        "mmrc {} cannot talk to the daemon's {}: running the installed {} again",
         crate::build(),
         daemon.build,
         installed.build

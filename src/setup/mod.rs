@@ -43,7 +43,7 @@ pub(crate) use sysctl::{read_sysctl, run_sudo, sudo_program, sysctl_program};
 #[derive(clap::Parser, Clone, Debug, Default, PartialEq, Eq)]
 #[command(
     name = "mmrc setup",
-    about = "Set up this machine for mmrc (shows the plan and asks first; safe to re-run)",
+    about = "Set up this machine for mmrc. Shows the plan and asks first. Safe to re-run.",
     after_help = "Checks the toolchain, installs the daemon's service, points \
                   $CARGO_HOME/config.toml at mmrc, and offers the cargo shim, kernel limits \
                   (macOS), the firewall rules (Windows), the menu bar item or tray icon at \
@@ -309,7 +309,7 @@ fn agent_lines_by_hand(why: &str, lines: &str) {
         return;
     }
     println!(
-        "  [{LOCAL}] {why}; for coding agents, add these lines to your agent instructions:\n{lines}"
+        "  [{LOCAL}] {why}. For coding agents, add these lines to your agent instructions:\n{lines}"
     );
 }
 
@@ -596,7 +596,7 @@ pub fn rustup_actions(
                     add,
                     format!(
                         "add {list} to rust {want} on {host}, as this machine's has (its \
-                         fingerprint can't match without)?"
+                         fingerprint cannot match without)?"
                     ),
                 ),
                 Mode::Daemon => Run(add),
@@ -607,7 +607,7 @@ pub fn rustup_actions(
             let it = if extra.len() == 1 { "it" } else { "them" };
             out.push(Refuse(format!(
                 "rust {want} on {host} has {list}, which this machine's lacks (their \
-                 fingerprints can't match): add {it} here (rustup component add --toolchain \
+                 fingerprints cannot match): add {it} here (rustup component add --toolchain \
                  {want} {words}) or remove {it} on {host} (rustup component remove \
                  --toolchain {want} {words})"
             )));
@@ -648,24 +648,24 @@ pub fn rustup_actions(
             let target = strip_triple(want);
             match cmp_release(numeric_release(x), numeric_release(target)) {
                 Some(Ordering::Greater) if numeric_release(x) == x.as_str() => Refuse(format!(
-                    "{host} defaults to newer rust {x}; upgrade here: rustup toolchain install \
+                    "{host} defaults to newer rust {x}. Upgrade here: rustup toolchain install \
                      {x} && rustup default {x}"
                 )),
                 Some(Ordering::Greater) => Refuse(format!(
-                    "{host} defaults to newer rust {x} ({d}); setup never downgrades it: move \
+                    "{host} defaults to newer rust {x} ({d}). Setup never downgrades it: move \
                      this machine to it, or run rustup default {want} on {host}"
                 )),
                 Some(_) => ask(),
                 None if x.as_str() == target => ask(),
                 None => Refuse(format!(
-                    "{host} defaults to {d} (rust {x}), which setup can't compare with {want}: \
+                    "{host} defaults to {d} (rust {x}), which setup cannot compare with {want}: \
                      if it is older, run rustup default {want} on {host}"
                 )),
             }
         }
         // A default of unknown version might be newer: never switched from here.
         (false, Some(d), None) => Refuse(format!(
-            "{host} defaults to {d}, whose version setup can't read: if it is older than \
+            "{host} defaults to {d}, whose version setup cannot read: if it is older than \
              {want}, run rustup default {want} on {host}"
         )),
     });
@@ -731,7 +731,7 @@ fn rc_path_note(rc: &Path, text: Option<&str>, proxy_rustc: &Path) -> Option<Str
         .any(|l| !l.starts_with('#') && (l.contains("PATH") || l.contains("shellenv")));
     sets_path.then(|| {
         format!(
-            "PATH: {} also sets PATH for interactive shells; if `command -v rustc` there is not \
+            "PATH: {} also sets PATH for interactive shells. If `command -v rustc` there is not \
              {}, move setup's line to the end of {}",
             rc.display(),
             proxy_rustc.display(),
@@ -815,8 +815,8 @@ pub(crate) fn with_top_key(key: &str, on: impl std::fmt::Display, text: &str) ->
 
 /// Setup's question about encryption at rest.
 const ENCRYPT_QUESTION: &str = "encrypt the cache on disk with a key kept in this machine's \
-     secret store? It protects cached code on a stolen disk that has no full-disk encryption; \
-     cache hits are slower (outputs are decrypted, not cloned). (`encrypt_cache` in the \
+     secret store? It protects cached code on a stolen disk that has no full-disk encryption. \
+     Cache hits are slower (outputs are decrypted, not cloned). (`encrypt_cache` in the \
      config; changing it converts the cache in the background)";
 
 /// Setup's question for `janitor`, for config `c`: everything a yes allows,
@@ -840,7 +840,7 @@ fn janitor_question(c: &Config) -> String {
         "may mmrc delete target dirs it built, never one in use: {when}? (`janitor` in the \
          config{})",
         if c.tidy() {
-            "; `tidy = false` keeps only the low-disk case"
+            ". `tidy = false` keeps only the low-disk case"
         } else {
             ""
         }
@@ -1708,7 +1708,7 @@ impl Setup {
 
     fn run_inner(&mut self) {
         if self.args.dry_run && !planning() {
-            println!("mmrc setup --dry-run: planning only; nothing is changed");
+            println!("mmrc setup --dry-run: planning only. Nothing is changed");
         }
         // Before the toolchain is changed: without the service none of this is of use.
         if let Some(why) = crate::service::no_user_services()
@@ -1852,7 +1852,7 @@ impl Setup {
         // No answer (no input, not --yes): not recorded, so the default applies and the next
         // setup asks again.
         let Some(on) = self.answer(&q) else {
-            return self.line(LOCAL, "janitor: on (the default; not asked: no answer)");
+            return self.line(LOCAL, "janitor: on (the default, no answer given)");
         };
         // At the top: a key after a `[[table]]` header would belong to the table. Written behind
         // a symlink (a dotfiles checkout), keeping the file's mode.
@@ -1897,17 +1897,17 @@ impl Setup {
         if self.args.dry_run {
             return self.line(
                 LOCAL,
-                "encryption: off (the default; `encrypt_cache = true` in the config turns it on)",
+                "encryption: off (the default). `encrypt_cache = true` in the config turns it on",
             );
         }
         if self.args.yes {
             return self.line(
                 LOCAL,
-                "encryption: off (the default; --yes doesn't turn it on)",
+                "encryption: off (the default). --yes does not turn it on",
             );
         }
         let Some(on) = self.answer(ENCRYPT_QUESTION) else {
-            return self.line(LOCAL, "encryption: off (the default; not asked: no answer)");
+            return self.line(LOCAL, "encryption: off (the default, no answer given)");
         };
         let res = crate::cargo_config::replace(&file, &with_top_key("encrypt_cache", on, &text));
         match res {
@@ -2017,7 +2017,7 @@ impl Setup {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
                     found = true;
-                    agent_lines_by_hand(&format!("can't read {}: {e}", md.display()), &lines);
+                    agent_lines_by_hand(&format!("cannot read {}: {e}", md.display()), &lines);
                     self.line(LOCAL, "agent instructions: lines printed, to add by hand");
                 }
             }
@@ -2156,7 +2156,7 @@ impl Setup {
                     self.refuse(
                         LOCAL,
                         &format!(
-                            "mmrc service install failed: {}; fix it and rerun mmrc setup",
+                            "mmrc service install failed: {}. Fix it and rerun mmrc setup",
                             format!("{e:#}").trim_end()
                         ),
                     );
@@ -2164,7 +2164,7 @@ impl Setup {
                 }
             },
             Go::Declined => {
-                self.refuse(LOCAL, "mmrc needs its service; rerun mmrc setup");
+                self.refuse(LOCAL, "mmrc needs its service. Rerun mmrc setup");
                 false
             }
             Go::Planned => true,
@@ -2190,7 +2190,7 @@ impl Setup {
                 Err(e) => self.todo(
                     LOCAL,
                     &format!(
-                        "service: it stops when you log out; run `sudo loginctl enable-linger \
+                        "service: it stops when you log out. Run `sudo loginctl enable-linger \
                          $USER` ({e:#})"
                     ),
                 ),
@@ -2213,7 +2213,7 @@ impl Setup {
         if service::menubar_login_off(&self.paths) {
             self.line(
                 LOCAL,
-                "menu bar: not started at login (turned off; mmrc menubar --login on)",
+                "menu bar: not started at login (turned off). To start it: mmrc menubar --login on",
             );
             return;
         }
@@ -2249,7 +2249,7 @@ impl Setup {
                 return self.todo(
                     LOCAL,
                     &format!(
-                        "firewall: its rules can't be read ({e}); as an administrator: {manual}"
+                        "firewall: its rules cannot be read ({e}). As an administrator, use {manual}"
                     ),
                 );
             }
@@ -2279,14 +2279,14 @@ impl Setup {
                 Ok(()) => self.todo(
                     LOCAL,
                     &format!(
-                        "firewall: the rules are still not in place; as an administrator: {}",
+                        "firewall: the rules are still not in place. As an administrator, run {}",
                         manual
                     ),
                 ),
                 Err(e) => self.todo(
                     LOCAL,
                     &format!(
-                        "firewall: adding the rules: {e}; as an administrator: {}",
+                        "firewall: adding the rules failed: {e}. As an administrator, run {}",
                         manual
                     ),
                 ),
@@ -2294,8 +2294,8 @@ impl Setup {
             Go::Declined => self.todo(
                 LOCAL,
                 &format!(
-                    "firewall: {now}: this machine sends its compiles to members, but they can't \
-                     send it theirs; as an administrator: {}",
+                    "firewall: {now}: this machine sends its compiles to members, but they cannot \
+                     send it theirs. As an administrator: {}",
                     manual
                 ),
             ),
@@ -2419,7 +2419,7 @@ impl Setup {
                 LOCAL,
                 &format!(
                     "cargo config: build.rustc is {v} (not mmrc's): a cargo run with an empty \
-                     RUSTC_WRAPPER compiles outside mmrc; remove it from {shown} and rerun \
+                     RUSTC_WRAPPER compiles outside mmrc. Remove it from {shown} and rerun \
                      mmrc setup to close that"
                 ),
             );
@@ -2463,7 +2463,7 @@ impl Setup {
         {
             let w = format!(
                 "cargo config: warning: {} is a build output (in {}): a `cargo clean` there \
-                 breaks every plain cargo build; install mmrc (cargo install) and rerun \
+                 breaks every plain cargo build. Install mmrc (cargo install) and rerun \
                  mmrc setup",
                 wrapper.display(),
                 dir.display()
@@ -2496,7 +2496,7 @@ impl Setup {
                     if !lines.is_empty() {
                         self.todo(
                             LOCAL,
-                            &format!("cargo config: add to {shown}: {}", lines.join("; ")),
+                            &format!("cargo config: add to {shown}: {}", lines.join(", ")),
                         );
                     }
                 }
@@ -2517,7 +2517,7 @@ impl Setup {
                 Go::Declined => self.todo(
                     LOCAL,
                     &format!(
-                        "cargo config: kept {}; to use mmrc, set {} in {shown}",
+                        "cargo config: kept {}. To use mmrc, set {} in {shown}",
                         toml_line(key, current),
                         edit_line(c)
                     ),
@@ -2684,7 +2684,7 @@ impl Setup {
                     LOCAL,
                     &format!(
                         "plain cargo: a new login shell runs {} first, though {} puts {} \
-                         first on PATH: something read after the block puts it back; move the \
+                         first on PATH: something read after the block puts it back. Move the \
                          block to the end",
                         other.display(),
                         profile.as_deref().unwrap_or(Path::new("?")).display(),
@@ -2749,7 +2749,7 @@ impl Setup {
                         &format!(
                             "plain cargo: added the block to {}{b}, but a new login shell \
                              still runs {} first: something read after the block puts it \
-                             back; move the block to the end",
+                             back. Move the block to the end",
                             profile.display(),
                             other.display()
                         ),
@@ -2758,15 +2758,18 @@ impl Setup {
                 self.line(
                     LOCAL,
                     &format!(
-                        "plain cargo: through mmrc in new login shells ({}{b}); apps \
-                         started from the GUI don't read it",
+                        "plain cargo: through mmrc in new login shells ({}{b}). Apps \
+                         started from the GUI do not read it",
                         profile.display()
                     ),
                 );
             }
             Err(e) => self.todo(
                 LOCAL,
-                &format!("plain cargo: writing {}: {e}; {manual}", profile.display()),
+                &format!(
+                    "plain cargo: writing {} failed: {e}. {manual}",
+                    profile.display()
+                ),
             ),
         }
     }
@@ -2830,7 +2833,7 @@ impl Setup {
                 LOCAL,
                 &format!(
                     "plain cargo: a new terminal runs {} first: it is on the machine's PATH, \
-                     which comes before the user's; put {} before it there (as an \
+                     which comes before the user's. Put {} before it there (as an \
                      administrator, in System Properties > Environment Variables)",
                     other.display(),
                     bin.display()
@@ -3116,7 +3119,7 @@ impl Setup {
                             bin.display()
                         ),
                         _ => format!(
-                            "homebrew {formula}: uninstalled (its dependencies stay; `brew \
+                            "homebrew {formula}: uninstalled (its dependencies stay, `brew \
                              autoremove` removes those nothing needs)"
                         ),
                     };
@@ -3326,7 +3329,7 @@ impl Setup {
                     self.line(
                         &host,
                         &format!(
-                            "PATH: added {line} to {}; new login shells use rustup's rustc",
+                            "PATH: added {line} to {}. New login shells use rustup's rustc",
                             file.display()
                         ),
                     );
@@ -3370,13 +3373,13 @@ impl Setup {
             })
         };
         let done = format!(
-            "PATH: rustup's proxies first on your user PATH ({}); new terminals use rustup's rustc",
+            "PATH: rustup's proxies first on your user PATH ({}). New terminals use rustup's rustc",
             proxy.display()
         );
         let machine_first = |other: &Path| {
             format!(
                 "PATH: a new terminal runs {} first: it is on the machine's PATH, which comes \
-                 before the user's; put {} before it there (as an administrator, in System \
+                 before the user's. Put {} before it there (as an administrator, in System \
                  Properties > Environment Variables)",
                 other.display(),
                 proxy.display()
@@ -3499,7 +3502,7 @@ impl Setup {
                 &format!("the daemon could not reload the config: {e}"),
             ),
             Ok(crate::protocol::ControlReply::ReloadedLater(keys)) => println!(
-                "  [{LOCAL}] the daemon reloaded its config; {} take effect when it restarts \
+                "  [{LOCAL}] the daemon reloaded its config. {} take effect when it restarts \
                  (`mmrc stop` while no build runs: the service starts it again)",
                 keys.join(", ")
             ),
@@ -3596,7 +3599,7 @@ impl Setup {
                 }
             }
             if n <= 1 {
-                let hint = "this machine is alone in its farm; to add it to yours, run \
+                let hint = "this machine is alone in its farm. To add it to yours, run \
                             mmrc farm invite on a machine of it, then here: mmrc farm join \
                             <code>";
                 println!("  [{LOCAL}] {hint}");
@@ -3850,7 +3853,7 @@ fn homebrew_exit(
 ) -> HomebrewExit {
     if !dependents.is_empty() {
         return HomebrewExit::Keep(format!(
-            "homebrew {formula}: kept, as {} need it (brew uses --installed {formula}); apps \
+            "homebrew {formula}: kept, as {} need it (brew uses --installed {formula}). Apps \
              that put Homebrew's bin first on PATH still run its rustc",
             dependents.join(", ")
         ));
@@ -3894,8 +3897,8 @@ fn other_toolchain_line(sysroot: &Path, release: &str, f: &MachineFacts) -> Stri
         }
     };
     format!(
-        "toolchain: {} (not from Homebrew or rustup): other machines can't install it, so this \
-         machine compiles its own work and still serves others; to share its compiles, {fix}",
+        "toolchain: {} (not from Homebrew or rustup): other machines cannot install it, so this \
+         machine compiles its own work and still serves others. To share its compiles, {fix}",
         sysroot.display()
     )
 }
@@ -4234,7 +4237,12 @@ mod tests {
         };
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut seen = 0;
-        for doc in ["README.md", "docs/manual.md", "docs/agents.md"] {
+        for doc in [
+            "README.md",
+            "docs/manual.md",
+            "docs/agents.md",
+            "docs/installation.md",
+        ] {
             let text = std::fs::read_to_string(root.join(doc)).unwrap();
             let words: Vec<&str> = text.split_whitespace().collect();
             for (i, w) in words.windows(2).enumerate() {
@@ -4689,7 +4697,7 @@ mod tests {
         let f = rustup_facts(&[&newer], Some(&newer));
         let (i, d) = both("1.92.0", &f, false);
         let newer_fix = Refuse(
-            "build-box defaults to newer rust 1.93.0; upgrade here: rustup toolchain install \
+            "build-box defaults to newer rust 1.93.0. Upgrade here: rustup toolchain install \
              1.93.0 && rustup default 1.93.0"
                 .into(),
         );
@@ -4718,7 +4726,7 @@ mod tests {
         assert_eq!(
             i,
             [Refuse(format!(
-                "build-box defaults to {stable}, whose version setup can't read: if it is older \
+                "build-box defaults to {stable}, whose version setup cannot read: if it is older \
                  than 1.92.0, run rustup default 1.92.0 on build-box"
             ))]
         );
@@ -4739,7 +4747,7 @@ mod tests {
                 assert_eq!(
                     i,
                     [Refuse(format!(
-                        "build-box defaults to newer rust {release} ({tc}); setup never downgrades \
+                        "build-box defaults to newer rust {release} ({tc}). Setup never downgrades \
                          it: move this machine to it, or run rustup default 1.92.0 on build-box"
                     ))],
                     "{release}"
@@ -4762,7 +4770,7 @@ mod tests {
             // A release that doesn't compare (a pinned nightly wanted): refused.
             let (i, _) = both("nightly-2026-03-01", &pre("1.95.0-nightly"), false);
             assert!(
-                matches!(i.as_slice(), [Ask(..), Refuse(r)] if r.contains("can't compare")),
+                matches!(i.as_slice(), [Ask(..), Refuse(r)] if r.contains("cannot compare")),
                 "{i:?}"
             );
         }
@@ -4830,7 +4838,7 @@ mod tests {
                     "rust-src"
                 ]),
                 "add rust-src to rust 1.92.0 on build-box, as this machine's has (its \
-                 fingerprint can't match without)?"
+                 fingerprint cannot match without)?"
                     .into()
             )]
         );
@@ -4867,7 +4875,7 @@ mod tests {
         ]));
         let extra = Refuse(
             "rust 1.92.0 on build-box has rust-mingw, rustc-dev, which this machine's lacks \
-             (their fingerprints can't match): add them here (rustup component add \
+             (their fingerprints cannot match): add them here (rustup component add \
              --toolchain 1.92.0 rust-mingw rustc-dev) or remove them on build-box (rustup \
              component remove --toolchain 1.92.0 rust-mingw rustc-dev)"
                 .into(),
@@ -4890,7 +4898,7 @@ mod tests {
             act(&f, Mode::Daemon),
             [Refuse(
                 "rust 1.92.0 on build-box has rustc-dev, which this machine's lacks (their \
-                 fingerprints can't match): add it here (rustup component add --toolchain \
+                 fingerprints cannot match): add it here (rustup component add --toolchain \
                  1.92.0 rustc-dev) or remove it on build-box (rustup component remove \
                  --toolchain 1.92.0 rustc-dev)"
                     .into()

@@ -154,7 +154,7 @@ impl FarmView {
                         .map(|r| format!("{} ({})", r.summary.host, code(r)))
                         .collect();
                     return Err(format!(
-                        "{} machines are called {name}: {}; use the code in brackets",
+                        "{} machines are called {name}: {}. Use the code in brackets",
                         many.len(),
                         codes.join(", ")
                     ));
@@ -2200,7 +2200,7 @@ mod tests {
         let peer = |host: &str, l: Option<&LocalOnly>| {
             let mut s = status(host, "connected");
             s.toolchain = match l {
-                Some(l) => format!("local only: this machine's {} can't be installed", l.what),
+                Some(l) => format!("local only: this machine's {} cannot be installed", l.what),
                 None => "ready".into(),
             };
             s.local_only = l.cloned();
@@ -2216,7 +2216,7 @@ mod tests {
         assert_eq!(p[0].code, "local_toolchain");
         assert_eq!(
             p[0].text,
-            "studio builds with Homebrew rust 1.100.1, which other machines can't install"
+            "studio builds with Homebrew rust 1.100.1, which other machines cannot install"
         );
         assert_eq!(
             p[0].fix,

@@ -415,7 +415,7 @@ impl Ctx {
         // Started after our cargo died: nobody waits for this compile, and run later (once
         // admitted) it would only race a rerun of the build in the same target dir.
         if orphaned(ctx.cargo_pid) {
-            eprintln!("mmrc: cargo exited; dropping this compile of {}", ctx.krate);
+            eprintln!("mmrc: cargo exited. Dropping this compile of {}", ctx.krate);
             return 1;
         }
         let cargo = ctx.cargo_pid;
@@ -653,7 +653,7 @@ impl Ctx {
                 let code = run_threaded(&threaded, stream, cache, &self.printed, &env);
                 code.unwrap_or_else(|| {
                     eprintln!(
-                        "mmrc: the compiler crashed on {} with several threads; compiling it with \
+                        "mmrc: the compiler crashed on {} with several threads. Compiling it with \
                          one",
                         self.krate
                     );
@@ -684,7 +684,7 @@ impl Ctx {
         }
         eprintln!(
             "mmrc: macOS refused the compiler of {} a file, which it does for moments when memory \
-             is short; compiling it again",
+             is short. Compiling it again",
             self.krate
         );
         std::thread::sleep(REFUSED_PAUSE);
@@ -718,7 +718,7 @@ impl Ctx {
         if differs {
             eprintln!(
                 "mmrc: {} was compiled twice, with different results, and crates that use it may \
-                 have been compiled against the first; run the build again",
+                 have been compiled against the first. Run the build again",
                 self.krate
             );
             return 1;
@@ -794,7 +794,7 @@ impl Ctx {
     /// under the daemon, which stops only a rustc it was told of.
     fn drop_compile(&self) -> Next {
         eprintln!(
-            "mmrc: cargo exited; dropping this compile of {}",
+            "mmrc: cargo exited. Dropping this compile of {}",
             self.krate
         );
         Next::Exit(1)
@@ -995,10 +995,10 @@ pub(crate) fn take_slot(
         if heard {
             let reason = match waits_for {
                 fallback::WaitsFor::Slot => {
-                    format!("the daemon is unavailable; all {cap} slots busy")
+                    format!("the daemon is unavailable. All {cap} slots are busy")
                 }
                 fallback::WaitsFor::Memory => {
-                    "the daemon is unavailable; memory is short".to_string()
+                    "the daemon is unavailable. Memory is short".to_string()
                 }
             };
             unmanaged_notice(dir, cargo_pid, krate, &reason, cap, waited);

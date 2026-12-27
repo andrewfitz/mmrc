@@ -69,12 +69,12 @@ impl Cause {
                 "lack this build's toolchain",
             ),
             Cause::Refused => (
-                "runs an mmrc this machine can't work with",
-                "run an mmrc this machine can't work with",
+                "runs an mmrc this machine cannot work with",
+                "run an mmrc this machine cannot work with",
             ),
             Cause::CantCross => (
-                "can't take this kind of unit",
-                "can't take this kind of unit",
+                "cannot take this kind of unit",
+                "cannot take this kind of unit",
             ),
             Cause::SendOff => (
                 "gets nothing, as sending work is switched off here",

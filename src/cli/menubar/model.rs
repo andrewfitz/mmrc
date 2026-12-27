@@ -17,7 +17,7 @@ pub use super::chips::{Chips, Palette as ChipPalette};
 use crate::daemon::daily::Counts;
 use crate::farm::book::{FarmView, Link, Row as FarmRow};
 use crate::farm::view::{is_up, lifetime_text, totals};
-use crate::farm::{Action, Problem};
+use crate::farm::{Action, Problem, capital};
 use crate::placement::control::{PlacementControl, Until};
 use crate::placement::live::Report;
 use crate::placement::rule::{Choice, Rule, Scope};
@@ -533,7 +533,7 @@ impl Command {
                 format!("Work from other machines is on again{on}")
             }
             Action::Serve(false) => {
-                format!("No new work from other machines{on}; what runs there finishes")
+                format!("Incoming work paused{on}. Current work finishes")
             }
             Action::Slots { cores: Some(n), .. } => format!("{} from now on{on}", at_once(*n)),
             _ => said.to_string(),
@@ -1021,21 +1021,6 @@ pub fn short(s: &str) -> String {
     cut(s, LINE_CHARS)
 }
 
-/// `s` with its first letter a capital, unless it starts with a command (`mmrc`, `cargo`).
-fn capital(s: &str) -> String {
-    if ["mmrc", "cargo"]
-        .iter()
-        .any(|c| s.split_whitespace().next() == Some(c))
-    {
-        return s.to_string();
-    }
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().chain(c).collect(),
-        None => String::new(),
-    }
-}
-
 /// `s` with its first letter in lower case.
 fn lower_first(s: &str) -> String {
     let mut c = s.chars();
@@ -1246,10 +1231,10 @@ fn footer(version: &str, local: &Local, rare: Vec<Item>) -> Vec<Item> {
         Item::Submenu(Sub::new("More", Some(Mark::More), more)),
         Item::Separator,
         Item::Command(
-            Cmd::new("Quit mmrc Menu", Command::Quit)
+            Cmd::new("Quit Menu", Command::Quit)
                 .mark(Mark::Quit)
                 .key('q')
-                .tip("Builds keep going through mmrc; only this menu closes."),
+                .tip("Builds continue after the menu closes"),
         ),
     ]
 }
@@ -1258,7 +1243,7 @@ fn doctor() -> Cmd {
     Cmd::new("Run mmrc doctor…", Command::mmrc(&["doctor"]))
         .mark(Mark::Doctor)
         .key('d')
-        .tip("Checks everything, with a fix for each problem.")
+        .tip("Shows problems and fixes")
 }
 
 fn notice(local: &Local) -> Option<Item> {
@@ -1270,8 +1255,7 @@ fn notice(local: &Local) -> Option<Item> {
 
 /// `Set Up mmrc…`, which runs `mmrc setup` in Terminal.
 fn set_up() -> Cmd {
-    Cmd::new("Set Up mmrc…", Command::mmrc(&["setup"]))
-        .tip("Runs mmrc setup in Terminal: it shows its plan and asks first.")
+    Cmd::new("Set Up mmrc…", Command::mmrc(&["setup"])).tip("Shows the setup plan")
 }
 
 fn down_content(down: &Down, local: &Local) -> Content {
@@ -1305,7 +1289,7 @@ fn down_content(down: &Down, local: &Local) -> Content {
         Down::NotRunning => Cmd::new("Start mmrc", Command::Restart).mark(Mark::Start),
         _ => Cmd::new("Restart mmrc", Command::Restart)
             .mark(Mark::Restart)
-            .tip("Builds in progress reconnect and carry on."),
+            .tip("Running builds reconnect"),
     };
     items.push(Item::Command(start.key('r')));
     items.push(Item::Command(doctor()));
@@ -1352,23 +1336,22 @@ fn fix(code: &str, r: Option<&FarmRow>, st: &Status) -> Option<Cmd> {
                 format!("Pause Work from Other Machines{on}"),
                 Action::Serve(false),
             )
-            .tip("What runs there finishes; no more comes."),
+            .tip("Running work finishes"),
         ),
         crate::buildtools::MISSING if reach => {
             let action = crate::buildtools::answer(r)?;
             Some(act(format!("{}{on}", capital(&action.describe())), action))
         }
         "config" if me => Some(open_config()),
-        "wrapper_drift" if me => Some(
-            Cmd::new("Run mmrc setup…", Command::mmrc(&["setup"]))
-                .tip("Runs mmrc setup in Terminal: it shows its plan and asks first."),
-        ),
+        "wrapper_drift" if me => {
+            Some(Cmd::new("Run mmrc setup…", Command::mmrc(&["setup"])).tip("Shows the setup plan"))
+        }
         "cross_drive" if me => Some(
             Cmd::new(
                 "Build on the Storage Drive…",
                 Command::mmrc(&["setup", "--build-dir"]),
             )
-            .tip("Runs mmrc setup --build-dir in Terminal: it shows its plan and asks first."),
+            .tip("Moves cargo's build files"),
         ),
         _ => None,
     }
@@ -1384,7 +1367,7 @@ fn headline(f: &Found) -> String {
         "cross_drive" => "Target dir on another drive".to_string(),
         "storage_missing" => "Storage folder missing".to_string(),
         "storage_hung" => "Storage drive hangs".to_string(),
-        "unreachable" => "Can't be reached".to_string(),
+        "unreachable" => "Cannot be reached".to_string(),
         "toolchain" | "local_toolchain" => "Toolchain problem".to_string(),
         "fallbacks" => "Compiles ran without mmrc".to_string(),
         "outside_mmrc" => "Compiles ran outside mmrc".to_string(),
@@ -1392,8 +1375,8 @@ fn headline(f: &Found) -> String {
             let what = f.problem.text.split(':').next().unwrap_or_default();
             capital(&clip(&clean(what), TITLE_CHARS - 12))
         }
-        "farm_port" => "Farm port can't be opened".to_string(),
-        "farm_unreadable" => "Farm can't be read".to_string(),
+        "farm_port" => "Farm port cannot be opened".to_string(),
+        "farm_unreadable" => "Farm cannot be read".to_string(),
         "farm_copied" => "Copied from another machine".to_string(),
         _ => {
             let first = f.problem.text.split([';', ':', '(']).next().unwrap_or("");
@@ -1499,7 +1482,7 @@ fn problem_fix(f: &Found, st: &Status) -> Cmd {
                 format!("Details from {}…", named(&r.name)),
                 Command::mmrc(&["farm", "doctor", &r.name]),
             )
-            .tip("Runs mmrc doctor on that machine and prints what it says in Terminal."),
+            .tip("Shows its doctor report"),
             None => Cmd::new("Details in mmrc doctor…", Command::mmrc(&["doctor"])),
         })
         .under()
@@ -1534,7 +1517,7 @@ fn note_menu(n: &FarmNote, joins: usize) -> Sub {
                 private,
             };
             (
-                "mmrc machines on a new network".to_string(),
+                "New Network".to_string(),
                 format!(
                     "{} on this network. Is it private?",
                     count(*machines, "mmrc machine")
@@ -1542,28 +1525,25 @@ fn note_menu(n: &FarmNote, joins: usize) -> Sub {
                 Some("On a private network, new machines join without a code."),
                 vec![
                     Cmd::new("Mark Network Private", mark(true))
-                        .tip("Machines set up on this network may join this farm without a code."),
+                        .tip("Private-network machines may join without a code"),
                     Cmd::new("Not Private", mark(false))
-                        .tip("Joining from this network still takes a code."),
+                        .tip("Joining from this network needs a code"),
                 ],
             )
         }
-        FarmNote::OtherFarm { machines } => (
-            format!(
-                "{} of another farm nearby",
-                count(*machines, "mmrc machine")
-            ),
+        FarmNote::OtherFarm { .. } => (
+            "Other Farm Nearby".to_string(),
             "Join their farm to share compiles and the cache.".to_string(),
             None,
             vec![
                 Cmd::new("Join That Farm…", Command::mmrc(&["farm", "join"]))
-                    .tip("Runs mmrc farm join in Terminal: it names the farm and asks first."),
+                    .tip("Opens the farm join command"),
             ],
         ),
         FarmNote::PrivateJoin { member, label, .. } => {
             let who = clean(label.strip_suffix(&format!(" ({member})")).unwrap_or(label));
             let who = named(&who);
-            let title = format!("{who} joined the farm");
+            let title = format!("{who} Joined");
             let accept = if joins > 1 {
                 format!("Accept All {joins} Machines")
             } else {
@@ -1573,18 +1553,17 @@ fn note_menu(n: &FarmNote, joins: usize) -> Sub {
                 if title.chars().count() <= TITLE_CHARS {
                     title
                 } else {
-                    "A machine joined the farm".into()
+                    "New Machine".into()
                 },
                 "It joined on a private network, without a code.".to_string(),
                 Some("Accept it, or remove it from the farm."),
                 vec![
-                    Cmd::new(accept, Command::Ack)
-                        .tip("Accepts every machine that joined on a private network."),
+                    Cmd::new(accept, Command::Ack).tip("Accepts private-network machines"),
                     Cmd::new(
                         format!("Remove {who}…"),
                         Command::mmrc(&["farm", "remove", member]),
                     )
-                    .tip("Runs mmrc farm remove in Terminal: it asks first."),
+                    .tip("Opens the removal command"),
                 ],
             )
         }
@@ -1598,9 +1577,7 @@ fn note_menu(n: &FarmNote, joins: usize) -> Sub {
         Item::Separator,
     ];
     items.extend(cmds.into_iter().map(Item::Command));
-    let mut sub = Sub::new(title, Some(Mark::Info), items);
-    sub.tooltip = Some(text);
-    sub
+    Sub::new(title, Some(Mark::Info), items)
 }
 
 /// What is only worth knowing ([`crate::farm::Problem::is_notice`]), as a note.
@@ -1626,11 +1603,10 @@ fn notice_menu(f: &Found, st: &Status) -> Sub {
             without: true,
         };
         let machine = r.name.clone();
-        let no = Cmd::new("Don't Offer Again", Command::Act { machine, action })
-            .tip("That machine goes without: commands that need it stay here.");
+        let no = Cmd::new("Do Not Offer Again", Command::Act { machine, action })
+            .tip("Commands that need it stay here");
         sub.items.push(Item::Command(no));
     }
-    sub.tooltip = Some(text);
     sub
 }
 
@@ -1859,7 +1835,7 @@ fn manage(r: &FarmRow, id: &str, st: &Status, report: &Report, my_version: &str)
     };
     if !is_me && !(r.link == Link::Peer && r.manageable) {
         return vec![Item::Info(format!(
-            "{} can't be managed from here",
+            "{} cannot be managed from here",
             named(&r.name)
         ))];
     }
@@ -1867,7 +1843,7 @@ fn manage(r: &FarmRow, id: &str, st: &Status, report: &Report, my_version: &str)
         return vec![Item::Command(
             Cmd::new("Why It Is Offline…", Command::mmrc(&["doctor"]))
                 .mark(Mark::Doctor)
-                .tip("Runs mmrc doctor in Terminal, which looks at the way to each machine."),
+                .tip("Shows why it is offline"),
         )];
     }
     let mut items = Vec::new();
@@ -1875,25 +1851,21 @@ fn manage(r: &FarmRow, id: &str, st: &Status, report: &Report, my_version: &str)
         items.push(Item::Command(if is_me {
             serve_command(r, report)
         } else if s.serve.on {
-            act(PAUSE, Mark::Pause, Action::Serve(false))
-                .tip("What runs there for others finishes; no more comes. Its own builds go on.")
+            act(PAUSE, Mark::Pause, Action::Serve(false)).tip("Running work finishes")
         } else {
-            act(RESUME, Mark::Resume, Action::Serve(true))
-                .tip("Other machines may send their compiles there again.")
+            act(RESUME, Mark::Resume, Action::Serve(true)).tip("Other machines can send work there")
         }));
     }
     items.extend(slots_menu(r, id, st).map(Item::Submenu));
     items.push(Item::Command(
-        act("Clean Up Cache", Mark::Clean, Action::Tidy)
-            .tip("Removes what no build needs any more. Builds go on."),
+        act("Clean Up Cache", Mark::Clean, Action::Tidy).tip("Removes unused cache entries"),
     ));
     items.push(Item::Command(if is_me {
         Cmd::new("Restart mmrc", Command::Restart)
             .mark(Mark::Restart)
-            .tip("Builds in progress reconnect and carry on.")
+            .tip("Running builds reconnect")
     } else {
-        act("Restart mmrc", Mark::Restart, Action::Restart)
-            .tip("Builds in progress there reconnect and carry on.")
+        act("Restart mmrc", Mark::Restart, Action::Restart).tip("Running builds reconnect")
     }));
     let older =
         !s.version.is_empty() && crate::farm::upgrade::compare(&s.version, my_version).is_lt();
@@ -1917,21 +1889,13 @@ fn serve_command(r: &FarmRow, report: &Report) -> Cmd {
         let (m, h) = picks_of(&v.rule);
         return Cmd::new(RESUME, set(Scope::Machine, m, h, until_of(&v.rule), true))
             .mark(Mark::Resume)
-            .tip("Other machines may send their compiles here again; the rule stays.");
+            .tip("Other machines can send work here");
     }
     let on = r.summary.serve.on;
     let (title, mark, tip) = if on {
-        (
-            PAUSE,
-            Mark::Pause,
-            "Other machines' compiles stop coming here; this machine's still go out.",
-        )
+        (PAUSE, Mark::Pause, "Stops incoming compiles")
     } else {
-        (
-            RESUME,
-            Mark::Resume,
-            "Other machines may send their compiles here again.",
-        )
+        (RESUME, Mark::Resume, "Allows incoming work again")
     };
     Cmd::new(
         title,
@@ -1995,7 +1959,7 @@ fn slots_menu(r: &FarmRow, id: &str, st: &Status) -> Option<Sub> {
         .collect();
     let mut sub = Sub::new("Compiles at Once", Some(Mark::Slots), items);
     sub.detail = Some(now.to_string());
-    sub.tooltip = Some("Fewer leave more of the machine for other work.".into());
+    sub.tooltip = Some("Fewer leave more room for other work".into());
     Some(sub)
 }
 
@@ -2060,8 +2024,8 @@ fn compiling(st: &Status, machines: &[Sub], rows: &[FarmRow]) -> String {
         (true, 0) => "Compiling for other machines".into(),
         (true, n) => format!("Compiling for {}", count(n, "other machine")),
         (false, 0) => "No builds here now".into(),
-        (false, 1) => "No builds here; another machine builds".into(),
-        (false, n) => format!("No builds here; {n} other machines build"),
+        (false, 1) => "No builds here. Another machine builds".into(),
+        (false, n) => format!("No builds here. {n} other machines build"),
     }
 }
 
@@ -2258,7 +2222,7 @@ fn build(b: &BuildStatus, name: &str, st: &Status, local: &Local) -> Sub {
             }]),
         )
         .mark(Mark::First)
-        .tip("Its compiles take three of every four cores that free up here, until you stop it."),
+        .tip("Gets three of four free cores"),
     ));
     if !report.members.is_empty() {
         items.push(Item::Submenu(folder_menu("Compile On", &b.dir, report)));
@@ -2494,7 +2458,7 @@ fn gains(s: &Snapshot, st: &Status, me: Option<&FarmRow>, farm: bool) -> Vec<Ite
             },
         )
         .mark(Mark::Clean)
-        .tip("Removes what no build needs any more. mmrc also does this by itself every day."),
+        .tip("Also runs during the daily tidy"),
     ));
 
     vec![
@@ -2644,21 +2608,14 @@ fn compile_on(report: &Report, rows: &[FarmRow], local: &Local) -> Sub {
                 }]),
             )
             .checked(automatic)
-            .tip(format!(
-                "Each unit goes wherever it finishes soonest, {} first.",
-                lower_first(mac)
-            )),
+            .tip("Uses the fastest available machine first"),
         ),
         Item::Submenu(preset(
             &format!("Keep {mac} Free"),
             &all,
             false,
             keep_free,
-            &format!(
-                "Every other machine compiles; nothing compiles on {} and it takes no work \
-                 from others.",
-                lower_first(mac)
-            ),
+            "Uses other machines and keeps this machine free",
         )),
         Item::Submenu(preset(
             &format!("Only {mac}"),
@@ -2731,14 +2688,14 @@ fn compile_on(report: &Report, rows: &[FarmRow], local: &Local) -> Sub {
             .label(format!("{name}, {state}"))
             .enabled(enabled);
         if !enabled {
-            c = c.tip("Compiles need at least one machine.");
+            c = c.tip("Keep at least one machine selected");
         }
         items.push(Item::Command(c));
     }
     let (command, enabled) = last(choose(ticked.clone(), !here_ticked));
     let mut c = Cmd::new(mac, command).checked(here_ticked).enabled(enabled);
     if !enabled {
-        c = c.tip("Compiles need at least one machine.");
+        c = c.tip("Keep at least one machine selected");
     }
     items.push(Item::Command(c));
     items.push(Item::Separator);
@@ -2782,10 +2739,7 @@ fn compile_on(report: &Report, rows: &[FarmRow], local: &Local) -> Sub {
     }
     let mut sub = Sub::new("Compile On", Some(Mark::Place), items);
     sub.detail = Some(in_force(report).unwrap_or_else(|| "automatic".into()));
-    sub.tooltip = Some(format!(
-        "Choose which machines compile {}'s builds.",
-        lower_first(mac)
-    ));
+    sub.tooltip = Some("Select machines for this build".into());
     sub
 }
 
@@ -2944,7 +2898,7 @@ fn waiting_items(report: &Report) -> Vec<Item> {
             )
             .key('\r')
             .under()
-            .tip("Just this once; the rule stays."),
+            .tip("Applies to one compile"),
         ),
         Item::Command(
             Cmd::new(
@@ -3172,10 +3126,7 @@ fn up(s: &Snapshot, st: &Status, local: &Local) -> Content {
                 }]),
             )
             .mark(Mark::First)
-            .tip(format!(
-                "Builds in {} take three of every four cores that free up here now.",
-                folder(&f.dir, local.home.as_deref())
-            )),
+            .tip("Gives this build three of four free cores"),
         ));
     }
     if farm
@@ -3188,14 +3139,14 @@ fn up(s: &Snapshot, st: &Status, local: &Local) -> Content {
         Cmd::new("Open mmrc top…", Command::mmrc(&["top"]))
             .mark(Mark::Top)
             .key('t')
-            .tip("Every machine and every job, live, in Terminal."),
+            .tip("Shows every machine and job"),
     ));
     let rare = vec![
         Item::Command(doctor()),
         Item::Command(
             Cmd::new("Add a Machine…", Command::mmrc(&["farm", "invite"]))
                 .mark(Mark::Add)
-                .tip("Runs mmrc farm invite in Terminal: it prints a code to join with."),
+                .tip("Opens a terminal with an invite code"),
         ),
         Item::Command(
             Cmd::new(
@@ -3208,7 +3159,7 @@ fn up(s: &Snapshot, st: &Status, local: &Local) -> Content {
             Cmd::new("Restart mmrc", Command::Restart)
                 .mark(Mark::Restart)
                 .key('r')
-                .tip("Builds in progress reconnect and carry on."),
+                .tip("Running builds reconnect"),
         ),
         Item::Separator,
     ];
@@ -3232,7 +3183,7 @@ fn up(s: &Snapshot, st: &Status, local: &Local) -> Content {
     let farm_busy = rows.iter().any(|r| r.link != Link::Me && busy(r));
     let mut tooltip = format!("mmrc: {}, {}", health.word(), lower_first(&title));
     if let Some(r) = &rule {
-        tooltip.push_str(&format!("; compiling on {r}"));
+        tooltip.push_str(&format!(", compiling on {r}"));
     }
     Content {
         glyph: Glyph::Up {
@@ -3258,7 +3209,7 @@ fn upgrade_command(machines: &[String], to: &str) -> Cmd {
         },
     )
     .mark(Mark::Upgrade)
-    .tip("Asks first. Builds running there reconnect and carry on.")
+    .tip("Running builds reconnect")
 }
 
 /// The updates: one command that does it; for machines this one can't upgrade, who they are
@@ -3291,10 +3242,7 @@ fn upgrade_items(
                 },
             )
             .mark(Mark::Upgrade)
-            .tip(format!(
-                "It runs mmrc {my_version}, and another machine a newer one. Runs cargo install \
-                 --locked mmrc in Terminal; the daemon restarts on it."
-            )),
+            .tip("Runs cargo install --locked mmrc, then restarts mmrc"),
         ));
         return items;
     }
@@ -3558,7 +3506,7 @@ mod tests {
                 "Disk used  ▮▪▪▪▯▯▯▯  203 GiB",
                 "Open mmrc top…",
                 "More",
-                "Quit mmrc Menu",
+                "Quit Menu",
             ]
         );
         assert!(!text(&c).contains("ther machine"), "{}", text(&c));
@@ -3591,7 +3539,7 @@ mod tests {
             "problem",
             Health::Problems(1),
             "Idle",
-            "No builds here; another machine builds",
+            "No builds here. Another machine builds",
         );
         is(
             "many",
@@ -3919,7 +3867,7 @@ mod tests {
         let far = changed("five", |_, v| v.rows[1].manageable = false);
         let items = text_of(&sub(&far, "node-s").items);
         assert!(
-            items.ends_with("info: node-s can't be managed from here"),
+            items.ends_with("info: node-s cannot be managed from here"),
             "{items}"
         );
     }
@@ -4084,7 +4032,7 @@ mod tests {
              below 2 GiB.\n\
              \x20 Details in mmrc doctor…"
         );
-        let note = sub(&c, "ci-11 joined the farm");
+        let note = sub(&c, "ci-11 Joined");
         assert_eq!(note.mark, Some(Mark::Info));
         assert_eq!(cmd_of(&note.items, "Accept ci-11").command, Command::Ack);
         assert_eq!(
@@ -4182,7 +4130,7 @@ mod tests {
             does(&s),
             [
                 ("Install ffmpeg on node-s".to_string(), tools(false)),
-                ("Don't Offer Again".into(), tools(true)),
+                ("Do Not Offer Again".into(), tools(true)),
             ]
         );
         let s = note("install Homebrew on node-s (https://brew.sh), and mmrc can add ffmpeg");
@@ -4256,17 +4204,17 @@ mod tests {
         let c = changed("solo", |st, v| {
             st.farm_problems = vec![demo::problem(
                 "farm_port",
-                "the farm port can't be opened (address in use): no other machine can reach \
+                "the farm port cannot be opened (address in use): no other machine can reach \
                  this one",
                 "set farm_port to a free port",
             )];
             v.rows[0].summary.problems.extend(st.farm_problems.clone());
         });
         let shown = text(&c);
-        assert_eq!(shown.matches("Farm port can't be opened").count(), 1);
+        assert_eq!(shown.matches("Farm port cannot be opened").count(), 1);
         assert!(
             shown.contains(
-                "Warn: Farm port can't be opened / No other machine can reach this one. Set \
+                "Warn: Farm port cannot be opened / No other machine can reach this one. Set \
                  farm_port in the config file to a free port.\n  Open the Config File\n"
             ),
             "{shown}"
@@ -4285,13 +4233,13 @@ mod tests {
         let all = text_of(&notes);
         assert_eq!(
             all,
-            "Info: mmrc machines on a new network >\n\
+            "Info: New Network >\n\
              \x20 Info: 2 mmrc machines on this network. Is it private? / On a private network, \
              new machines join without a code.\n\
              \x20 ---\n\
              \x20 Mark Network Private\n\
              \x20 Not Private\n\
-             Info: 2 mmrc machines of another farm nearby >\n\
+             Info: Other Farm Nearby >\n\
              \x20 Info: Join their farm to share compiles and the cache. / -\n\
              \x20 ---\n\
              \x20 Join That Farm…"
@@ -4319,7 +4267,7 @@ mod tests {
             };
             st.farm_notes = vec![join("a-very-long-machine-name-from-the-lab"), join("ci-12")];
         });
-        let long = "A machine joined the farm";
+        let long = "a-very-long-machine-name-from-the-lab Joined";
         assert_eq!(
             cmd_in(&c, long, "Accept All 2 Machines").command,
             Command::Ack
@@ -4328,7 +4276,7 @@ mod tests {
             cmd_in(&c, long, "Remove a-very-long-machine-name-from-the-lab…").command,
             Command::mmrc(&["farm", "remove", "ab12cd"])
         );
-        sub(&c, "ci-12 joined the farm");
+        sub(&c, "ci-12 Joined");
     }
 
     /// A name from another machine can't break the menu: control characters and those that
@@ -4399,7 +4347,7 @@ mod tests {
         assert_eq!(badge(&c), Some(Badge::Rule));
         assert!(
             c.tooltip
-                .ends_with(&format!("; compiling on node-s only until {until}")),
+                .ends_with(&format!(", compiling on node-s only until {until}")),
             "{}",
             c.tooltip
         );
@@ -4627,7 +4575,7 @@ mod tests {
         );
         assert_eq!(
             c.done("not serving"),
-            "No new work from other machines on node-s; what runs there finishes"
+            "Incoming work paused on node-s. Current work finishes"
         );
         let slots = Action::Slots {
             cores: Some(9),

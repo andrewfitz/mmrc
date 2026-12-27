@@ -572,7 +572,7 @@ pub struct KeyUnavailable;
 
 impl std::fmt::Display for KeyUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the cache key is unavailable: encrypted files can't be written or read")
+        f.write_str("the cache key is unavailable: encrypted files cannot be written or read")
     }
 }
 
@@ -7591,7 +7591,7 @@ mod tests {
         assert_ne!(
             ino(&at("loaded-clone")),
             ino(&blob),
-            "no link where links aren't ok"
+            "no link where links are not ok"
         );
         without_clones(|| {
             s.view_blob(&d, &at("link"), false, true, false, &|| {})

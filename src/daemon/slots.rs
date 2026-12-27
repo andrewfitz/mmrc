@@ -5576,7 +5576,7 @@ mod tests {
         adm.rustc_stalled(me, true);
         assert!(
             admitted(&t),
-            "the stalled leader doesn't count: 1 moving < 2"
+            "the stalled leader does not count: 1 moving < 2"
         );
         let third = t.wait(&|| false).unwrap();
         adm.rustc_stalled(me, false);
@@ -5952,7 +5952,7 @@ mod tests {
         drop((a, b));
         assert_eq!(adm.summary().local_in_use, 0);
         assert_eq!(js.available(), 2, "every token is back");
-        assert_eq!(lv.watched(), 0, "released slots aren't watched");
+        assert_eq!(lv.watched(), 0, "released slots are not watched");
         for k in &mut kids {
             k.kill().unwrap();
             k.wait().unwrap();
@@ -5992,7 +5992,7 @@ mod tests {
         assert_eq!(
             adm.summary().local_in_use,
             0,
-            "a borrowed slot isn't counted"
+            "a borrowed slot is not counted"
         );
         // SAFETY: our own child.
         assert_eq!(unsafe { libc::kill(pids[0], libc::SIGSTOP) }, 0);

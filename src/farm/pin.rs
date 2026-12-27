@@ -98,7 +98,7 @@ impl Pin {
         };
         let hash = Some(hash.unwrap_or_else(|| {
             tracing::warn!(
-                "{} can't be read: nothing is served to other machines until the PIN is set \
+                "{} cannot be read: nothing is served to other machines until the PIN is set \
                  again (mmrc farm pin set) or switched off",
                 file.display()
             );
@@ -473,7 +473,7 @@ mod tests {
         std::fs::create_dir(td.path().join(PIN_FILE)).unwrap();
         assert!(
             Pin::open(td.path()).on(),
-            "a PIN file that can't be read still gates"
+            "a PIN file that cannot be read still gates"
         );
     }
 

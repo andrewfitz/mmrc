@@ -204,7 +204,7 @@ fn rustc_check(
                     format!(
                         "mmrc's rustc link ({v} from {from}), but rustc here is not rustup's: \
                          cargo does not see it change behind the link, and mixes builds of two \
-                         versions (E0514; `cargo clean` helps); run `mmrc setup`, which takes \
+                         versions (E0514, which `cargo clean` ends). Run `mmrc setup`, which takes \
                          the link out if your login shell runs this rustc"
                     ),
                 )
@@ -220,7 +220,7 @@ fn rustc_check(
                 (
                     Level::Fail,
                     format!(
-                        "{v} (from {from}) does not run mmrc: cargo can't run rustc; run \
+                        "{v} (from {from}) does not run mmrc. Cargo cannot run rustc. Run \
                          `mmrc setup`"
                     ),
                 )
@@ -230,7 +230,7 @@ fn rustc_check(
             Level::Warn,
             format!(
                 "{v:?} from {from} is in the place of mmrc's rustc link: a cargo with an empty \
-                 RUSTC_WRAPPER compiles outside mmrc; unset it ({OFF})"
+                 RUSTC_WRAPPER compiles outside mmrc. Unset it ({OFF})"
             ),
         ),
         Some((v, from)) => (
@@ -245,7 +245,7 @@ fn rustc_check(
         ),
         None => (
             Level::Warn,
-            "not set: a cargo with an empty RUSTC_WRAPPER compiles outside mmrc; run `mmrc \
+            "not set. A cargo with an empty RUSTC_WRAPPER compiles outside mmrc. Run `mmrc \
              setup` (it names mmrc's rustc link as build.rustc)"
                 .into(),
         ),
@@ -280,9 +280,9 @@ fn shim_check(
     setup_fixes: bool,
 ) -> (Level, String) {
     const GUI: &str = if cfg!(windows) {
-        "terminals and apps started before setup keep their PATH"
+        "Terminals and apps started before setup keep their PATH"
     } else {
-        "apps started from the GUI don't read login profiles"
+        "Apps started from the GUI do not read login profiles"
     };
     let on_path = crate::activation::cargo_on_path(path, bin);
     if let Some(r) = real {
@@ -307,7 +307,7 @@ fn shim_check(
                 Level::Warn,
                 format!(
                     "this runs under mmrc's cargo shim (MMRC_REAL_CARGO = {}), so plain \
-                     cargo here is the real one; run `mmrc doctor` from a new {} to check \
+                     cargo here is the real one. Run `mmrc doctor` from a new {} to check \
                      the shim",
                     r.display(),
                     if cfg!(windows) {
@@ -323,7 +323,7 @@ fn shim_check(
         Some((c, true)) => (
             Level::Ok,
             format!(
-                "plain cargo runs through mmrc's shim ({}); {GUI}",
+                "plain cargo runs through mmrc's shim ({}). {GUI}",
                 c.display()
             ),
         ),
@@ -344,7 +344,7 @@ fn shim_check(
             } else if setup_fixes {
                 format!(
                     "run `mmrc setup`: it links the shim and puts {} first on PATH in your \
-                     login profile; {GUI}",
+                     login profile. {GUI}",
                     bin.display()
                 )
             } else {
@@ -389,14 +389,14 @@ fn invocation_check(inv: &crate::cargo_config::Invocation) -> (Level, String) {
             runner: Some(src), ..
         } => (
             Level::Warn,
-            format!("this project sets its own runner ({src}); its tests run unadmitted"),
+            format!("this project sets its own runner ({src}). Its tests run unadmitted"),
         ),
         Invocation::Admit {
             rustdoc: Some(src), ..
         } => (
             Level::Ok,
             format!(
-                "test binaries admitted (mmrc adds the runner per invocation); rustdoc is \
+                "test binaries admitted (mmrc adds the runner per invocation). Rustdoc is \
                  set by {src}, so cargo doc runs unadmitted"
             ),
         ),
@@ -518,7 +518,7 @@ fn metadata_error(stderr: &str) -> String {
         .collect();
     match lines.as_slice() {
         [] => "cargo metadata failed: run it here to see why".into(),
-        l => format!("cargo metadata: {}", l.join("; ")),
+        l => format!("cargo metadata: {}", l.join(", ")),
     }
 }
 
@@ -597,14 +597,14 @@ fn daemon_check_status(socket: &Path) -> ((Level, String), Option<crate::protoco
             None if !super::no_daemon(e) => (
                 Level::Warn,
                 format!(
-                    "{}; if it stays so: `mmrc stop`, or end its process",
+                    "{}. If it stays so, use `mmrc stop` or end its process",
                     super::status::not_running(socket, e)
                 ),
             ),
             None => (
                 Level::Warn,
                 format!(
-                    "not reachable on {} ({e}); builds still work (plain rustc, at most one \
+                    "not reachable on {} ({e}). Builds still work (plain rustc, at most one \
                      per core machine-wide) and the wrapper asks launchd, systemd or Task \
                      Scheduler for a daemon unless MMRC_AUTOSTART=0",
                     socket.display()
@@ -649,13 +649,13 @@ fn storage_check(st: &crate::protocol::StorageStatus) -> (Level, String) {
         );
     }
     if let Some(low) = &st.drive_low {
-        return (Level::Warn, format!("{low}; {}", crate::daemon::room::FIX));
+        return (Level::Warn, format!("{low}. {}", crate::daemon::room::FIX));
     }
     if !st.tidy {
         return (
             Level::Warn,
             "tidy = false: target dirs of removed worktrees and superseded outputs are cleaned \
-             up only under disk pressure; remove `tidy = false` from the config"
+             up only under disk pressure. Remove `tidy = false` from the config"
                 .to_string(),
         );
     }
@@ -669,7 +669,7 @@ fn storage_check(st: &crate::protocol::StorageStatus) -> (Level, String) {
         return (
             Level::Warn,
             format!(
-                "the storage folder stays over its budget: {}; what is left is in use (built \
+                "the storage folder stays over its budget: {}. What is left is in use (built \
                  lately); free disk space, or build fewer workspaces at once{raise}",
                 u.line()
             ),
@@ -679,7 +679,7 @@ fn storage_check(st: &crate::protocol::StorageStatus) -> (Level, String) {
         return (
             Level::Warn,
             format!(
-                "free space stayed short after {} tidy passes in a row: tidying can't keep up; \
+                "free space stayed short after {} tidy passes in a row. Tidying cannot keep up. \
                  free disk space, or set a smaller cache_size_gb",
                 st.short_passes
             ),
@@ -688,7 +688,7 @@ fn storage_check(st: &crate::protocol::StorageStatus) -> (Level, String) {
     let mut line = super::status::storage_line(st);
     if let Some(u) = &st.usage {
         line.push_str(&format!(
-            "; folder budget {} GiB ({})",
+            ", folder budget {} GiB ({})",
             u.budget >> 30,
             u.sizing()
         ));
@@ -723,42 +723,42 @@ fn passthrough_fix(reason: PassthroughReason, flag: Option<&str>) -> String {
     match reason {
         R::Incremental => {
             "cargo's dev profile is incremental for these workspace units, so mmrc runs them \
-                          uncached and never sends them to a peer; to keep fast edits \
+                          uncached and never sends them to a peer. To keep fast edits \
                           and the cache, set `[profile.dev] incremental = false` (or \
                           `CARGO_INCREMENTAL=0`) and run `mmrc incremental cache-first`: \
                           mmrc then uses a cached unit when there is one and compiles \
-                          incrementally when there isn't"
+                          incrementally when there is not"
                 .into()
         }
         R::UnknownFlag => format!(
-            "rustc passed a flag mmrc doesn't know ({}); update mmrc",
+            "rustc passed a flag mmrc does not know ({}). Update mmrc",
             flag.unwrap_or("not seen since the daemon started")
         ),
         R::LocalOnly => "these crates are in the config's `local_only`, which mmrc never \
-                         caches; take them out if that isn't intended"
+                         caches. Take them out if that is not intended"
             .into(),
         R::PackedDebuginfo => "packed split debuginfo (`-C split-debuginfo=packed`, or rustc's \
                                default on Apple targets when `-g` comes from RUSTFLAGS) writes \
-                               a .dSYM or .dwp mmrc doesn't store; to cache these, turn \
+                               a .dSYM or .dwp mmrc does not store. To cache these, turn \
                                debuginfo on with the profile's `debug` and \
                                `split-debuginfo = \"unpacked\"`, or add \
                                `-C split-debuginfo=unpacked` to RUSTFLAGS"
             .into(),
         R::SideFiles => "an option such as `-C save-temps`, `-Z self-profile` or a linker's \
-                         `-Map` writes files mmrc doesn't store; take it out of RUSTFLAGS when you are done \
+                         `-Map` writes files mmrc does not store. Take it out of RUSTFLAGS when you are done \
                          with it"
             .into(),
         R::WorkspaceWrapper => "a RUSTC_WORKSPACE_WRAPPER other than clippy-driver runs these, \
-                                and mmrc can't know what it does"
+                                and mmrc cannot know what it does"
             .into(),
-        R::NoDepInfo => "these compiles emit no dep-info, so mmrc can't key their inputs; \
+        R::NoDepInfo => "these compiles emit no dep-info, so mmrc cannot key their inputs. \
                           nothing to do"
             .into(),
-        R::Unparseable => "mmrc couldn't work out these command lines or their outputs; \
+        R::Unparseable => "mmrc could not work out these command lines or their outputs. \
                           update mmrc"
             .into(),
-        R::Stdout => "output to stdout (`-o -`, `--print`) is never cached; nothing to do".into(),
-        R::Disabled => "MMRC_DISABLE=1 is set for these compiles; unset it to cache them".into(),
+        R::Stdout => "output to stdout (`-o -`, `--print`) is never cached. Nothing to do".into(),
+        R::Disabled => "MMRC_DISABLE=1 is set for these compiles. Unset it to cache them".into(),
         R::StorageMissing => "the storage folder (`storage` in the config) was missing, or its \
                               drive did not answer (mmrc status says so while it lasts): plug \
                               the drive back in, or run mmrc setup (it finishes a move, or \
@@ -805,13 +805,13 @@ fn incremental_line(dir: &Path, cwd: &Path, cfg: &Config, stats: Option<&StatsSn
         && st.cache_first_hits + st.cache_first_misses > 0
     {
         s.push_str(&format!(
-            "; since the daemon started, {} workspace units came from the cache and {} \
+            ". Since the daemon started, {} workspace units came from the cache and {} \
              compiled incrementally",
             st.cache_first_hits, st.cache_first_misses
         ));
     }
     if mode == Mode::Off {
-        s.push_str("; `mmrc incremental cache-first` gives fast edits and keeps the cache");
+        s.push_str(". `mmrc incremental cache-first` gives fast edits and keeps the cache");
     }
     s
 }
@@ -823,7 +823,7 @@ fn dev_line(dir: &Path, cwd: &Path) -> String {
     use crate::dev::{Book, Mode};
     let book = match Book::load(&dir.join(Mode::FILE)) {
         Ok(b) => b,
-        Err(e) => return format!("the choices can't be read ({e}): none is in force"),
+        Err(e) => return format!("the choices cannot be read ({e}): none is in force"),
     };
     let env = std::env::var(Mode::ENV).ok();
     let here = [crate::placement::rule::canonical(cwd, cwd)];
@@ -834,7 +834,7 @@ fn dev_line(dir: &Path, cwd: &Path) -> String {
         mode.explain()
     );
     if mode == Mode::Off {
-        s.push_str("; `mmrc dev fast` makes them compile faster");
+        s.push_str(". `mmrc dev fast` makes them compile faster");
     }
     s
 }
@@ -905,7 +905,7 @@ fn hints(st: &Status, stats: &StatsSnapshot, cfg: &Config) -> Vec<String> {
                 b => format!(" ({} copied this week)", crate::notice::gib(b)),
             };
             out.push(format!(
-                "restores to {m} are plain copies{copied}; for copy-on-write set \
+                "restores to {m} are plain copies{copied}. For copy-on-write, set \
                  `per_volume_stores = true`, keep builds on the store's drive (`mmrc setup \
                  --build-dir`), or add to the config file:\n{}",
                 super::status::store_block(&m).join("\n")
@@ -930,7 +930,7 @@ fn hints(st: &Status, stats: &StatsSnapshot, cfg: &Config) -> Vec<String> {
     for (target, checkouts) in &st.shared_targets {
         let names: Vec<String> = checkouts.iter().map(|c| c.display().to_string()).collect();
         out.push(format!(
-            "{} checkouts build in one target dir, {}: {}; each waits on the others' cargo \
+            "{} checkouts build in one target dir, {}: {}. Each waits on the others' cargo \
              lock and rebuilds what they built: give each its own target dir (unset \
              CARGO_TARGET_DIR or build.target-dir for them), or build through `mmrc cargo`, \
              which gives each checkout a pool of its own",
@@ -959,7 +959,7 @@ fn wrapper_unset_hint(exe: Option<&Path>) -> String {
         || "this binary".to_string(),
         |p| format!("this binary ({})", p.display()),
     );
-    format!("not set; run `mmrc setup`: it names {named} as cargo's build.rustc-wrapper")
+    format!("not set. Run `mmrc setup`. It names {named} as cargo's build.rustc-wrapper")
 }
 
 /// The service is installed (`installed`) but its socket is missing (`socket_exists`).
@@ -1015,7 +1015,7 @@ fn peer_report(p: &PeerStatus, local: Option<&ToolchainOrigin>) -> Vec<(Level, S
     let ours = local.map_or_else(|| "unknown".to_string(), ToString::to_string);
     line(
         Level::Info,
-        format!("toolchains: local {ours}; peer {theirs}"),
+        format!("toolchains: local {ours}, peer {theirs}"),
     );
     match p.linking.as_str() {
         "same" => line(Level::Ok, "linking: same".into()),
@@ -1097,20 +1097,20 @@ fn direct_report(
         line(Level::Ok, format!("up, {}", addrs.join(", ")));
         if h.mtu == Some(1500) {
             let cmd = if macos {
-                format!("run `sudo ifconfig {} mtu 9000`", h.name)
+                format!("Run `sudo ifconfig {} mtu 9000`", h.name)
             } else if cfg!(windows) {
                 format!(
-                    "set Jumbo Packet in the Advanced properties of adapter {} (Device Manager)",
+                    "Set Jumbo Packet in the Advanced properties of adapter {} (Device Manager)",
                     h.name
                 )
             } else {
-                format!("run `sudo ip link set {} mtu 9000`", h.name)
+                format!("Run `sudo ip link set {} mtu 9000`", h.name)
             };
             line(
                 Level::Info,
                 format!(
-                    "MTU 1500: jumbo frames (MTU 9000) on both machines raise throughput; \
-                     mmrc does not change it, {cmd} on each"
+                    "MTU 1500: jumbo frames (MTU 9000) on both machines raise throughput. \
+                     mmrc does not change it. {cmd} on each"
                 ),
             );
         }
@@ -1285,7 +1285,11 @@ pub(super) fn doctor() -> anyhow::Result<i32> {
             r.line(Level::Warn, "wrapper drift", drift_line(d));
         }
         for p in &s.farm_problems {
-            r.line(Level::Fail, "farm", format!("{}; {}", p.text, p.fix));
+            r.line(
+                Level::Fail,
+                "farm",
+                format!("{}. {}", p.text, crate::farm::capital(&p.fix)),
+            );
         }
         let elsewhere = super::status::service_elsewhere(&paths.socket);
         if let Some(note) = super::status::service_note(s.started_by_service, elsewhere) {
@@ -1436,7 +1440,7 @@ pub(super) fn doctor() -> anyhow::Result<i32> {
                         Level::Info,
                         "target dir",
                         format!(
-                            "{} (cargo's; pooled builds go to the pool {}: `[cargo] pool = true`)",
+                            "{} (cargo's). Pooled builds go to the pool {} (`[cargo] pool = true`)",
                             t.display(),
                             pool.display()
                         ),
@@ -1566,12 +1570,12 @@ pub(super) fn doctor() -> anyhow::Result<i32> {
                 _ => Level::Warn,
             };
             let hint = match kind {
-                "sccache" => "; replace it with mmrc (see the README's sccache section)",
-                "unset" if through_link => "; cargo's build.rustc still runs mmrc",
-                "unset" => "; mmrc is not in use",
-                "something else" => "; mmrc is not in use",
+                "sccache" => ". Run `mmrc setup` to replace it with mmrc",
+                "unset" if through_link => ". Cargo's build.rustc still runs mmrc",
+                "unset" => ". mmrc is not in use",
+                "something else" => ". mmrc is not in use",
                 "missing" => {
-                    "; no mmrc is there, so every cargo build here fails: install mmrc again and \
+                    ". No mmrc is there, so every cargo build here fails. Install mmrc again and \
                      run `mmrc setup`, or take the line out"
                 }
                 _ => "",
@@ -1638,7 +1642,7 @@ pub(super) fn doctor() -> anyhow::Result<i32> {
                     Level::Warn,
                     "firewall",
                     format!(
-                        "no rule lets {} in: Windows asks whether to allow it when it listens; \
+                        "no rule lets {} in. Windows asks whether to allow it when it listens. \
                          run `mmrc setup` (it adds rule {})",
                         program.display(),
                         crate::firewall::DAEMON_RULE_NAME
@@ -1650,7 +1654,7 @@ pub(super) fn doctor() -> anyhow::Result<i32> {
                     "firewall",
                     format!(
                         "no rule lets members connect to port {port}: this machine sends its \
-                         compiles, but members can't send it theirs; run `mmrc setup` (it adds \
+                         compiles, but members cannot send it theirs. Run `mmrc setup` (it adds \
                          rule {})",
                         crate::firewall::RULE_NAME
                     ),
@@ -1660,7 +1664,7 @@ pub(super) fn doctor() -> anyhow::Result<i32> {
         Err(e) => r.line(
             Level::Warn,
             "firewall",
-            format!("its rules can't be read: {e}"),
+            format!("its rules cannot be read: {e}"),
         ),
     }
     // Windows: hard links keep the binary they were made to.
@@ -2016,13 +2020,13 @@ mod tests {
         let peer = |host: &str| PeerStatus {
             host: host.into(),
             state: "connected".into(),
-            toolchain: "local only: this machine's Homebrew rust 1.100.1 can't be installed there"
+            toolchain: "local only: this machine's Homebrew rust 1.100.1 cannot be installed there"
                 .into(),
             local_only: Some(brew.clone()),
             ..PeerStatus::default()
         };
         let peers = [peer("a"), peer("b")];
-        let want = "studio builds with Homebrew rust 1.100.1, which other machines can't \
+        let want = "studio builds with Homebrew rust 1.100.1, which other machines cannot \
                     install: run `mmrc setup` on studio to switch it to rustup's 1.100.1";
         assert_eq!(local_only_lines(&peers, None, "studio"), [want]);
         assert_eq!(local_only_lines(&peers, Some(&brew), "studio"), [want]);
@@ -2060,7 +2064,7 @@ mod tests {
         let h = wrapper_unset_hint(Some(Path::new("/opt/rf/bin/mmrc")));
         assert_eq!(
             h,
-            "not set; run `mmrc setup`: it names this binary (/opt/rf/bin/mmrc) as \
+            "not set. Run `mmrc setup`. It names this binary (/opt/rf/bin/mmrc) as \
              cargo's build.rustc-wrapper"
         );
         let h = wrapper_unset_hint(None);
@@ -2277,10 +2281,10 @@ mod tests {
     }
 
     const INCREMENTAL: &str = "cargo's dev profile is incremental for these workspace units, \
-        so mmrc runs them uncached and never sends them to a peer; to keep fast edits and the \
+        so mmrc runs them uncached and never sends them to a peer. To keep fast edits and the \
         cache, set `[profile.dev] incremental = false` (or `CARGO_INCREMENTAL=0`) and run `mmrc \
         incremental cache-first`: mmrc then uses a cached unit when there is one and compiles \
-        incrementally when there isn't";
+        incrementally when there is not";
 
     #[test]
     fn dev_line_says_the_mode_here() {
@@ -2290,7 +2294,7 @@ mod tests {
         let cwd = crate::placement::rule::canonical(d.path(), d.path());
         assert_eq!(
             dev_line(d.path(), &cwd),
-            "off here (the default): development builds are compiled as cargo asks; `mmrc dev \
+            "off here (the default): development builds are compiled as cargo asks. `mmrc dev \
              fast` makes them compile faster"
         );
         let mut b = Book::default();
@@ -2303,7 +2307,7 @@ mod tests {
         );
         std::fs::write(d.path().join(Mode::FILE), r#"{"machine":"faster"}"#).unwrap();
         let line = dev_line(d.path(), &cwd);
-        assert!(line.contains("can't be read"), "{line}");
+        assert!(line.contains("cannot be read"), "{line}");
     }
 
     /// The mode here, where it came from, and the daemon's counts when there are any.
@@ -2383,14 +2387,14 @@ mod tests {
             hints(&flagged, &stats, &cfg),
             [
                 "unknown_flag: 4 of 100 compiles passed through uncached: rustc passed a flag \
-              mmrc doesn't know (--new-flag); update mmrc"
+              mmrc does not know (--new-flag). Update mmrc"
             ]
         );
         assert_eq!(
             hints(&st, &stats, &cfg),
             [
                 "unknown_flag: 4 of 100 compiles passed through uncached: rustc passed a flag \
-              mmrc doesn't know (not seen since the daemon started); update mmrc"
+              mmrc does not know (not seen since the daemon started). Update mmrc"
             ]
         );
 
@@ -2403,8 +2407,8 @@ mod tests {
             hints(&st, &stats, &cfg),
             [
                 "local_only: 7 of 10 compiles passed through uncached: these crates are in \
-                 the config's `local_only`, which mmrc never caches; take them out if that \
-                 isn't intended"
+                 the config's `local_only`, which mmrc never caches. Take them out if that \
+                 is not intended"
                     .to_string(),
                 format!("incremental: 6 of 10 compiles passed through uncached: {INCREMENTAL}"),
             ]
@@ -2416,7 +2420,7 @@ mod tests {
         // Plain copies, unless the config already gives the volume a store.
         let mut plain = status();
         plain.plain_copy_mounts = vec!["/Volumes/Work".into()];
-        let d4 = "restores to /Volumes/Work are plain copies; for copy-on-write set \
+        let d4 = "restores to /Volumes/Work are plain copies. For copy-on-write, set \
                   `per_volume_stores = true`, keep builds on the store's drive (`mmrc setup \
                   --build-dir`), or add to the config file:\n  [[store]]\n  mount = \
                   \"/Volumes/Work\"\n  root = \"/Volumes/Work/.mmrc-store\"";
@@ -2425,7 +2429,7 @@ mod tests {
         plain.storage.copied_week_bytes = 3 << 30;
         assert!(
             hints(&plain, &quiet, &cfg)[0].starts_with(
-                "restores to /Volumes/Work are plain copies (3.0 GiB copied this week);"
+                "restores to /Volumes/Work are plain copies (3.0 GiB copied this week)."
             ),
             "{:?}",
             hints(&plain, &quiet, &cfg)
@@ -2457,7 +2461,7 @@ mod tests {
         assert_eq!(
             hints(&shared, &quiet, &cfg),
             [
-                "2 checkouts build in one target dir, /t: /w/a, /w/b; each waits on the others' \
+                "2 checkouts build in one target dir, /t: /w/a, /w/b. Each waits on the others' \
                  cargo lock and rebuilds what they built: give each its own target dir (unset \
                  CARGO_TARGET_DIR or build.target-dir for them), or build through `mmrc \
                  cargo`, which gives each checkout a pool of its own"
@@ -2505,7 +2509,7 @@ mod tests {
                 "warning: x\nerror: failed to parse manifest at `/p/Cargo.toml`\n\nCaused by:\n  \
                  no targets specified\n"
             ),
-            "cargo metadata: error: failed to parse manifest at `/p/Cargo.toml`; no targets \
+            "cargo metadata: error: failed to parse manifest at `/p/Cargo.toml`, no targets \
              specified"
         );
         assert!(metadata_error("").contains("run it here"));
@@ -2545,7 +2549,7 @@ mod tests {
                  serve slots",
                 "ok    peer build-box.local: toolchain: ready",
                 "      peer build-box.local: toolchains: local rustup \
-                 1.100.1-aarch64-apple-darwin; peer 1.100.1 (rustup \
+                 1.100.1-aarch64-apple-darwin, peer 1.100.1 (rustup \
                  1.100.1-aarch64-apple-darwin)",
                 "warn  peer build-box.local: linking: stays local: Apple clang 17 vs Apple clang 16",
                 "ok    peer build-box.local: takes every compile (the same host)",
@@ -2574,7 +2578,7 @@ mod tests {
                 "warn  peer laptop: refused: the peer does not serve peers (serve_peers = false)",
                 "warn  peer laptop: toolchain: synced, but laptop still lacks toolchain \
                  0123456789ab",
-                "      peer laptop: toolchains: local homebrew rust 1.100.1; peer unknown until \
+                "      peer laptop: toolchains: local homebrew rust 1.100.1, peer unknown until \
                  connected",
                 "      peer laptop: linking: unknown until connected",
                 "      peer laptop: developer dir: unknown until connected",
@@ -2635,7 +2639,7 @@ mod tests {
             [
                 "ok    direct link bridge0: up, fe80::1, 169.254.3.4",
                 "      direct link bridge0: MTU 1500: jumbo frames (MTU 9000) on both machines \
-                 raise throughput; mmrc does not change it, run `sudo ifconfig bridge0 mtu 9000` \
+                 raise throughput. mmrc does not change it. Run `sudo ifconfig bridge0 mtu 9000` \
                  on each",
                 "ok    direct link bridge1: up, fe80::2",
                 "warn  direct link bridge2: cable in but no address: turn on the Thunderbolt \
@@ -2701,13 +2705,13 @@ mod tests {
         st.short_passes = 2;
         let (level, text) = storage_check(&st);
         assert!(matches!(level, Level::Warn), "{text}");
-        assert!(text.contains("can't keep up"), "{text}");
+        assert!(text.contains("cannot keep up"), "{text}");
         st.short_passes = 0;
         // A drive so full that compiles are held back comes first.
         st.drive_low = Some("a drive builds write to has 9 GB free".into());
         let (level, text) = storage_check(&st);
         assert!(matches!(level, Level::Warn), "{text}");
-        assert!(text.contains("9 GB free; mmrc frees what it can"), "{text}");
+        assert!(text.contains("9 GB free. mmrc frees what it can"), "{text}");
         st.drive_low = None;
         // The storage folder: within its budget once the store is down to its cap, else a
         // warning.
@@ -2729,7 +2733,7 @@ mod tests {
         let (level, text) = storage_check(&st);
         assert!(matches!(level, Level::Ok), "{text}");
         assert!(
-            text.ends_with("; folder budget 100 GiB (70% of drive)"),
+            text.ends_with(", folder budget 100 GiB (70% of drive)"),
             "{text}"
         );
         u.build = 60 * gib;

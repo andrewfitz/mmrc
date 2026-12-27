@@ -141,7 +141,7 @@ fn relative_env_warnings(getenv: &dyn Fn(&str) -> Option<OsString>) -> Vec<Strin
             v.is_relative().then(|| {
                 format!(
                     "{k} is a relative path ({}): the service uses {}, but other commands and \
-                     cargo's wrappers resolve it from their own dir; set it to an absolute path",
+                     cargo's wrappers resolve it from their own dir. Set it to an absolute path",
                     v.display(),
                     abs(&v).display()
                 )
@@ -154,7 +154,7 @@ fn relative_env_warnings(getenv: &dyn Fn(&str) -> Option<OsString>) -> Vec<Strin
 fn utf8(k: &str, v: impl Into<OsString>) -> Result<String, String> {
     v.into().into_string().map_err(|v| {
         format!(
-            "{k} is not valid UTF-8 ({}): a service definition can't name it; use a UTF-8 path",
+            "{k} is not valid UTF-8 ({}). A service definition cannot name it. Use a UTF-8 path",
             v.to_string_lossy()
         )
     })
@@ -351,7 +351,7 @@ fn exe() -> anyhow::Result<PathBuf> {
     let canon = exe.canonicalize().unwrap_or_else(|_| exe.clone());
     if canon.components().any(|c| c.as_os_str() == "target") {
         eprintln!(
-            "mmrc service: warning: {} looks like a build output; the service will run it \
+            "mmrc service: warning: {} looks like a build output. The service will run it \
              from there (install with `cargo install --path .` first?)",
             exe.display()
         );
@@ -1012,7 +1012,7 @@ pub(crate) fn stop_autostarted(
                 return Ok(false);
             }
             Err(e) => anyhow::bail!(
-                "could not stop the running daemon on {} ({e}); stop it (`mmrc stop`) and run \
+                "could not stop the running daemon on {} ({e}). Stop it (`mmrc stop`) and run \
                  `mmrc service install` again",
                 paths.socket.display()
             ),
@@ -1172,7 +1172,7 @@ fn systemd_missing(
     }
     let e = bus().err()?;
     Some(format!(
-        "mmrc's daemon is a systemd user service, and this session can't reach this user's \
+        "mmrc's daemon is a systemd user service, and this session cannot reach this user's \
          service manager ({e}): under `su` or `sudo -u` there is none. Log in as this user \
          (over ssh, say, or with `sudo machinectl shell <user>@`) and rerun this command"
     ))
@@ -1279,7 +1279,7 @@ fn sign_for_service(exe: &Path) {
         ),
         Ok(false) => {}
         Err(e) => println!(
-            "mmrc: warning: could not sign {} ({e:#}); macOS may ask again for drive access \
+            "mmrc: warning: could not sign {} ({e:#}). macOS may ask again for drive access \
              after an upgrade",
             exe.display()
         ),
@@ -1377,11 +1377,11 @@ fn migrate_cargo_jobs() {
         Ok(Some((lines, backup))) => {
             let b = backup.map_or(String::new(), |b| format!(" (backup {})", b.display()));
             println!(
-                "mmrc: cargo config: {}{b}; cargo's jobs now follow the farm",
-                lines.join("; ")
+                "mmrc: cargo config: {}{b}. Cargo's jobs now follow the farm",
+                lines.join(", ")
             );
         }
-        Err(e) => println!("mmrc: cargo config: moving build.jobs: {e}; run mmrc setup"),
+        Err(e) => println!("mmrc: cargo config: moving build.jobs: {e}. Run mmrc setup"),
     }
 }
 
@@ -1424,7 +1424,7 @@ fn install() -> anyhow::Result<()> {
     if unchanged && loaded() {
         std::fs::write(paths.dir.join(STAMP), binary_stamp(&exe))?;
         println!(
-            "mmrc: the service's definition is unchanged: not reloaded; its daemon restarts \
+            "mmrc: the service's definition is unchanged: not reloaded. Its daemon restarts \
              on {} by itself",
             exe.display()
         );

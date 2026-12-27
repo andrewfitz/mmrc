@@ -41,7 +41,7 @@ fn press_again(ago: Duration, ended: bool) -> bool {
 }
 
 /// What to do about a drive that runs low, for the user.
-pub const FIX: &str = "mmrc frees what it can; delete what you don't need on that drive, or \
+pub const FIX: &str = "mmrc frees what it can. Delete what you do not need on that drive, or \
                        build fewer things at once";
 
 /// What a low drive does to builds, for the user.

@@ -454,7 +454,7 @@ pub(crate) fn farm_problems(state: &State) -> Vec<crate::farm::Problem> {
         out.push(crate::farm::Problem {
             code: "farm_port".into(),
             text: format!(
-                "the farm port can't be opened ({e}): no other machine can reach this one"
+                "the farm port cannot be opened ({e}): no other machine can reach this one"
             ),
             fix: "set farm_port to a free port".into(),
         });
@@ -473,7 +473,7 @@ pub(crate) fn farm_problems(state: &State) -> Vec<crate::farm::Problem> {
                    identity now, and is in no farm with others"
                 .into(),
             fix: format!(
-                "`mmrc farm invite` on that machine, then `mmrc farm join <code>` here; to stay \
+                "`mmrc farm invite` on that machine, then `mmrc farm join <code>` here. To stay \
                  alone, delete {}",
                 farm.display()
             ),

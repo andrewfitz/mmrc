@@ -145,7 +145,7 @@ fn release_cargo(p: &Place) -> Vec<String> {
     };
     (undos.iter())
         .map(|u| match cc::undo(u, &p.record) {
-            Ok(_) => format!("cargo config {}: {}", u.path.display(), u.lines.join("; ")),
+            Ok(_) => format!("cargo config {}: {}", u.path.display(), u.lines.join(", ")),
             Err(e) => format!("cargo config {}: {e}", u.path.display()),
         })
         .collect()
@@ -253,7 +253,7 @@ fn cargo_config(p: &Place, out: &mut Done) {
     match applied {
         Ok((backup, recorded)) => {
             let b = backup.map_or(String::new(), |b| format!(" (backup {})", b.display()));
-            out.push(format!("cargo config {shown}: {}{b}", lines.join("; ")));
+            out.push(format!("cargo config {shown}: {}{b}", lines.join(", ")));
             if let Err(e) = recorded {
                 out.fail(format!("cargo config: writing setup's record: {e}"));
             }

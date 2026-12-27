@@ -565,16 +565,16 @@ pub fn join_private(state: &State, farm: Option<&str>) -> Result<String, String>
     let pick: Vec<&Offer> = offers.iter().filter(fits).collect();
     let o = match pick.as_slice() {
         [o] => *o,
-        [] if farm.is_some() => return Err("that farm doesn't offer to take this machine".into()),
+        [] if farm.is_some() => return Err("that farm does not offer to take this machine".into()),
         [] => return Err(NO_OFFER.into()),
         many => {
             return Err(format!(
-                "{} farms offer to take this machine: {}; choose one with --farm <id>",
+                "{} farms offer to take this machine: {}. Choose one with --farm <id>",
                 many.len(),
                 many.iter()
                     .map(|o| format!("{} ({})", o.line(), o.farm))
                     .collect::<Vec<_>>()
-                    .join("; ")
+                    .join(", ")
             ));
         }
     };
@@ -924,7 +924,7 @@ pub fn mark(state: &State, private: bool, id: Option<&str>) -> Result<String, St
 /// Why this machine (`windows`: a Windows one) has no network to mark.
 fn no_network(windows: bool) -> &'static str {
     if windows {
-        "a Windows machine can't tell its network from others: mark it on a macOS or Linux admin \
+        "a Windows machine cannot tell its network from others: mark it on a macOS or Linux admin \
          of the farm, or here with --id (mmrc farm networks lists the ones known)"
     } else {
         "this machine is on no network that can be private (one with a gateway of its own, not a \

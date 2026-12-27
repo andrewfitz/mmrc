@@ -56,7 +56,7 @@ pub fn main(args: &[OsString]) -> i32 {
         },
         Admission::Capped(_) => Vec::new(),
         Admission::CargoGone => {
-            eprintln!("mmrc: cargo exited; not documenting {krate}");
+            eprintln!("mmrc: cargo exited. Not documenting {krate}");
             return 1;
         }
     };

@@ -70,7 +70,7 @@ pub fn main(args: &[OsString]) -> i32 {
         Admission::Admitted(g) => threads_env(g.threads, rest, |k| std::env::var_os(k)),
         Admission::Capped(_) => Vec::new(),
         Admission::CargoGone => {
-            eprintln!("mmrc: cargo exited; not running {}", path.display());
+            eprintln!("mmrc: cargo exited. Not running {}", path.display());
             return 1;
         }
     };

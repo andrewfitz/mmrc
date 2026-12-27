@@ -182,7 +182,7 @@ How workspace crates build (the user's call):
   mmrc incremental [--json]  the mode here and why, and every choice
   mmrc incremental cache-first|off [--dir <path>]  this machine's mode, or a directory's:
                                  cache-first looks each workspace unit up in the cache and
-                                 uses it on a hit; a miss compiles here with incremental on
+                                 uses it on a hit. A miss compiles here with incremental on
                                  (edits rebuild several times faster) and is not stored; off
                                  (the default) builds without incremental and caches every
                                  unit

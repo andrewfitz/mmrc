@@ -32,12 +32,12 @@ pub(crate) fn source_tar_of(
     let fix = "on that machine run cargo install --locked mmrc";
     if build.ends_with("-dirty") {
         return Err(format!(
-            "this mmrc ({build}) was built from uncommitted changes: its source can't be \
-             sent as this build; {fix}"
+            "this mmrc ({build}) was built from uncommitted changes: its source cannot be \
+             sent as this build. {fix}"
         ));
     }
     let commit = super::build_commit(build).ok_or_else(|| {
-        format!("this mmrc ({build}) was not built from a git commit: no source to send; {fix}")
+        format!("this mmrc ({build}) was not built from a git commit: no source to send. {fix}")
     })?;
     std::fs::create_dir_all(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
     // A name no other upgrade uses, unlinked at once (the open file stays until closed).
@@ -63,7 +63,7 @@ pub(crate) fn source_tar_of(
         .map_err(|e| format!("git archive: {e}"))?;
     if !st.status.success() {
         return Err(format!(
-            "git -C {} archive {commit}: {}; {fix}",
+            "git -C {} archive {commit}: {}. {fix}",
             dir.display(),
             String::from_utf8_lossy(&st.stderr).trim()
         ));

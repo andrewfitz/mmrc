@@ -68,7 +68,7 @@ impl Drop for Scratch {
             if Instant::now() >= until {
                 let dir = self.path().display().to_string();
                 let running = super::procs::matching(&dir);
-                let left = format!("{dir} can't be removed: {e}; running: {running:#?}");
+                let left = format!("{dir} cannot be removed: {e}; running: {running:#?}");
                 if std::thread::panicking() {
                     eprintln!("{left}");
                     return;

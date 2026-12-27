@@ -28,7 +28,7 @@ pub(super) fn not_running(socket: &Path, e: &io::Error) -> anyhow::Error {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         );
         return anyhow::anyhow!(
-            "the daemon on {} did not answer ({e}){}; try again shortly",
+            "the daemon on {} did not answer ({e}){}. Try again shortly.",
             socket.display(),
             if timed_out {
                 ": it is running but busy or stuck"
@@ -38,8 +38,8 @@ pub(super) fn not_running(socket: &Path, e: &io::Error) -> anyhow::Error {
         );
     }
     anyhow::anyhow!(
-        "daemon not reachable on {} ({e}); start it with `mmrc daemon` or \
-         `mmrc service install`",
+        "daemon not reachable on {} ({e}). Start it with `mmrc daemon` or \
+         `mmrc service install`.",
         socket.display()
     )
 }
@@ -126,7 +126,7 @@ fn problem_lines(own: &[crate::farm::Problem], s: &Status) -> String {
         .filter(|p| s.farm_problems.iter().all(|q| q.code != p.code))
         .map(|p| {
             let kind = if p.is_notice() { "note" } else { "problem" };
-            format!("{kind:<11}{}; {}\n", p.text, p.fix)
+            format!("{kind:<11}{}. {}\n", p.text, crate::farm::capital(&p.fix))
         })
         .collect();
     super::farm_printable(&lines)
@@ -352,7 +352,11 @@ fn status_report_at(socket: &Path, s: &Status, now_ms: u64, elsewhere: bool) -> 
         r.push_str(&format!("config: {}\n", config_error_line(e)));
     }
     for p in &s.farm_problems {
-        r.push_str(&format!("farm: {}; {}\n", p.text, p.fix));
+        r.push_str(&format!(
+            "farm: {}. {}\n",
+            p.text,
+            crate::farm::capital(&p.fix)
+        ));
     }
     for n in &s.farm_notes {
         r.push_str(&format!("farm: {n}\n"));
@@ -400,7 +404,7 @@ fn status_report_at(socket: &Path, s: &Status, now_ms: u64, elsewhere: bool) -> 
     }
     for b in &s.builds {
         r.push_str(&format!(
-            "build      {} (target {}): {} running, {} queued, {} following, {} remote{}; \
+            "build      {} (target {}): {} running, {} queued, {} following, {} remote{}, \
              longest wait {} s\n",
             b.dir.display(),
             b.target_dir.display(),
@@ -420,7 +424,7 @@ fn status_report_at(socket: &Path, s: &Status, now_ms: u64, elsewhere: bool) -> 
         }
     }
     let counting = match s.storage.cache_counting {
-        true => " so far (still counting it after a start; it works meanwhile)",
+        true => " so far (still counting, already in use)",
         false => "",
     };
     r.push_str(&format!(
@@ -513,15 +517,15 @@ fn rule_lines(r: &crate::placement::live::Report) -> String {
     }
     if !r.waiting.is_empty() {
         out.push_str(&format!(
-            "waiting    {} for a chosen machine ({}); `mmrc send release` compiles them here\n",
+            "waiting    {} for a chosen machine ({}). `mmrc send release` compiles them here\n",
             r.waiting.len(),
-            seen.join("; ")
+            seen.join(", ")
         ));
     }
     let stayed: u64 = r.stayed.iter().map(|(_, n)| n).sum();
     if stayed > 0 {
         out.push_str(&format!(
-            "           {stayed} ran here anyway: they can't leave this machine\n"
+            "           {stayed} ran here anyway: they cannot leave this machine\n"
         ));
     }
     out
@@ -541,7 +545,7 @@ fn thousands(n: u64) -> String {
 }
 
 /// The storage line of `status` and `doctor`: `cache 38 of 102 GiB (auto), 412 GiB free;
-/// tidied 23.4 GiB this week (3 dirs, 1,204 units)`, and `; tidying off` with `tidy = false`.
+/// tidied 23.4 GiB this week (3 dirs, 1,204 units)`, and `, tidying off` with `tidy = false`.
 pub(super) fn storage_line(st: &StorageStatus) -> String {
     let gb = |b: u64| b >> 30;
     let mut r = format!(
@@ -559,13 +563,13 @@ pub(super) fn storage_line(st: &StorageStatus) -> String {
         r.push_str(&format!(", {} GiB free", gb(f)));
     }
     r.push_str(&format!(
-        "; tidied {:.1} GiB this week ({} dirs, {} units)",
+        ", tidied {:.1} GiB this week ({} dirs, {} units)",
         st.week_bytes as f64 / (1u64 << 30) as f64,
         thousands(st.week_dirs),
         thousands(st.week_units)
     ));
     if !st.tidy {
-        r.push_str("; tidying off");
+        r.push_str(", tidying off");
     }
     r
 }
@@ -633,7 +637,7 @@ pub(super) fn storage_notes(st: &StorageStatus, mounts: &[PathBuf]) -> Vec<Strin
         let on: Vec<String> = mounts.iter().map(|m| m.display().to_string()).collect();
         let on = format!(" (target dirs on {})", on.join(", "));
         out.push(format!(
-            "{} copied between drives this week instead of cloned{on}; fix: `mmrc setup \
+            "{} copied between drives this week instead of cloned{on}. Fix: `mmrc setup \
              --build-dir` (builds on the store's drive), or add to the config file:",
             crate::notice::gib(st.copied_week_bytes)
         ));
@@ -677,7 +681,7 @@ pub(super) fn degraded(s: &Status) -> Vec<String> {
     }
     if s.liveness_off {
         v.push(
-            "liveness: off (its thread could not be started; the next compile tries again): a \
+            "liveness: off (its thread did not start). The next compile tries again. Until then a \
              stopped rustc keeps its slot, a stalled leader is not demoted"
                 .to_string(),
         );
@@ -822,7 +826,7 @@ fn here_report(h: &Here, now_ms: u64) -> String {
         }
         if !b.queued.is_empty() {
             r.push_str(&format!(
-                "  queued   {} (longest wait {} s): nothing to do; they will proceed — avoid \
+                "  queued   {} (longest wait {} s): nothing to do. They will proceed. Avoid \
                  starting more builds in parallel\n",
                 b.queued.join(", "),
                 b.oldest_wait_secs
@@ -830,13 +834,13 @@ fn here_report(h: &Here, now_ms: u64) -> String {
         }
         for (k, leader) in &b.following {
             r.push_str(&format!(
-                "  follows  {k}: an identical compile led by {}; nothing to do; don't cancel it\n",
+                "  follows  {k}: an identical compile led by {}. Nothing to do. Do not cancel it\n",
                 leader.display()
             ));
         }
         for (k, machines) in &b.waiting {
             r.push_str(&format!(
-                "  waiting  {k} for {machines}, as placement says: nothing to do; `mmrc send \
+                "  waiting  {k} for {machines}, as placement says: nothing to do. `mmrc send \
                  release` compiles waiting units here\n"
             ));
         }
@@ -853,8 +857,8 @@ fn here_report(h: &Here, now_ms: u64) -> String {
             .map(|(k, n)| format!("{k} {n}"))
             .collect();
         r.push_str(&format!(
-            "fallbacks  {} compile(s) here ran without the daemon today ({}): nothing to do; \
-             mmrc retries the daemon on every compile; `mmrc doctor` says why\n",
+            "fallbacks  {} compile(s) here ran without the daemon today ({}): nothing to do. \
+             mmrc retries the daemon on every compile. `mmrc doctor` says why\n",
             h.fallbacks_today,
             reasons.join(", ")
         ));
@@ -915,7 +919,7 @@ fn stats_within(paths: &config::Paths, timeout: std::time::Duration) -> anyhow::
                 }
             };
             eprintln!(
-                "mmrc: daemon not running; last saved counters from {}",
+                "mmrc: daemon not running. Last saved counters from {}",
                 saved.display()
             );
             println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1076,7 +1080,7 @@ mod tests {
              in flight  1 compile(s)\n\
              \x20          0123456789abcdef  2 follower(s)\n\
              store      2.0 KiB\n\
-             storage    cache 0 of 0 GiB (set); tidied 0.0 GiB this week (0 dirs, 0 units); \
+             storage    cache 0 of 0 GiB (set), tidied 0.0 GiB this week (0 dirs, 0 units), \
              tidying off\n"
         );
         s.flights[0].key = "aaaaaaaaaaaaaaa\u{e9}b".into();
@@ -1139,7 +1143,7 @@ mod tests {
         );
         s.farm_problems = vec![crate::farm::Problem {
             code: "farm_port".into(),
-            text: "the farm port can't be opened".into(),
+            text: "the farm port cannot be opened".into(),
             fix: "set farm_port to a free port".into(),
         }];
         s.farm_notes = vec![crate::protocol::FarmNote::NewNetwork {
@@ -1152,8 +1156,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "farm: the farm port can't be opened; set farm_port to a free port",
-                "farm: network en0 (gateway 1a:2b:…): 1 mmrc machine here; private? mmrc farm \
+                "farm: the farm port cannot be opened. Set farm_port to a free port",
+                "farm: network en0 (gateway 1a:2b:…): 1 mmrc machine here. Is it private? Use mmrc farm \
                  network private|not-private"
             ]
         );
@@ -1170,7 +1174,7 @@ mod tests {
         ];
         assert_eq!(
             problem_lines(&own, &s),
-            "problem    1.2G free on the storage drive; fix it\n"
+            "problem    1.2G free on the storage drive. Fix it\n"
         );
         assert_eq!(problem_lines(&[], &s), "");
     }
@@ -1217,14 +1221,14 @@ mod tests {
         let want = [
             "build      /w/ws (target /w/ws/target)",
             "  running  app: nothing to do",
-            "  queued   core_lib, gen (longest wait 42 s): nothing to do; they will proceed — avoid \
+            "  queued   core_lib, gen (longest wait 42 s): nothing to do. They will proceed. Avoid \
              starting more builds in parallel",
-            "  follows  macros: an identical compile led by /w/other; nothing to do; don't cancel it",
-            "  waiting  big_dep for office-mac only, as placement says: nothing to do; `mmrc send \
+            "  follows  macros: an identical compile led by /w/other. Nothing to do. Do not cancel it",
+            "  waiting  big_dep for office-mac only, as placement says: nothing to do. `mmrc send \
              release` compiles waiting units here",
             "  remote   baker compiling on build-box.local: nothing to do",
-            "fallbacks  3 compile(s) here ran without the daemon today (no_daemon 3): nothing to do; \
-             mmrc retries the daemon on every compile; `mmrc doctor` says why",
+            "fallbacks  3 compile(s) here ran without the daemon today (no_daemon 3): nothing to do. \
+             mmrc retries the daemon on every compile. `mmrc doctor` says why",
             "janitor    reclaimed /w/old/target (3.0 GiB, idle 14 days), 2 h ago",
             "janitor    pruned 1,204 superseded units in /w/ws/target (5.0 GiB), 2 h ago",
         ];
@@ -1340,7 +1344,7 @@ mod tests {
         assert_eq!(
             tail,
             [
-                "storage    cache 0 of 0 GiB (set); tidied 0.0 GiB this week (0 dirs, 0 units); \
+                "storage    cache 0 of 0 GiB (set), tidied 0.0 GiB this week (0 dirs, 0 units), \
                  tidying off",
                 "vpn        Tailscale (utun4: 100.80.1.2)",
                 "peer       build-box.local: connected, lends 1 of 3 slots, none free (9 of its \
@@ -1459,7 +1463,7 @@ mod tests {
         assert_eq!(
             lines[at + 1],
             "build      /w/ws (target /w/ws/target): 1 running, 2 queued, 1 following, \
-             0 remote; longest wait 42 s",
+             0 remote, longest wait 42 s",
             "{r}"
         );
         // Why a queued crate was not sent to a peer, under its build.
@@ -1532,7 +1536,7 @@ mod tests {
         };
         std::fs::create_dir_all(&paths.dir).unwrap();
         let none = stats_at(&paths).unwrap_err().to_string();
-        assert!(none.contains("start it with"), "{none}");
+        assert!(none.contains("Start it with"), "{none}");
         for text in ["", "{\"hits\": 3", "not json"] {
             std::fs::write(paths.dir.join("stats.json"), text).unwrap();
             assert_eq!(stats_at(&paths).unwrap_err().to_string(), none, "{text:?}");
@@ -1574,7 +1578,7 @@ mod tests {
         assert!(
             not_running(&paths.socket, &gone)
                 .to_string()
-                .contains("start it with")
+                .contains("Start it with")
         );
     }
 
@@ -1617,10 +1621,10 @@ mod tests {
         );
         st.converting = false;
         assert!(encryption_line(&st).unwrap().contains("is encrypted"));
-        st.key_problem = Some("the cache key can't be read now (locked)".into());
+        st.key_problem = Some("the cache key cannot be read now (locked)".into());
         let l = encryption_line(&st).unwrap();
         assert!(
-            l.starts_with("the cache key can't be read now (locked): "),
+            l.starts_with("the cache key cannot be read now (locked): "),
             "{l}"
         );
         assert!(
@@ -1716,7 +1720,7 @@ mod tests {
         };
         assert_eq!(
             storage_line(&st),
-            "cache 38 of 102 GiB (auto), 412 GiB free; tidied 23.4 GiB this week (3 dirs, 1,204 units)"
+            "cache 38 of 102 GiB (auto), 412 GiB free, tidied 23.4 GiB this week (3 dirs, 1,204 units)"
         );
         st.auto = false;
         st.free_bytes = None;
@@ -1724,11 +1728,11 @@ mod tests {
         st.week_units = 1_234_567;
         assert_eq!(
             storage_line(&st),
-            "cache 38 of 102 GiB (set); tidied 23.4 GiB this week (3 dirs, 1,234,567 units); tidying off"
+            "cache 38 of 102 GiB (set), tidied 23.4 GiB this week (3 dirs, 1,234,567 units), tidying off"
         );
         // Held to what the storage folder's budget leaves the store.
         st.usage = Some(Default::default());
-        assert!(storage_line(&st).starts_with("cache 38 of 102 GiB (storage budget);"));
+        assert!(storage_line(&st).starts_with("cache 38 of 102 GiB (storage budget),"));
         st.cache_counting = true;
         assert!(storage_line(&st).starts_with("cache 38+ of 102 GiB"));
     }

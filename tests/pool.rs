@@ -1508,7 +1508,7 @@ fn config_error_printed_once() {
     // `ConfigError` prints `<path>: <message>`, or `<path>:<line>:<col>: <message>`.
     let want = format!("mmrc: config error: {}:", bad.display());
     assert!(lines[0].starts_with(&want), "{err}");
-    assert!(lines[0].ends_with("; using defaults"), "{err}");
+    assert!(lines[0].ends_with(". Using defaults"), "{err}");
     assert_eq!(f.calls("build").len(), 1, "{:?}", f.lines());
 }
 
@@ -1526,7 +1526,7 @@ fn config_error_falls_back_to_last_good() {
     let err = String::from_utf8_lossy(&o.stderr);
     let lines: Vec<&str> = err.lines().filter(|l| l.contains("config error")).collect();
     assert_eq!(lines.len(), 1, "{err}");
-    assert!(lines[0].ends_with("; using last good config"), "{err}");
+    assert!(lines[0].ends_with(". Using last good config"), "{err}");
     assert_eq!(f.calls("build").len(), 1, "{:?}", f.lines());
 }
 
@@ -1927,7 +1927,7 @@ fn no_pool_in_a_state_dir_others_can_write() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o777)).unwrap();
     let o = rf(&d, &home, &["build"]).output().unwrap();
     assert!(o.status.success(), "{}", text(&o));
-    assert!(text(&o).contains("running without a pool"), "{}", text(&o));
+    assert!(text(&o).contains("Running without a pool"), "{}", text(&o));
     assert!(!home.join("pools").exists());
     assert!(d.join("target/debug").exists());
 }

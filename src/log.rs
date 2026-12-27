@@ -29,7 +29,7 @@ const LIMIT_EVERY: Duration = Duration::from_secs(60);
 
 /// The line a daily file ends with once it reached its cap.
 const CAPPED_NOTE: &str =
-    "mmrc: this log reached its daily cap; nothing more is logged until the next UTC day\n";
+    "mmrc: this log reached its daily cap. Nothing more is logged until the next UTC day\n";
 
 /// A key of a rate-limited kind: when it last logged, and the calls suppressed since.
 #[derive(Default)]

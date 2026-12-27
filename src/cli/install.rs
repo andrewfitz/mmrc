@@ -261,7 +261,7 @@ pub(super) fn doctor_line(cfg: &Config) -> String {
         (own, rest) if rest.is_empty() => format!("missing {own}: installed in the background"),
         (own, rest) if own.is_empty() => format!("missing {rest}: `mmrc install` adds them"),
         (own, rest) => {
-            format!("missing {own}: installed in the background; {rest}: `mmrc install` adds them")
+            format!("missing {own}: installed in the background. {rest}: `mmrc install` adds them")
         }
     }
 }

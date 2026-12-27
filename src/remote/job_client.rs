@@ -100,7 +100,7 @@ pub fn eligible(unit: &Unit, tc: &Toolchain) -> Result<(), NotEligible> {
     }
     // Without the target's cfg a dynamic library's name can't be worked out.
     if expected_outputs(a).is_empty() {
-        return Err(NotEligible("outputs that can't be worked out"));
+        return Err(NotEligible("outputs that cannot be worked out"));
     }
     if dylib_on_macos_peer(a) {
         return Err(NotEligible("a dynamic library on a macOS peer"));
@@ -270,7 +270,7 @@ pub fn crosses_path_style(unit: &Unit) -> Result<(), NotEligible> {
         .any(|p| bad(p))
         || bad(&a.cwd)
     {
-        return Err(NotEligible("a path a Windows machine can't write"));
+        return Err(NotEligible("a path a Windows machine cannot write"));
     }
     Ok(())
 }
@@ -3667,7 +3667,7 @@ mod tests {
         let odd = s(&td.path().join("a:b/src/lib.rs"));
         assert_eq!(
             crosses_path_style(&unit(&odd, &[link])),
-            Err(NotEligible("a path a Windows machine can't write"))
+            Err(NotEligible("a path a Windows machine cannot write"))
         );
     }
 

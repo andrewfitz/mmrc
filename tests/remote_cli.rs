@@ -213,7 +213,7 @@ fn doctor_reports_toolchain_fix() {
                 .find(|x| x.contains(&l.what))
                 .unwrap_or_else(|| panic!("no local-only line: {out}"));
             assert!(
-                line.contains("which other machines can't install"),
+                line.contains("which other machines cannot install"),
                 "{line}"
             );
             assert!(line.contains("mmrc setup"), "{line}");
@@ -260,7 +260,7 @@ fn doctor_hints_incremental() {
         .unwrap_or_else(|| panic!("no incremental hint: {out}"));
     assert!(
         hint.contains(
-            "to keep fast edits and the cache, set `[profile.dev] incremental = false` (or \
+            "To keep fast edits and the cache, set `[profile.dev] incremental = false` (or \
              `CARGO_INCREMENTAL=0`) and run `mmrc incremental cache-first`"
         ),
         "{hint}"

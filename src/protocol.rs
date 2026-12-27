@@ -742,7 +742,7 @@ impl std::fmt::Display for FarmNote {
                 label, machines, ..
             } => write!(
                 f,
-                "network {label}: {machines} mmrc machine{} here; private? mmrc farm network \
+                "network {label}: {machines} mmrc machine{} here. Is it private? Use mmrc farm network \
                  private|not-private",
                 s(*machines)
             ),
@@ -1826,7 +1826,7 @@ mod tests {
             placement: Some("local 0".into()),
             farm_problems: vec![crate::farm::Problem {
                 code: "farm_port".into(),
-                text: "the farm port can't be opened".into(),
+                text: "the farm port cannot be opened".into(),
                 fix: "set farm_port to a free port".into(),
             }],
             farm_notes: vec![

@@ -1112,7 +1112,7 @@ fn a_view_only_machine_installs_nothing_for_others() {
     wait_until("they are compared", || {
         two.farm().contains("missing ffmpeg")
     });
-    let how = format!("run `mmrc install ffmpeg` on {PEER_HOST}");
+    let how = format!("Run `mmrc install ffmpeg` on {PEER_HOST}");
     assert!(two.farm().contains(&how), "{}", two.farm());
     let (code, _, err) = said(&mut rf(
         &two.dir,
