@@ -1,6 +1,6 @@
 [package]
 name = "mmrc"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 # `mmrc-trampoline` (src/bin) is the small native build-script trampoline.
 default-run = "mmrc"
@@ -19,7 +19,7 @@ exclude = [".superpowers/", "scripts/", "deny.toml"]
 # When this version was released, seconds since the epoch: what a build of the published package
 # gives as its build time (`build.rs`). Set with each new version.
 [package.metadata.released]
-"1.5.0" = 1798351984
+"1.5.1" = 1798358622
 
 [features]
 default = ["discovery"]

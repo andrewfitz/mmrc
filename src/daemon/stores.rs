@@ -737,11 +737,12 @@ impl Stores {
             .is_some_and(|(v, f)| budget::short_of_reserve(v, f).is_some())
     }
 
-    /// What the pools' drive is short of [`budget::LOW_PERCENT`] free. In a storage folder its
-    /// budget sees to that instead: 0.
+    /// What the pools' drive is short of [`budget::LOW_PERCENT`] free. In a storage folder too: its
+    /// budget leaves what was built lately, and a pool nobody builds in now is soon filled from
+    /// the store again.
     fn pools_short(&self) -> u64 {
         let root = self.cfg().pool_root_dir();
-        if self.in_folder(&root) || !root.is_dir() {
+        if self.hung(&root).is_some() || !root.is_dir() {
             return 0;
         }
         (store::volume_bytes(&root).zip(read_free(&self.hooks, &root)))
@@ -925,7 +926,8 @@ impl Stores {
 
     /// Hold background eviction off (`on`), or let it run again: while another daemon serves
     /// the same stores (a handoff), neither evicts.
-    /// But not for longer than [`HOLD_MAX`]: a daemon that ends its jobs for other machines
+    /// But not for longer than [`HOLD_MAX`], on a nearly full drive [`HOLD_LOW`] (seen: 75 GiB
+    /// free, and 43 after nine minutes of many builds and no eviction): a daemon that ends its jobs for other machines
     /// takes hours, and a drive is full before that. What it wrote last is what goes last.
     pub fn hold_eviction(&self, on: bool) {
         *self.held_since.lock().unwrap_or_else(|p| p.into_inner()) = on.then(Instant::now);
@@ -934,9 +936,14 @@ impl Stores {
 
     /// Whether no store is cut back now ([`Stores::hold_eviction`]).
     fn no_eviction(&self) -> bool {
-        self.eviction_held.load(Ordering::Relaxed)
-            && (self.held_since.lock().unwrap_or_else(|p| p.into_inner()))
-                .is_none_or(|t| t.elapsed() < HOLD_MAX)
+        if !self.eviction_held.load(Ordering::Relaxed) {
+            return false;
+        }
+        let since = *self.held_since.lock().unwrap_or_else(|p| p.into_inner());
+        since.is_none_or(|t| {
+            let held = t.elapsed() + self.hooks.refusal_age();
+            held < HOLD_LOW || held < HOLD_MAX && !self.drive_is_low()
+        })
     }
 
     /// One second of upkeep of the open stores' indexes: each is saved for the next start once
@@ -1150,6 +1157,7 @@ const SHARED_TELLS: u64 = 64 << 20;
 
 /// See [`Stores::hold_eviction`].
 const HOLD_MAX: Duration = Duration::from_secs(600);
+const HOLD_LOW: Duration = Duration::from_secs(30);
 
 /// See [`Stores::index_tick`].
 const CUT_BACK_EVERY: Duration = Duration::from_secs(60);
@@ -1769,6 +1777,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(st.stores.cap(&root), 1000, "a quarter of its own");
+        // Another daemon serves the store too: held off, but not for long on such a drive.
+        st.stores.hold_eviction(true);
+        assert!(st.stores.no_eviction());
+        st.stores.hooks.set_refusal_age(HOLD_LOW);
+        assert!(!st.stores.no_eviction());
+        let hooks = &st.stores.hooks;
+        hooks.set_free_bytes(Arc::new(move |_| Some(volume / 2)));
+        assert!(st.stores.no_eviction(), "room enough to wait");
+        hooks.set_free_bytes(Arc::new(move |_| Some(volume / 100)));
+        hooks.set_refusal_age(Duration::ZERO);
+        st.stores.hold_eviction(false);
         st.stores.evict_now(&s);
         assert!(s.bytes() < held, "{} of {held}", s.bytes());
         assert!(!st.stores.make_room(), "down to the least already");

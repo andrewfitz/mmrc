@@ -5417,15 +5417,19 @@ pub(crate) mod tests {
             std::thread::spawn(move || p.control_loop())
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while hellos.load(Ordering::Relaxed) < 3 && Instant::now() < deadline {
+        // Looked at while the link is up: an attempt it is stopped in fails another way.
+        let mut refused = None;
+        while (hellos.load(Ordering::Relaxed) < 3 || refused.is_none()) && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(20));
+            refused = p.lock().refused;
         }
         let n = hellos.load(Ordering::Relaxed);
         link.stop();
         run.store(false, Ordering::Relaxed);
         ctl.join().unwrap();
         assert!(n >= 3, "{n} hellos within 10 s");
-        assert_eq!(p.lock().refused, Some(Age::Newer));
+        assert_eq!(refused, Some(Age::Newer));
     }
 
     /// A member found again on the network wakes its link while it has no session, never

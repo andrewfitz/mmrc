@@ -36,6 +36,8 @@ pub const STALL: Duration = Duration::from_secs(60);
 /// How often every open store is evicted regardless of writes (writes past the cap, and a
 /// volume below the free-space floor, start a pass at once; so does opening a store).
 pub const EVICT_EVERY: Duration = Duration::from_secs(600);
+/// The same on a nearly full drive ([`crate::daemon::stores::Stores::drive_is_low`]).
+const EVICT_LOW: Duration = Duration::from_secs(60);
 /// A cached build no checkout is at any more is deleted this long after its checkout has a newer
 /// one ([`crate::store::Store::drop_superseded`]).
 const SUPERSEDED_AFTER: Duration = Duration::from_secs(1);
@@ -1938,7 +1940,14 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
         .spawn(move || {
             let mut looked: Option<(Look, Arc<Config>)> = None;
             loop {
-                std::thread::sleep(EVICT_EVERY);
+                // Sooner on a drive that runs low.
+                let began = std::time::Instant::now();
+                while began.elapsed() < EVICT_EVERY {
+                    std::thread::sleep(EVICT_LOW);
+                    if state.stores.drive_is_low() {
+                        break;
+                    }
+                }
                 // An idle machine's pass would size every pool slot and go over the stores for
                 // nothing.
                 let now = evict_look(&state).map(|l| (l, state.cfg()));
