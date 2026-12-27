@@ -459,6 +459,27 @@ fn a_build_comes_back_into_the_target_dir() {
     assert!(err.contains("mismatched types"), "{err}");
 }
 
+/// A build whose files are more than the cache here may hold comes back all the same.
+#[test]
+fn a_build_larger_than_the_cache_comes_back() {
+    let two = Two::start("");
+    let toml = "cores = 2\nmin_free_bytes = 0\nfarm_port = 0\ncache_size_gb = 0\n";
+    harness::write_config_in(&two.dir, toml);
+    wait_until("the cache holds nothing", || {
+        status_json(&two.dir).is_some_and(|s| s["storage"]["cache_budget"] == 0)
+    });
+    let ws = two.checkout("app");
+    let args = ["test", "--no-run", &target()];
+    let (code, out, err) = said(&mut two.cargo(&ws, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(!err.contains("lost"), "{err}");
+    let debug = ws.join("target").join(TARGET).join("debug");
+    let exe = format!("app{}", std::env::consts::EXE_SUFFIX);
+    assert!(debug.join(exe).is_file(), "{err}");
+    let deps = std::fs::read_dir(debug.join("deps")).unwrap().count();
+    assert!(deps >= 3, "the test programs too: {deps}");
+}
+
 /// `--target-dir` says where the files a build there leaves go here.
 #[test]
 fn a_build_comes_back_into_the_target_dir_it_names() {

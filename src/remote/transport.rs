@@ -2596,6 +2596,15 @@ impl Reader<'_> {
     }
 }
 
+/// Whether a read or write ended at the socket's timeout: Unix says `WouldBlock`, Windows
+/// `TimedOut`.
+fn out_of_time(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 impl Read for Reader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut left = self.deadline.saturating_duration_since(Instant::now());
@@ -2626,7 +2635,7 @@ impl Read for Reader<'_> {
                 }
                 Ok(k)
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e) if out_of_time(&e) => {
                 if self.spoke() {
                     // `read_exact` reads on after this one.
                     return Err(io::ErrorKind::Interrupted.into());
@@ -2651,7 +2660,7 @@ impl Write for Writer<'_> {
                 *self.n += k as u64;
                 Ok(k)
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e) if out_of_time(&e) => {
                 Err(io::Error::new(io::ErrorKind::TimedOut, "peer not reading"))
             }
             Err(e) => Err(e),
@@ -2897,7 +2906,8 @@ pub fn pull_while(
     wire: Wire,
     wanted: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<u64, PullError> {
-    let res = pull_frames(s, blobs, store, timeout, Some(wire), wanted);
+    let res = within_cap(blobs, store)
+        .and_then(|()| pull_frames(s, blobs, store, timeout, Some(wire), wanted));
     if matches!(res, Err(PullError::Io(_))) {
         s.poisoned = true;
     }
@@ -2913,11 +2923,46 @@ pub fn take_pushed(
     timeout: Duration,
     wanted: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<u64, PullError> {
-    let res = pull_frames(s, blobs, store, timeout, None, wanted);
+    let res =
+        within_cap(blobs, store).and_then(|()| pull_frames(s, blobs, store, timeout, None, wanted));
     if matches!(res, Err(PullError::Io(_))) {
         s.poisoned = true;
     }
     res
+}
+
+/// [`pull`] of files the user asked for, however much the store may hold: the caller holds them
+/// there ([`Store::pending`]) until they are where they go.
+pub fn pull_asked(
+    s: &mut Session,
+    blobs: &[(Digest, u64)],
+    store: &Store,
+    timeout: Duration,
+    wire: Wire,
+) -> Result<u64, PullError> {
+    let res = pull_frames(s, blobs, store, timeout, Some(wire), &mut |_, _| true);
+    if matches!(res, Err(PullError::Io(_))) {
+        s.poisoned = true;
+    }
+    res
+}
+
+/// An error where `blobs` are more in all than `store` may hold.
+fn within_cap(blobs: &[(Digest, u64)], store: &Store) -> Result<(), PullError> {
+    let all = blobs
+        .iter()
+        .fold(0u64, |n, (_, size)| n.saturating_add(*size));
+    if all <= store.cap_bytes() {
+        return Ok(());
+    }
+    let why = format!(
+        "{all} bytes of blobs exceed the store's cap of {}",
+        store.cap_bytes()
+    );
+    Err(PullError::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        why,
+    )))
 }
 
 /// Receive `blobs` (each with its size), asking for them first with `wire`
@@ -2930,18 +2975,6 @@ fn pull_frames(
     wire: Option<Wire>,
     wanted: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<u64, PullError> {
-    let all = blobs
-        .iter()
-        .fold(0u64, |n, (_, size)| n.saturating_add(*size));
-    if all > store.cap_bytes() {
-        return Err(PullError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{all} bytes of blobs exceed the store's cap of {}",
-                store.cap_bytes()
-            ),
-        )));
-    }
     let wants: Vec<Want> = blobs
         .iter()
         .map(|(d, size)| Want {

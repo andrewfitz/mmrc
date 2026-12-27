@@ -1717,24 +1717,44 @@ fn take_back(
             r.to
         ));
     }
-    let digests: Vec<Digest> = put.iter().map(|(_, o)| o.digest).collect();
-    let _pending = store.pending(&digests);
-    let mut seen = HashSet::new();
-    let pull: Vec<(Digest, u64)> = (put.iter())
-        .filter(|(_, o)| !store.has_blob_sized(&o.digest, o.size) && seen.insert(o.digest))
-        .map(|(_, o)| (o.digest, o.size))
-        .collect();
-    if !pull.is_empty() {
-        crate::remote::transport::pull(s, &pull, store, silence, wire)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-    }
-    for (at, o) in put {
-        if let Some(d) = at.parent() {
-            std::fs::create_dir_all(d)?;
+    // A part at a time: all of them may be more than the store holds.
+    for part in parts(put, store.cap_bytes() / 4) {
+        let digests: Vec<Digest> = part.iter().map(|(_, o)| o.digest).collect();
+        let _pending = store.pending(&digests);
+        let mut seen = HashSet::new();
+        let pull: Vec<(Digest, u64)> = (part.iter())
+            .filter(|(_, o)| !store.has_blob_sized(&o.digest, o.size) && seen.insert(o.digest))
+            .map(|(_, o)| (o.digest, o.size))
+            .collect();
+        if !pull.is_empty() {
+            crate::remote::transport::pull_asked(s, &pull, store, silence, wire)
+                .map_err(|e| io::Error::other(e.to_string()))?;
         }
-        store.restore_blob(&o.digest, &at, o.executable)?;
+        for (at, o) in part {
+            if let Some(d) = at.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            store.restore_blob(&o.digest, &at, o.executable)?;
+        }
     }
     Ok(lines)
+}
+
+/// `put` in order, in parts of at most `most` bytes each; a file larger than that is one alone.
+fn parts(put: Vec<(PathBuf, RemoteOutput)>, most: u64) -> Vec<Vec<(PathBuf, RemoteOutput)>> {
+    let mut out: Vec<Vec<_>> = Vec::new();
+    let mut sum = 0u64;
+    for f in put {
+        sum = sum.saturating_add(f.1.size);
+        match out.last_mut() {
+            Some(part) if sum <= most => part.push(f),
+            _ => {
+                sum = f.1.size;
+                out.push(vec![f]);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1950,6 +1970,19 @@ mod tests {
         assert_eq!(put.len(), 3);
         assert_eq!(leave_tests(&mut put, 114), (2, 110));
         assert_eq!(put.len(), 1);
+
+        // What comes back does so in parts the store has room for.
+        let sizes = |most: u64| -> Vec<Vec<u64>> {
+            let parts = parts(all(), most);
+            (parts
+                .iter()
+                .map(|p| p.iter().map(|(_, o)| o.size).collect()))
+            .collect()
+        };
+        assert_eq!(sizes(115), [vec![5, 60, 50]]);
+        assert_eq!(sizes(65), [vec![5, 60], vec![50]]);
+        assert_eq!(sizes(20), [[5], [60], [50]]);
+        assert!(parts(Vec::new(), 20).is_empty());
     }
 
     #[test]
