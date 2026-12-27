@@ -149,13 +149,47 @@ const PRUNE_LEAST_DIVISOR: u64 = 10_000;
 
 /// The allocated bytes of `p`'s files, those shared with clones too (following no link).
 pub fn allocated_in(p: &Path) -> u64 {
+    allocated_up_to(p, u64::MAX)
+}
+
+/// [`allocated_in`], or less once at least `enough` is counted: whether `p` holds that much is
+/// told without a walk of all of it.
+pub fn allocated_up_to(p: &Path, enough: u64) -> u64 {
     match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => (std::fs::read_dir(p).into_iter().flatten().flatten())
-            .map(|e| allocated_in(&e.path()))
-            .sum(),
+        Ok(m) if m.is_dir() => allocated_in_dir(p, enough),
         Ok(m) => crate::sys::fs::allocated(&m),
         Err(_) => 0,
     }
+}
+
+/// [`allocated_up_to`] of dir `d`.
+fn allocated_in_dir(d: &Path, enough: u64) -> u64 {
+    let (mut n, mut subdirs) = (0, Vec::new());
+    if let Some(all) = crate::sys::fs::list_counts(d) {
+        for e in all {
+            if e.is_dir {
+                subdirs.push(d.join(e.name));
+            } else {
+                n += e.allocated;
+            }
+        }
+    } else {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            // Neither follows a symlink.
+            match e.file_type() {
+                Ok(t) if t.is_dir() => subdirs.push(e.path()),
+                Ok(_) => n += (e.metadata()).map_or(0, |m| crate::sys::fs::allocated(&m)),
+                Err(_) => {}
+            }
+        }
+    }
+    for s in subdirs {
+        if n >= enough {
+            break;
+        }
+        n += allocated_in_dir(&s, enough - n);
+    }
+    n
 }
 
 /// Where a pass brings a folder over its budget `budget`.
@@ -1181,6 +1215,27 @@ mod tests {
         };
         assert_eq!(sorted(at_once), sorted(list_by(by_file, &d)));
         assert!(list(&td.path().join("none")).is_none());
+    }
+
+    /// A count that is enough ends the walk: what is below is not looked at. Links are not
+    /// followed.
+    #[test]
+    fn a_count_ends_once_it_is_enough() {
+        let td = tempfile::tempdir().unwrap();
+        let d = td.path().join("d");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        for f in ["x", "a/y", "a/b/z"] {
+            std::fs::write(d.join(f), vec![1u8; 100_000]).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("..", d.join("a/up")).unwrap();
+        let each = allocated_in(&d.join("x"));
+        assert!(each >= 100_000);
+        assert_eq!(allocated_in(&d), 3 * each);
+        assert_eq!(allocated_up_to(&d, 1), each);
+        assert_eq!(allocated_up_to(&d, each + 1), 2 * each);
+        assert_eq!(allocated_up_to(&d, 3 * each + 1), 3 * each);
+        assert_eq!(allocated_in(&d.join("none")), 0);
     }
 
     /// A build dir's clone of a store blob counts nothing while the blob lives; once the blob

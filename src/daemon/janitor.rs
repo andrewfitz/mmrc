@@ -148,6 +148,20 @@ pub const REFUSED_RETRY: Duration = Duration::from_secs(3600);
 /// The same for a target dir a background reclaim found in use (a lock held, a process in it).
 pub const BUSY_RETRY: Duration = Duration::from_secs(300);
 
+/// After a budget pass that found nothing to delete the timer starts none for this many times as
+/// long as it took, after another for as long as it took ([`pass_rest`]): where one takes minutes,
+/// passes would keep the drive busy all the time.
+const PASS_REST: u32 = 4;
+
+/// The longest rest after a budget pass: a drive short of space fills meanwhile.
+const PASS_REST_MOST: Duration = Duration::from_secs(600);
+
+/// How long the timer starts no budget pass after one that took `took` and deleted something
+/// (`found`) or nothing.
+fn pass_rest(took: Duration, found: bool) -> Duration {
+    (took * if found { 1 } else { PASS_REST }).min(PASS_REST_MOST)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -376,7 +390,7 @@ impl Targets {
 }
 
 /// What the janitor makes of a record.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Keep,
     /// Reclaim it, and why: "worktree gone" or "idle".
@@ -533,8 +547,9 @@ const TARGET_TOP_FILES: [&str; 5] = [
 /// whole: a dir of the user's that `CARGO_TARGET_DIR` named. cargo writes its `CACHEDIR.TAG`
 /// only in a dir it made itself, `.rustc_info.json` in any. A dir with that tag, and a pool
 /// slot (its `slot-<i>.lock` beside it), are theirs; in another, everything at the top must be
-/// cargo's: the files of [`TARGET_TOP_FILES`], profile dirs (a cargo lock or `.fingerprint` in
-/// them), dirs of those (a target triple's), rustdoc's `doc`, empty dirs.
+/// cargo's or mmrc's: the files of [`TARGET_TOP_FILES`], mmrc's trampoline, profile dirs (a
+/// cargo lock or `.fingerprint` in them), dirs of those (a target triple's), rustdoc's `doc`,
+/// empty dirs.
 fn holds_foreign(dir: &Path) -> io::Result<bool> {
     const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
     let tag = fs::read(dir.join("CACHEDIR.TAG")).unwrap_or_default();
@@ -578,6 +593,7 @@ fn holds_foreign(dir: &Path) -> io::Result<bool> {
         } else {
             t.is_file()
                 && (TARGET_TOP_FILES.iter().any(|f| name == *f)
+                    || (name.as_bytes()).starts_with(crate::trampoline::COPY_PREFIX.as_bytes())
                     || leftover_pid(&name.to_string_lossy(), false).is_some())
         };
         if !ours {
@@ -2176,9 +2192,19 @@ type DeadUnits = (Vec<tidy::UnitId>, Vec<(PathBuf, PathBuf)>, u64);
 
 /// All that units `d` hold: blocks shared with the store keep its blobs.
 fn held(d: &DeadUnits) -> u64 {
-    (d.1.iter())
-        .map(|(p, rel)| budget::allocated_in(&p.join(rel)))
-        .sum()
+    held_up_to(d, u64::MAX)
+}
+
+/// [`held`], or less once at least `enough` is counted.
+fn held_up_to(d: &DeadUnits, enough: u64) -> u64 {
+    let mut n = 0;
+    for (p, rel) in &d.1 {
+        if n >= enough {
+            break;
+        }
+        n += budget::allocated_up_to(&p.join(rel), enough - n);
+    }
+    n
 }
 
 /// What a budget pass looks after on one drive: the storage folder, if it is there, and the
@@ -2419,6 +2445,10 @@ pub struct Janitor {
     /// Target dirs a background reclaim refused: their last use then, and until when they are
     /// left alone (see [`REFUSED_RETRY`]).
     refusals: Mutex<HashMap<PathBuf, (SystemTime, Instant)>>,
+    /// When [`Janitor::judge`] last found each target dir built.
+    found_built: Mutex<HashMap<PathBuf, SystemTime>>,
+    /// The timer's next budget pass waits until then ([`PASS_REST`]).
+    rests_until: Mutex<Option<Instant>>,
     /// Reclaimed dirs are reported here (set once the daemon's state exists).
     maintenance: Maintenance,
     /// The state dir (its jsonl files, `installed-toolchains`).
@@ -2541,6 +2571,8 @@ impl Janitor {
             last_trigger: Mutex::new(None),
             swept: Mutex::new(HashMap::new()),
             refusals: Mutex::new(HashMap::new()),
+            found_built: Mutex::default(),
+            rests_until: Mutex::default(),
             maintenance: Maintenance::default(),
             dir: dir.to_path_buf(),
             units: Arc::new(Units::open(&dir.join(tidy::UNITS_FILE))),
@@ -2726,7 +2758,19 @@ impl Janitor {
             if w.tidy && !self.stopped() {
                 self.tidy_pass();
             } else if w.budget && !self.stopped() && !self.within_budget_still() {
+                let deleted = || {
+                    let s = &self.stats;
+                    [
+                        &s.budget_units_pruned,
+                        &s.budget_dirs_reclaimed,
+                        &s.budget_bytes,
+                    ]
+                    .map(|n| n.load(Ordering::Relaxed))
+                };
+                let (began, before) = (Instant::now(), deleted());
                 self.budget_pass();
+                let rest = pass_rest(began.elapsed(), deleted() != before);
+                *lock(&self.rests_until) = Some(Instant::now() + rest);
                 if self.cut_short() {
                     // The rest once what cut it short is done.
                     lock(&self.queue).pending.budget = true;
@@ -2852,6 +2896,7 @@ impl Janitor {
         let changed = std::mem::replace(&mut *lock(&self.budget_keys), keys) != keys;
         if changed && lock(&self.usage).is_some() {
             *lock(&self.looked) = None;
+            *lock(&self.rests_until) = None;
             self.budget();
         }
         self.set_enabled(cfg.janitor());
@@ -2974,10 +3019,12 @@ impl Janitor {
     }
 
     /// Queue a budget pass over the storage folder on the worker (the watchdog's timer); none
-    /// while one runs, which is the pass asked for. The worker leaves it out if nothing changed
-    /// since the last ([`Janitor::within_budget_still`]).
+    /// while one runs, which is the pass asked for, nor soon after a long one ([`PASS_REST`]).
+    /// The worker leaves it out if nothing changed since the last
+    /// ([`Janitor::within_budget_still`]).
     pub fn budget(self: &Arc<Self>) {
-        if self.budgeting.load(Ordering::Relaxed) {
+        let rests = lock(&self.rests_until).is_some_and(|t| Instant::now() < t);
+        if rests || self.budgeting.load(Ordering::Relaxed) {
             return;
         }
         self.request(Work {
@@ -3242,7 +3289,7 @@ impl Janitor {
             let protected = protect
                 .iter()
                 .any(|p| p.starts_with(&r.dir) || p.starts_with(at));
-            if let (Some(why), false) = (why, protected) {
+            if let (Some(why), false) = (why, protected || self.left_alone(&r)) {
                 match reclaim(&r, &journal) {
                     Ok(Some(bytes)) => {
                         self.reclaimed(&r, bytes, why, true);
@@ -3253,7 +3300,7 @@ impl Janitor {
                             .tidy_skipped_locked
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(e) => self.refused(&r.dir, &e),
+                    Err(e) => self.not_reclaimed(&r, &e),
                 }
             }
             if !protected {
@@ -3321,8 +3368,7 @@ impl Janitor {
         if v == Verdict::Keep {
             return v;
         }
-        let built = self.built(&self.dated_as(&r.dir), budget::last_built(&r.dir));
-        match built {
+        let given = |built: Option<SystemTime>| match built {
             Some(t) if t > r.last_used => judge(
                 &TargetRecord {
                     last_used: t,
@@ -3332,7 +3378,21 @@ impl Janitor {
                 idle,
             ),
             _ => v,
+        };
+        // Built no earlier than was found before: no walk where that keeps it.
+        let known = lock(&self.found_built).get(&r.dir).copied();
+        if known.is_some() && given(known) == Verdict::Keep {
+            return Verdict::Keep;
         }
+        let built = self.built(&self.dated_as(&r.dir), budget::last_built(&r.dir));
+        if let Some(t) = built {
+            let mut all = lock(&self.found_built);
+            if all.len() >= PRUNED_MAX {
+                all.clear();
+            }
+            all.insert(r.dir.clone(), t);
+        }
+        given(built)
     }
 
     /// What the prune record names target dir `d` as: its storage-folder workspace, else `d`.
@@ -3544,6 +3604,7 @@ impl Janitor {
         let mut mine: Vec<TargetRecord> = (all.iter())
             .filter(|(r, ..)| dirs.contains(&r.dir) && !is_pool_slot(&r.dir))
             .map(|(r, at, _)| related(r, at, &all))
+            .filter(|r| !self.left_alone(r))
             .collect();
         mine.sort_by_key(|r| r.last_used);
         let idle: Vec<(TargetRecord, &'static str)> = (mine.into_iter())
@@ -3560,7 +3621,7 @@ impl Janitor {
             .collect();
         let mut held = 0;
         let enough = (idle.iter()).any(|(r, _)| {
-            held += budget::allocated_in(&r.dir);
+            held += budget::allocated_up_to(&r.dir, worth - held);
             held >= worth
         });
         if !enough {
@@ -3576,11 +3637,12 @@ impl Janitor {
                     journal.empty();
                 }
                 Ok(None) => {
+                    self.leave_alone(&r, BUSY_RETRY);
                     self.stats
                         .tidy_skipped_locked
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                Err(e) => self.refused(&r.dir, &e),
+                Err(e) => self.not_reclaimed(&r, &e),
             }
         }
     }
@@ -3818,7 +3880,8 @@ impl Janitor {
                 cands[i].superseded = (d.1.iter())
                     .map(|(p, rel)| sizes.bytes_of(&p.join(rel), now))
                     .sum();
-                little[i] = held(d) < budget::prune_least(budget);
+                let least = budget::prune_least(budget);
+                little[i] = held_up_to(d, least) < least;
             }
             let free = self.free(storage);
             let idle = self.budget_idle.on_drive(drive, free);
@@ -3850,7 +3913,8 @@ impl Janitor {
                 }
                 // Next to nothing in it (an emptied slot): the looks at every process that a
                 // reclaim takes would hold up those that free something.
-                if budget::allocated_in(&rec.dir) < budget::prune_least(budget) {
+                let least = budget::prune_least(budget);
+                if self.left_alone(rec) || budget::allocated_up_to(&rec.dir, least) < least {
                     continue;
                 }
                 // A pool slot is reclaimed under its lease, which every run of it holds.
@@ -3877,11 +3941,12 @@ impl Janitor {
                         journal.empty();
                     }
                     Ok(None) => {
+                        self.leave_alone(rec, BUSY_RETRY);
                         self.stats
                             .tidy_skipped_locked
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(e) => self.refused(&rec.dir, &e),
+                    Err(e) => self.not_reclaimed(rec, &e),
                 }
                 drop(lease);
             }
@@ -4096,7 +4161,7 @@ impl Janitor {
             if self.cut_short() || enough() {
                 return;
             }
-            if d.0.is_empty() || held(&d) < least {
+            if d.0.is_empty() || held_up_to(&d, least) < least {
                 continue;
             }
             let built = self.built(&c.dir, budget::last_built(&c.dir));
@@ -4365,7 +4430,7 @@ impl Janitor {
             }
         };
         let (all, _) = self.present();
-        lock(&self.refusals).retain(|d, _| all.iter().any(|(r, _, _)| r.dir == *d));
+        lock(&self.refusals).retain(|_, (_, until)| Instant::now() < *until);
         let mut volumes: BTreeMap<u64, Vec<(TargetRecord, &Path)>> = BTreeMap::new();
         for (r, at, dev) in &all {
             volumes
@@ -4395,6 +4460,9 @@ impl Janitor {
                 {
                     continue;
                 }
+                if !retry_all && self.left_alone(r) {
+                    continue;
+                }
                 let why = match self.judge(r, now, step.gone) {
                     Verdict::Reclaim(w @ "worktree gone") => w,
                     _ => match self.judge(r, now, step.idle) {
@@ -4415,21 +4483,11 @@ impl Janitor {
                     });
                     continue;
                 }
-                let left_alone = lock(&self.refusals)
-                    .get(&r.dir)
-                    .is_some_and(|(used, until)| *used == r.last_used && Instant::now() < *until);
-                if left_alone && !retry_all {
-                    continue;
-                }
-                let retry = |after: Duration| {
-                    lock(&self.refusals)
-                        .insert(r.dir.clone(), (r.last_used, Instant::now() + after));
-                };
                 // A run in a pool slot holds its lease between two builds too.
                 let slot = is_pool_slot(&r.dir);
                 let lease = slot.then(|| slot_lease(&r.dir)).flatten();
                 if slot && lease.is_none() {
-                    retry(BUSY_RETRY);
+                    self.leave_alone(r, BUSY_RETRY);
                     continue;
                 }
                 let done = reclaim(r, &journal);
@@ -4445,17 +4503,33 @@ impl Janitor {
                         let beside = r.dir.parent().unwrap_or(&r.dir);
                         free = self.free(beside).unwrap_or(free.saturating_add(bytes));
                     }
-                    Ok(None) => retry(BUSY_RETRY),
-                    Err(e) => {
-                        if e.kind() == io::ErrorKind::InvalidInput {
-                            retry(REFUSED_RETRY);
-                        }
-                        self.refused(&r.dir, &e);
-                    }
+                    Ok(None) => self.leave_alone(r, BUSY_RETRY),
+                    Err(e) => self.not_reclaimed(r, &e),
                 }
             }
         }
         self.targets.save_if_due();
+    }
+
+    /// Whether `r` was refused lately and not used since ([`REFUSED_RETRY`], [`BUSY_RETRY`]):
+    /// no pass looks into it again so soon.
+    fn left_alone(&self, r: &TargetRecord) -> bool {
+        let all = lock(&self.refusals);
+        (all.get(&r.dir))
+            .is_some_and(|(used, until)| r.last_used <= *used && Instant::now() < *until)
+    }
+
+    /// See [`Janitor::left_alone`]: for `long` from now.
+    fn leave_alone(&self, r: &TargetRecord, long: Duration) {
+        lock(&self.refusals).insert(r.dir.clone(), (r.last_used, Instant::now() + long));
+    }
+
+    /// Target dir `r` was not reclaimed, and why.
+    fn not_reclaimed(&self, r: &TargetRecord, e: &io::Error) {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            self.leave_alone(r, REFUSED_RETRY);
+        }
+        self.refused(&r.dir, e);
     }
 
     /// Report each trash dir that could not be deleted, once (`status`, `doctor`).
@@ -5219,6 +5293,9 @@ mod tests {
             refused(&record(t, &co, 40 * DAY), &j);
         }
         let ours = named("ours", None);
+        // What mmrc's build-script trampoline leaves there on a drive other than its own.
+        fs::write(ours.join(".mmrc-trampoline-2e3a-5c27-6b30-261e"), "x").unwrap();
+        fs::create_dir_all(ours.join(".mmrc-stamps")).unwrap();
         assert!(reclaimed(&record(&ours, &co, 40 * DAY), &j) > 0);
         let made = named("made", Some(&format!("{sig}# tag created by cargo.\n")));
         fs::write(made.join("report.html"), "1").unwrap();
@@ -6436,6 +6513,70 @@ mod tests {
         );
         j.run_now();
         assert!(!proj.exists() && !busy.exists(), "mmrc clean left them");
+    }
+
+    /// What every pass asks before it looks into a dir: whether it was refused lately, and not
+    /// used since. A drive's error is no refusal.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_refused_dir_is_left_alone_until_used_or_long_after() {
+        let td = tempfile::tempdir().unwrap();
+        let co = td.path().join("co");
+        fs::create_dir_all(&co).unwrap();
+        let j = janitor_with(td.path(), Vec::new(), |_| Some(u64::MAX));
+        let t = record(&target(td.path(), "t"), &co, 50 * DAY);
+        assert!(!j.left_alone(&t));
+        j.not_reclaimed(&t, &io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(!j.left_alone(&t));
+        j.not_reclaimed(&t, &io::Error::from(io::ErrorKind::InvalidInput));
+        assert!(j.left_alone(&t));
+        assert!(!j.left_alone(&record(&t.dir, &co, DAY)), "used since");
+        j.leave_alone(&t, Duration::ZERO);
+        assert!(!j.left_alone(&t), "long enough ago");
+    }
+
+    /// A dir once found built lately is not walked again to tell that it stays; one that would
+    /// go is.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_dir_found_built_lately_is_not_walked_again() {
+        let td = tempfile::tempdir().unwrap();
+        let co = td.path().join("co");
+        fs::create_dir_all(&co).unwrap();
+        let t = target(td.path(), "t");
+        let old = record(&t, &co, 9 * DAY);
+        let j = janitor_with(td.path(), vec![old.clone()], |_| Some(u64::MAX));
+        let now = SystemTime::now();
+        built_at(&t, now - DAY);
+        assert_eq!(j.judge(&old, now, 3 * DAY), Verdict::Keep);
+        built_at(&t, now - 9 * DAY);
+        assert_eq!(j.judge(&old, now, 3 * DAY), Verdict::Keep, "walked again");
+        assert_ne!(j.judge(&old, now + 5 * DAY, 3 * DAY), Verdict::Keep);
+        built_at(&t, now + 4 * DAY);
+        assert_eq!(j.judge(&old, now + 5 * DAY, 3 * DAY), Verdict::Keep);
+    }
+
+    /// The timer starts no budget pass soon after a long one; a change of the config does.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_timer_lets_a_drive_rest_after_a_long_pass() {
+        let td = tempfile::tempdir().unwrap();
+        let j = janitor_with(td.path(), Vec::new(), |_| Some(u64::MAX));
+        // No worker: what is asked for stays in the queue.
+        lock(&j.queue).running = true;
+        let asked = || std::mem::take(&mut lock(&j.queue).pending).budget;
+        j.budget();
+        assert!(asked());
+        *lock(&j.rests_until) = Some(Instant::now() + Duration::from_secs(600));
+        j.budget();
+        assert!(!asked());
+        *lock(&j.rests_until) = Some(Instant::now());
+        j.budget();
+        assert!(asked());
+        let minute = Duration::from_secs(60);
+        assert_eq!(pass_rest(minute, true), minute);
+        assert_eq!(pass_rest(minute, false), minute * PASS_REST);
+        assert_eq!(pass_rest(minute * 60, true), PASS_REST_MOST);
     }
 
     /// At start, trash of a recorded dir that no journal names goes, under the

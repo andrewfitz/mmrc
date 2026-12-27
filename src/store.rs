@@ -2301,12 +2301,20 @@ impl Store {
     pub fn refresh_charges(&self) {
         *lock(&self.measured) = Some(Instant::now());
         let blobs: Vec<Digest> = self.index().blobs.keys().copied().collect();
+        let n = blobs.len();
+        let mut dirs: BTreeMap<PathBuf, Vec<Digest>> = BTreeMap::new();
+        for d in blobs {
+            let mut dir = file_path(&self.root, false, Kind::Blob, &d);
+            dir.pop();
+            dirs.entry(dir).or_default().push(d);
+        }
+        let dirs: Vec<(PathBuf, Vec<Digest>)> = dirs.into_iter().collect();
         // A store has a million of them: on several threads.
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let threads = (cores / 2).clamp(1, 6);
-        let part = blobs.len().div_ceil(threads).max(PART_LEAST);
+        let threads = (cores / 2).clamp(1, 6).min(n.div_ceil(PART_LEAST).max(1));
+        let part = dirs.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {
-            let mut parts = blobs.chunks(part);
+            let mut parts = dirs.chunks(part);
             let mine = parts.next().unwrap_or_default();
             for p in parts {
                 let more = std::thread::Builder::new();
@@ -2324,18 +2332,32 @@ impl Store {
         lock(&self.measured).is_none_or(|t| t.elapsed() >= ago)
     }
 
-    fn measure_charges(&self, blobs: &[Digest]) {
-        for d in blobs {
-            let p = file_path(&self.root, false, Kind::Blob, d);
-            let private = fs::symlink_metadata(&p)
-                .ok()
-                .and_then(|m| private_bytes_of(&p, &m));
+    /// Measure the blobs of each of the store's `dirs`: a few calls for a dir where the system
+    /// tells all its files at once, else two for each blob.
+    fn measure_charges(&self, dirs: &[(PathBuf, Vec<Digest>)]) {
+        for (dir, blobs) in dirs {
+            let listed: HashMap<std::ffi::OsString, Option<u64>> =
+                (crate::sys::fs::list_counts(dir).into_iter().flatten())
+                    .map(|e| match e.links {
+                        0 | 1 => (e.name, e.unshared),
+                        _ => (e.name, Some(0)),
+                    })
+                    .collect();
+            let private = |d: &Digest| {
+                let p = file_path(&self.root, false, Kind::Blob, d);
+                let told = p.file_name().and_then(|n| listed.get(n));
+                told.copied().unwrap_or_else(|| private_bytes(&p))
+            };
+            let measured: Vec<Option<u64>> = blobs.iter().map(private).collect();
             #[cfg(any(test, feature = "test-hooks"))]
-            self.measures.fetch_add(1, Ordering::Relaxed);
+            self.measures
+                .fetch_add(blobs.len() as u64, Ordering::Relaxed);
             let mut ix = self.index();
-            match private {
-                Some(n) => ix.charge(d, n),
-                None => ix.uncharge(d),
+            for (d, private) in blobs.iter().zip(measured) {
+                match private {
+                    Some(n) => ix.charge(d, n),
+                    None => ix.uncharge(d),
+                }
             }
         }
     }

@@ -1114,13 +1114,27 @@ pub fn unit_paths(target: &Path, dead: &[UnitId]) -> Vec<(PathBuf, PathBuf)> {
 pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, PathBuf)>, u64) {
     let mut out = Vec::new();
     let mut with_files = 0;
-    let mut listed: HashMap<PathBuf, Vec<String>> = HashMap::new();
-    let mut list = |d: PathBuf| {
-        listed
-            .entry(d.clone())
-            .or_insert_with(|| entries(&d))
-            .clone()
+    /// The entries of a profile dir's `deps/` by their names up to a `.`, and those of its
+    /// `.fingerprint/` by the hash they end in: thousands each, looked up for each unit.
+    #[derive(Default)]
+    struct Files {
+        deps: HashMap<String, Vec<String>>,
+        prints: HashMap<String, Vec<String>>,
+    }
+    let list = |p: &Path| {
+        let mut l = Files::default();
+        for f in entries(&p.join("deps")) {
+            let stem = f.split('.').next().unwrap_or_default().to_string();
+            l.deps.entry(stem).or_default().push(f);
+        }
+        for f in entries(&p.join(".fingerprint")) {
+            if let Some((_, hash)) = f.rsplit_once('-') {
+                l.prints.entry(hash.to_string()).or_default().push(f);
+            }
+        }
+        l
     };
+    let mut listed: HashMap<&Path, Files> = HashMap::new();
     for u in dead {
         let p = &u.profile_dir;
         if !inside(target, p) {
@@ -1136,19 +1150,15 @@ pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, Path
             continue;
         }
         let base = format!("{}-{}", u.name, u.hash);
-        for f in list(p.join("deps")) {
-            let rest = f.strip_prefix("lib").and_then(|r| r.strip_prefix(&base));
-            let ours = f == base
-                || f.strip_prefix(&base).is_some_and(|r| r.starts_with('.'))
-                || rest.is_some_and(|r| r.starts_with('.'));
-            if ours {
-                out.push((p.to_path_buf(), Path::new("deps").join(f)));
-            }
+        let files = (listed.entry(p)).or_insert_with(|| list(p));
+        let lib = format!("lib{base}");
+        let named = |n: &str| files.deps.get(n).into_iter().flatten();
+        for f in named(&base).chain(named(&lib).filter(|f| **f != lib)) {
+            out.push((p.to_path_buf(), Path::new("deps").join(f)));
         }
-        let suffix = format!("-{}", u.hash);
-        for f in list(p.join(".fingerprint")) {
-            let d = p.join(".fingerprint").join(&f);
-            if f.ends_with(&suffix) && real_dir(&d) && fingerprint_of(&d, u) {
+        for f in files.prints.get(u.hash.as_str()).into_iter().flatten() {
+            let d = p.join(".fingerprint").join(f);
+            if real_dir(&d) && fingerprint_of(&d, u) {
                 out.push((p.to_path_buf(), Path::new(".fingerprint").join(f)));
             }
         }
@@ -1165,16 +1175,28 @@ pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, Path
     (out, with_files)
 }
 
-/// The newest modification time of `p` and everything under it, following no link.
-fn newest_mtime(p: &Path) -> Option<SystemTime> {
-    let m = fs::symlink_metadata(p).ok()?;
-    let mut t = m.modified().ok()?;
-    if m.is_dir() {
-        for e in fs::read_dir(p).ok()?.flatten() {
-            t = t.max(newest_mtime(&e.path())?);
-        }
+/// Whether dir `d` and everything under it, following no link, was last changed before
+/// `cutoff`: false at the first that was not, or can't be read.
+fn all_before(d: &Path, cutoff: SystemTime) -> bool {
+    let before = |p: &Path| {
+        let changed = fs::symlink_metadata(p).and_then(|m| m.modified());
+        changed.is_ok_and(|t| t < cutoff)
+    };
+    let Ok(ns) = cutoff.duration_since(SystemTime::UNIX_EPOCH) else {
+        return false;
+    };
+    let ns = i128::try_from(ns.as_nanos()).unwrap_or(i128::MAX);
+    if !before(d) {
+        return false;
     }
-    Some(t)
+    let Ok(all) = crate::sys::fs::list(d) else {
+        return false;
+    };
+    all.into_iter().all(|e| match e.stamp {
+        Some(s) => s.mtime_ns < ns,
+        None if e.kind == crate::sys::fs::Kind::Dir => all_before(&d.join(e.name), cutoff),
+        None => before(&d.join(e.name)),
+    })
 }
 
 /// The profile dirs of `target`: `<target>/<profile>` and `<target>/<triple>/<profile>`,
@@ -1213,7 +1235,7 @@ pub fn stale_incremental(target: &Path, cutoff: SystemTime) -> Vec<(PathBuf, Pat
                     && h.bytes()
                         .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
             });
-            if named && real_dir(&d) && newest_mtime(&d).is_some_and(|t| t < cutoff) {
+            if named && real_dir(&d) && all_before(&d, cutoff) {
                 out.push((p.clone(), Path::new("incremental").join(f)));
             }
         }
@@ -2400,5 +2422,11 @@ mod tests {
             ]
         );
         assert!(stale_incremental(&t, SystemTime::now() - DAY).is_empty());
+        // One file changed lately, deep in it, keeps a crate's.
+        let x = d.join("incremental/app-16mo1dbviimdo/s-hp6g9ktgez-1i8n1kx/x.bin");
+        let f = fs::File::options().write(true).open(x).unwrap();
+        f.set_modified(cutoff + DAY).unwrap();
+        let alib = PathBuf::from("incremental/alib-1xuhuxn4mnunq");
+        assert_eq!(stale_incremental(&t, cutoff), vec![(d.clone(), alib)]);
     }
 }

@@ -431,9 +431,8 @@ fn clone_from(source: &Path, out: &Path, tmp: &Path) -> io::Result<()> {
     }
 }
 
-/// The name prefix of [`copy_for`]'s copies.
-#[cfg(target_os = "macos")]
-const COPY_PREFIX: &str = ".mmrc-trampoline-";
+/// The name prefix of `copy_for`'s copies, at the top of a target dir.
+pub(crate) const COPY_PREFIX: &str = ".mmrc-trampoline-";
 
 /// A copy of `source` (mmrc, or its [`HELPER`]) in `out`'s target dir (else its dir), named
 /// for that file (inode, size, mtime): made once (written aside, then renamed in). Copies of

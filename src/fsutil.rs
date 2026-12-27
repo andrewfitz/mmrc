@@ -86,6 +86,17 @@ pub(crate) fn passwd_home() -> Option<std::path::PathBuf> {
 /// Total size of the files under `p` (0 if it can't be read; unreadable entries count 0).
 /// Symlinks are not followed: one counts its own size, as removing it frees.
 pub fn dir_size(p: &Path) -> u64 {
+    // A few calls read a dir's files' sizes there, where others take a call for each.
+    #[cfg(target_os = "macos")]
+    if let Ok(all) = crate::sys::fs::list(p) {
+        return (all.into_iter())
+            .map(|e| match e.stamp {
+                Some(s) => s.size,
+                None if e.kind == crate::sys::fs::Kind::Dir => dir_size(&p.join(e.name)),
+                None => std::fs::symlink_metadata(p.join(e.name)).map_or(0, |m| m.len()),
+            })
+            .sum();
+    }
     let Ok(rd) = std::fs::read_dir(p) else {
         return 0;
     };

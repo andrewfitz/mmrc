@@ -1708,23 +1708,24 @@ fn lacks_metadata(p: &Path) -> bool {
 
 /// [`dependency_files`], without the metadata beside an rlib.
 fn needed_libraries(a: &RustcArgs, links: bool) -> Vec<PathBuf> {
-    let all = every_library(a, links);
     let Some(needed) = closure(a) else {
-        return all;
+        return libraries(a, links, &|_| true);
     };
-    let is_needed = |p: &PathBuf| needed.contains(&p.with_extension(""));
-    let there: HashSet<PathBuf> = (all.iter().filter(|p| is_needed(p)))
-        .map(|p| p.with_extension(""))
-        .collect();
+    // Only these are looked at: a deps dir may hold thousands of others.
+    let found = libraries(a, links, &|p| needed.contains(&p.with_extension("")));
+    let there: HashSet<PathBuf> = found.iter().map(|p| p.with_extension("")).collect();
     if there.len() < needed.len() {
-        return all;
+        return libraries(a, links, &|_| true);
     }
-    all.into_iter().filter(is_needed).collect()
+    found
 }
 
-/// [`needed_libraries`], with every library in the `-L dependency=` dirs.
-fn every_library(a: &RustcArgs, links: bool) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = a.externs.iter().filter_map(|e| e.path.clone()).collect();
+/// [`needed_libraries`], with each library `wanted` in the `-L dependency=` dirs.
+fn libraries(a: &RustcArgs, links: bool, wanted: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = (a.externs.iter())
+        .filter_map(|e| e.path.clone())
+        .filter(|p| wanted(p))
+        .collect();
     let (want, other) = if links {
         ("rlib", "rmeta")
     } else {
@@ -1739,6 +1740,9 @@ fn every_library(a: &RustcArgs, links: bool) -> Vec<PathBuf> {
         };
         for e in rd.flatten() {
             let p = e.path();
+            if !wanted(&p) {
+                continue;
+            }
             let lib =
                 (p.file_name().and_then(|n| n.to_str())).is_some_and(|n| n.starts_with("lib"));
             let keep = match p.extension().and_then(|x| x.to_str()) {
