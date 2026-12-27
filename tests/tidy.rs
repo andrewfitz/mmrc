@@ -1176,6 +1176,68 @@ fn a_replaced_build_goes_at_once_and_nothing_is_built_again() {
     );
 }
 
+/// Where only the program itself is built again, what its dependencies' build scripts were built
+/// from stays while what no build used lately goes: the next build compiles nothing.
+#[test]
+fn what_a_build_script_was_built_from_stays_while_its_run_is_used() {
+    let budget = (1000 * MIB).to_string();
+    let env = [
+        ("MMRC_TEST_UNUSED_KEEP_MS", "1000"),
+        ("MMRC_TEST_STORAGE_BUDGET_BYTES", budget.as_str()),
+    ];
+    let r = Rig::start("", &env);
+    let ws = feature_ws(&r.w.root);
+    let t = r.w.target("t");
+    let write = |rel: &str, text: &str| {
+        let p = ws.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    let edit = |rel: &str, from: &str, to: &str| {
+        let text = std::fs::read_to_string(ws.join(rel)).unwrap();
+        assert!(text.contains(from), "{rel}: {text}");
+        write(rel, &text.replace(from, to));
+    };
+    // `a`'s build script needs `helper`; nothing needs `once`, a program built once.
+    edit("Cargo.toml", "\"app\"", "\"app\", \"helper\", \"once\"");
+    for (name, file, text) in [
+        ("helper", "lib.rs", "pub fn seven() -> u32 { 7 }\n"),
+        ("once", "main.rs", "fn main() { println!(\"once\"); }\n"),
+    ] {
+        let manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        write(&format!("{name}/Cargo.toml"), &manifest);
+        write(&format!("{name}/src/{file}"), text);
+    }
+    edit(
+        "a/Cargo.toml",
+        "[features]",
+        "[build-dependencies]\nhelper = { path = \"../helper\" }\n\n[features]",
+    );
+    edit(
+        "a/build.rs",
+        "fn main() {",
+        "fn main() {\n    helper::seven();",
+    );
+    r.cargo(&ws, &t, &["build", "-p", "app"]);
+    r.cargo(&ws, &t, &["build", "-p", "once"]);
+    if !build_dir_layout(&t, "a") {
+        return;
+    }
+    let once = unit_dirs(&t, "once");
+    std::thread::sleep(Duration::from_secs(2));
+    edit("app/src/main.rs", "a::v()", "a::v() + 1");
+    r.cargo(&ws, &t, &["build", "-p", "app"]);
+    r.until("the program built once pruned", || {
+        once.iter().all(|d| !d.exists())
+    });
+    assert_eq!(r.events()[0]["why"], "older or unused units");
+    let before = r.stat("requests");
+    r.cargo(&ws, &t, &["build", "-p", "app"]);
+    assert_eq!(r.stat("requests"), before, "compiled again");
+    assert_eq!(run_bin(&t, "app"), "8\n");
+}
+
 /// With nothing free on the drive a build still ends, its compiles one at a time, and `status`
 /// says why it is slow, in words and as a problem, until there is room again.
 #[test]

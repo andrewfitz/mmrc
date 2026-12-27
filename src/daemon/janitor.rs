@@ -2132,6 +2132,8 @@ const WHY_OLDER: &str = "older or unused units";
 const WHY_UNUSED: &str = "units no recent build used";
 /// The same, once a build has ended ([`Janitor::ended_pass`]).
 const WHY_REPLACED: &str = "units a newer build replaced";
+/// The names of pruned units a log line gives.
+const NAMES_LOGGED: usize = 12;
 
 /// The free space the janitor keeps on a volume of `volume` bytes: `min`, or 5% of the volume
 /// if that is more.
@@ -4197,8 +4199,9 @@ impl Janitor {
             .fetch_add(n, Ordering::Relaxed);
         self.stats.budget_bytes.fetch_add(bytes, Ordering::Relaxed);
         tracing::info!(
-            "storage: pruned {n} {what} in {} ({bytes} bytes)",
-            dir.display()
+            "storage: pruned {n} {what} in {} ({bytes} bytes): {}",
+            dir.display(),
+            tidy::some_names(units, NAMES_LOGGED)
         );
         self.maintenance
             .report(format!("pruned {n} {what} in {}", dir.display()));

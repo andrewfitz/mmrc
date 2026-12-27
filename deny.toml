@@ -9,6 +9,10 @@ ignore = [
     # serial or AVX2 backend, which the advisory does not affect. The fixed 5.1 needs spake2 0.5,
     # of which there is only a pre-release: take both, with ed25519-dalek 3, once it is out.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.x; mmrc builds on stable; no release of spake2 takes the fixed 5.1 yet" },
+    # zbus 5: a program of the user's own session can stop the tray icon of `mmrc menubar` on Linux
+    # from answering; nothing else uses zbus. The fixed 6.9 needs ksni 0.4 (other names, another
+    # menu protocol) and Rust 1.89: move to both once that has been tried on the common desktops.
+    { id = "RUSTSEC-2026-0724", reason = "only the Linux tray icon, on the user's own session bus; the fix needs ksni 0.4 and Rust 1.89" },
 ]
 
 [licenses]

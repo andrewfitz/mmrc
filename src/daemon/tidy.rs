@@ -691,7 +691,8 @@ pub fn extern_kind(p: &Path) -> Option<String> {
 
 /// The units that can go: each has a record (a), a newer unit of the same name and
 /// kind in the same profile dir (b), was neither seen nor referenced within `keep_for` (c),
-/// and can't be reached through recorded inputs from a kept unit (d): one seen or referenced
+/// and can't be reached through recorded inputs, or from a build script's run to the script's
+/// compile, from a kept unit (d): one seen or referenced
 /// within `keep_for`, one of the newest build of its profile dir, or one no newer unit
 /// supersedes. A unit of the newest build is never dead, however long ago it was seen; a check
 /// unit never supersedes a build unit, nor the other way round ([`UnitRecord::kind`]).
@@ -763,7 +764,7 @@ pub fn replaced_units(
         let goes = match r.target {
             // Named by what was built from it, never asked for.
             TARGET_UNKNOWN => r.uses.is_empty() && r.kind == KIND_RUN && consumed.contains(&r.id),
-            _ if r.kind.contains(" build_script_") || !r.uses.iter().all(old) => false,
+            _ if compiles_build_script(r) || !r.uses.iter().all(old) => false,
             TARGET_DEPENDENCY => consumed.contains(&r.id),
             target => r.uses.iter().all(|u| {
                 let asked = (commands.entry(u.command)).or_insert_with(|| wanted(u.command));
@@ -998,9 +999,31 @@ fn not_kept(
     })
 }
 
+/// The compile of a build script.
+fn compiles_build_script(r: &UnitRecord) -> bool {
+    r.kind.contains(" build_script_")
+}
+
+/// Whether build script run `run` can be one of the script compiled as `compile`: a unit of the
+/// same package, built for the host in the same target dir (`<target>/<profile>`, where a run
+/// for another platform is in `<target>/<triple>/<profile>`). No request tells which it is.
+fn may_run(run: &UnitId, compile: &UnitId) -> bool {
+    let (r, c) = (&run.profile_dir, &compile.profile_dir);
+    let target = c.parent();
+    run.name == compile.name
+        && r.file_name() == c.file_name()
+        && (r.parent() == target || r.parent().and_then(Path::parent) == target)
+}
+
 /// The records of units neither `kept` nor, through any number of others, inputs of a kept one.
+/// A build script's run is built from the script's compile: without that, or what the script was
+/// built from, cargo makes the script again, runs it, and builds all that needs the run.
 fn unreached(records: &[Arc<UnitRecord>], kept: impl Fn(&UnitRecord) -> bool) -> Vec<UnitId> {
     let by_id: HashMap<&UnitId, &UnitRecord> = records.iter().map(|r| (&r.id, &**r)).collect();
+    let mut scripts: HashMap<&str, Vec<&UnitId>> = HashMap::new();
+    for r in records.iter().filter(|r| compiles_build_script(r)) {
+        scripts.entry(&r.id.name).or_default().push(&r.id);
+    }
     let mut reachable: HashSet<&UnitId> = HashSet::new();
     let mut todo: Vec<&UnitId> = (records.iter())
         .filter(|r| kept(r))
@@ -1012,6 +1035,10 @@ fn unreached(records: &[Arc<UnitRecord>], kept: impl Fn(&UnitRecord) -> bool) ->
         }
         if let Some(r) = by_id.get(id) {
             todo.extend(r.inputs.iter().filter(|i| !reachable.contains(i)));
+            if r.kind == KIND_RUN {
+                let of_package = scripts.get(id.name.as_str()).into_iter().flatten();
+                todo.extend(of_package.filter(|c| may_run(id, c)));
+            }
         }
     }
     let mut dead: Vec<UnitId> = records
@@ -1173,6 +1200,16 @@ pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, Path
     out.sort();
     out.dedup();
     (out, with_files)
+}
+
+/// Some of `units` by name, for a log line: each name once, `most` of them at most.
+pub fn some_names(units: &[UnitId], most: usize) -> String {
+    let names: std::collections::BTreeSet<&str> = units.iter().map(|u| u.name.as_str()).collect();
+    let mut out: Vec<&str> = names.iter().copied().take(most).collect();
+    if names.len() > most {
+        out.push("...");
+    }
+    out.join(", ")
 }
 
 /// Whether dir `d` and everything under it, following no link, was last changed before
@@ -1872,6 +1909,58 @@ mod tests {
         ));
         let got = dead(&h);
         assert!(!got.contains(&run1) && !got.contains(&am), "{got:?}");
+    }
+
+    /// A build script's run that is kept keeps the script's compile, and so what only the script
+    /// was built from: without that cargo makes them all again, and all that is built on them.
+    #[test]
+    fn a_kept_run_keeps_what_its_build_script_was_built_from() {
+        let now = SystemTime::now();
+        let (host, cross) = ("/t/debug", "/t/some-triple/debug");
+        let old = |id: &UnitId, kind: &str, inputs: &[&UnitId]| {
+            Arc::new(rec(now, id, kind, 9 * DAY, Some(9 * DAY), 1, inputs))
+        };
+        let unused = |records: &[Arc<UnitRecord>]| unused_units(records, now, DAY);
+        for profile in [host, cross] {
+            let helper = uid(host, "helper", "00000000000000a1");
+            let script = uid(host, "sys", "00000000000000a2");
+            let run = uid(profile, "sys", "00000000000000a3");
+            let sys = uid(profile, "sys", "00000000000000a4");
+            let app = uid(profile, "app", "00000000000000a5");
+            // Of a package nothing kept runs the script of, and of another target dir.
+            let (gone, only) = (
+                uid(host, "gone", "00000000000000b1"),
+                uid(host, "only", "00000000000000b2"),
+            );
+            let elsewhere = uid("/u/debug", "sys", "00000000000000b3");
+            let mut records = vec![
+                old(&helper, "lib helper", &[]),
+                old(&script, "bin build_script_build", &[&helper]),
+                Arc::new(rec(now, &run, KIND_RUN, 9 * DAY, None, 0, &[])),
+                old(&sys, "lib sys", &[&run]),
+                old(&only, "lib only", &[]),
+                old(&gone, "bin build_script_build", &[&only]),
+                old(&elsewhere, "bin build_script_build", &[]),
+            ];
+            let newest = |id: &UnitId| Arc::new(rec(now, id, "lib x", DAY, Some(DAY / 2), 2, &[]));
+            // Each dir has a newer build, which keeps nothing by itself.
+            records.push(newest(&uid(host, "x", "00000000000000c1")));
+            records.push(newest(&uid("/u/debug", "x", "00000000000000c2")));
+            records.push(newest(&uid(cross, "x", "00000000000000c3")));
+            let mut all = vec![&helper, &script, &run, &sys, &only, &gone, &elsewhere];
+            all.sort();
+            assert_eq!(unused(&records).iter().collect::<Vec<_>>(), all);
+            records.push(Arc::new(rec(
+                now,
+                &app,
+                "bin app",
+                DAY,
+                Some(DAY / 2),
+                2,
+                &[&sys],
+            )));
+            assert_eq!(unused(&records), vec![gone, only, elsewhere], "{profile}");
+        }
     }
 
     /// A unit goes once every command that asked for it has built with another unit of the same
