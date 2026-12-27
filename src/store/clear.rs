@@ -209,9 +209,13 @@ impl Store {
 
     /// The part of [`Store::set_aside`] under every lock: a few renames.
     fn swap(&self, places: &[(bool, Kind, [PathBuf; 3])]) -> io::Result<()> {
-        // Blobs are put in place under their own lock, the rest under the index's.
+        // Blobs are put in place under their own lock, the rest as work.
         let _blobs: Vec<_> = self.blob_locks.iter().map(lock).collect();
-        let mut ix = self.index();
+        self.with_none_in_work(|ix| self.swap_with(ix, places))
+    }
+
+    /// [`Store::swap`], with nothing in work.
+    fn swap_with(&self, ix: &mut Index, places: &[(bool, Kind, [PathBuf; 3])]) -> io::Result<()> {
         for (i, (_, _, [dir, old, new])) in places.iter().enumerate() {
             // A write makes sure of its shard dir before it asks for a lock, and may have made the
             // dir anew in between: it is empty, and the new one has that shard dir too.
@@ -283,17 +287,13 @@ impl Store {
         let mut turns = Turns::default();
         let mut each = |kind: Kind, d: &Digest| {
             turns.hold(|| {
-                let mut ix = self.index();
-                let (freed, left) = match kind {
-                    Kind::Entry => (self.drop_entry(&mut ix, d), ix.entries.contains_key(d)),
-                    Kind::Manifest => {
-                        (self.drop_manifest(&mut ix, d), ix.manifests.contains_key(d))
-                    }
-                    Kind::Blob if !ix.unused(d) => (0, false),
-                    Kind::Blob => (self.drop_blob(&mut ix, d), ix.blobs.contains_key(d)),
+                let gone = match kind {
+                    Kind::Entry => self.drop_entry(d, |_| true),
+                    Kind::Manifest => self.drop_manifest(d, |_| true),
+                    Kind::Blob => self.drop_blob(d, |ix| ix.unused(d)),
                 };
-                cleared.freed.fetch_add(freed, Ordering::Relaxed);
-                if left {
+                cleared.freed.fetch_add(gone.freed, Ordering::Relaxed);
+                if gone.stayed {
                     let p = file_path(&self.root, false, kind, d);
                     cleared.fail(&p, &io::Error::other("it is in use"));
                 }

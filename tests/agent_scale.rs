@@ -1673,8 +1673,13 @@ fn killed_wrapper_keeps_slot_until_rustc_exits() {
     wait_for("the next compile queued", || waiting(&b.dir) == 1);
     assert!(kill_pid(leader.0[0].pid));
     let _ = leader.wait();
-    while !end.exists() {
-        assert_eq!(slots(&b.dir), (1, 1), "the slot follows the rustc");
+    loop {
+        let now = slots(&b.dir);
+        // It may have ended since the daemon was asked, not before.
+        if end.exists() {
+            break;
+        }
+        assert_eq!(now, (1, 1), "the slot follows the rustc");
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(next.wait(), [0], "{}", b.stderr_of(1));

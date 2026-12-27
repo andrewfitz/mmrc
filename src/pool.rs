@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A held exclusive lock on a slot, and the shared lock on its pool base ([`BASE_LOCK`]);
 /// released when dropped (fd close).
@@ -1207,9 +1207,59 @@ fn last_used(dir: &Path) -> SystemTime {
 fn all_slots(pool_root: &Path) -> std::io::Result<Vec<Slot>> {
     let mut v = unmeasured_slots(pool_root)?;
     for s in &mut v {
-        s.bytes = dir_size(&s.dir);
+        s.bytes = slot_bytes(s);
     }
     Ok(v)
+}
+
+/// What a slot took when it was last walked.
+#[derive(Clone, Copy, Debug)]
+struct SlotSize {
+    /// Its last use then.
+    used: SystemTime,
+    at: Instant,
+    bytes: u64,
+}
+
+/// The slots walked, by dir: a walk reads the metadata of every file of a slot, and on a nearly
+/// full drive, the slowest there is, a pass goes over them each minute.
+static SLOT_SIZES: Mutex<std::collections::BTreeMap<PathBuf, SlotSize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// One walk at a time: who waits for it finds the slots it walked known.
+static WALKING: Mutex<()> = Mutex::new(());
+
+/// How long a slot's size holds once the slot was used again, and while it was not.
+const SIZE_HOLDS: (Duration, Duration) = (Duration::from_secs(10 * 60), Duration::from_secs(3600));
+
+/// The size of slot `s` as last walked, if it still holds ([`SIZE_HOLDS`], or `any` time).
+fn known_bytes(s: &Slot, any: bool) -> Option<u64> {
+    let sizes = SLOT_SIZES.lock().unwrap_or_else(|p| p.into_inner());
+    let n = sizes.get(&s.dir)?;
+    let holds = if n.used == s.used {
+        SIZE_HOLDS.1
+    } else {
+        SIZE_HOLDS.0
+    };
+    (any || n.at.elapsed() < holds).then_some(n.bytes)
+}
+
+/// The bytes slot `s` takes, walked only if they are not known.
+fn slot_bytes(s: &Slot) -> u64 {
+    if let Some(n) = known_bytes(s, false) {
+        return n;
+    }
+    let _one = WALKING.lock().unwrap_or_else(|p| p.into_inner());
+    known_bytes(s, false).unwrap_or_else(|| {
+        let n = SlotSize {
+            used: s.used,
+            at: Instant::now(),
+            bytes: dir_size(&s.dir),
+        };
+        let mut sizes = SLOT_SIZES.lock().unwrap_or_else(|p| p.into_inner());
+        sizes.insert(s.dir.clone(), n);
+        n.bytes
+    })
 }
 
 /// [`all_slots`] without their sizes (0), which take minutes on a busy drive.
@@ -1286,13 +1336,13 @@ pub fn evict_pools_short(cfg: &Config, short: u64) -> std::io::Result<u64> {
         if !(idle || room) {
             return true;
         }
-        s.bytes = dir_size(&s.dir);
+        s.bytes = known_bytes(s, true).unwrap_or_else(|| slot_bytes(s));
         let n = remove_slot(s);
         freed += n;
         n < s.bytes
     });
     for s in &mut slots {
-        s.bytes = dir_size(&s.dir);
+        s.bytes = slot_bytes(s);
     }
     let mut total: u64 = slots.iter().map(|s| s.bytes).sum();
     for s in &slots {
@@ -1318,6 +1368,7 @@ fn remove_slot(s: &Slot) -> u64 {
     if !flock(&lock, crate::sys::LOCK_EX | crate::sys::LOCK_NB) || last_used(&s.dir) > s.used {
         return 0;
     }
+    (SLOT_SIZES.lock().unwrap_or_else(|p| p.into_inner())).remove(&s.dir);
     match std::fs::remove_dir_all(&s.dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2266,6 +2317,24 @@ mod tests {
         assert!(!oldest.exists() && old.exists() && fresh.exists());
         assert_eq!(evict_pools_short(&cfg, 1 << 30).unwrap(), 1 << 20);
         assert!(!old.exists() && fresh.exists(), "used just now");
+    }
+
+    /// A pass each minute does not walk a slot again that nobody used since.
+    #[test]
+    fn a_slot_is_walked_once_while_it_is_not_used() {
+        let d = tempfile::tempdir().unwrap();
+        let pools = d.path().join("pools");
+        let base = pools.join("0123456789abcdef");
+        let dir = slot_of(&base, 0, 1 << 20, Duration::from_secs(60));
+        let size = || all_slots(&pools).unwrap()[0].bytes;
+        assert_eq!(size(), 1 << 20);
+        std::fs::write(dir.join("debug/more"), "more").unwrap();
+        assert_eq!(size(), 1 << 20, "as known");
+        let long_ago = Instant::now().checked_sub(SIZE_HOLDS.0).unwrap();
+        SLOT_SIZES.lock().unwrap().get_mut(&dir).unwrap().at = long_ago;
+        assert_eq!(size(), 1 << 20, "not used since");
+        File::create(dir.with_extension("last-used")).unwrap();
+        assert_eq!(size(), (1 << 20) + 4);
     }
 
     /// A pool base for checkout `root` (made, then deleted) under `pools`, used once: slot 0

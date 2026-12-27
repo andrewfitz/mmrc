@@ -561,7 +561,7 @@ mod tests {
         used(&root, Kind::Entry, [1; 32], day);
         put(&other, 20, &["new", "shared"]);
         assert!(other.get(&[2; 32]).is_some());
-        other.drop_entry(&mut other.index(), &[3; 32]);
+        other.drop_entry(&[3; 32], |_| true);
         drop(other);
         fs::remove_file(file_path(&root, false, Kind::Entry, &[4; 32])).unwrap();
 
@@ -708,7 +708,7 @@ mod tests {
                             s.get(&[k; 32]);
                         }
                         if n.is_multiple_of(7) {
-                            s.drop_entry(&mut s.index(), &[k; 32]);
+                            s.drop_entry(&[k; 32], |_| true);
                         }
                         n += 1;
                     }

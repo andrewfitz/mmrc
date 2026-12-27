@@ -193,12 +193,14 @@ impl Store {
             turns.hold(|| old = self.index().superseded(t));
             for k in old {
                 turns.hold(|| {
-                    let mut ix = self.index();
+                    let mut old = false;
                     // Unless it was claimed or used since.
-                    if ix.superseded(t).contains(&k) {
-                        freed += self.drop_entry(&mut ix, &k);
-                        n += u64::from(!ix.entries.contains_key(&k));
-                    }
+                    let gone = self.drop_entry(&k, |ix| {
+                        old = ix.superseded(t).contains(&k);
+                        old
+                    });
+                    freed += gone.freed;
+                    n += u64::from(old && !gone.stayed);
                 });
             }
         }
@@ -264,13 +266,15 @@ impl Store {
         let (mut n, mut freed) = (0, 0);
         for (k, when) in left {
             turns.hold(|| {
-                let mut ix = self.index();
-                let same = ix.entries.get(&k).is_some_and(|it| it.atime == when);
+                let mut old = false;
                 // Unless it was claimed or used since.
-                if same && !ix.current.claimed(&k) {
-                    freed += self.drop_entry(&mut ix, &k);
-                    n += u64::from(!ix.entries.contains_key(&k));
-                }
+                let gone = self.drop_entry(&k, |ix| {
+                    let same = ix.entries.get(&k).is_some_and(|it| it.atime == when);
+                    old = same && !ix.current.claimed(&k);
+                    old
+                });
+                freed += gone.freed;
+                n += u64::from(old && !gone.stayed);
             });
         }
         let more = self.drop_superseded();

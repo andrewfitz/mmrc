@@ -38,6 +38,7 @@ use std::time::{Duration, Instant, SystemTime};
 mod clear;
 mod current;
 mod saved;
+mod work;
 
 pub use clear::{Cleared, clean_root, remove_aside};
 pub use current::wait_superseded;
@@ -176,6 +177,8 @@ struct Index {
     changes: u64,
     /// Which entries are current for which checkout.
     current: current::Current,
+    /// The files being removed or put in place. Kept across rebuilds.
+    works: work::Works,
 }
 
 impl IndexedEntry {
@@ -412,6 +415,8 @@ struct Shared {
     index: Mutex<Index>,
     /// Notified when a walk finishes.
     built: Condvar,
+    /// Notified when a file's work ends that someone waits for ([`work::InWork`]).
+    worked: Condvar,
     /// Entry files read (by the walk and by lookups), for tests.
     #[cfg(feature = "test-hooks")]
     entry_reads: AtomicU64,
@@ -464,7 +469,8 @@ pub struct Store {
     cap_bytes: AtomicU64,
     /// See [`Store::set_cap_waits`].
     cap_waits: AtomicBool,
-    manifest_lock: Mutex<()>,
+    /// One per shard dir of manifests: held from reading a manifest until it is written again.
+    manifest_locks: [Mutex<()>; 256],
     /// One per shard dir of blobs ([`Store::blob_lock`]).
     blob_locks: [Mutex<()>; 256],
     shared: Arc<Shared>,
@@ -494,6 +500,9 @@ pub struct Store {
     /// While an eviction pass measures a batch: the private bytes (see [`private_bytes`]) of
     /// the files deleted, and whether one was unknown.
     tally: Mutex<Option<(u64, bool)>>,
+    /// Tests: each file takes this many ms to delete.
+    #[cfg(test)]
+    slow: AtomicU64,
     /// Bytes restores copied where a clone was not possible.
     plain_copied: AtomicU64,
     /// The encryption switch and key, shared with the daemon's other stores.
@@ -707,7 +716,7 @@ impl PendingGuard<'_> {
     /// Hold `blobs` too, until the guard drops: a remote job's outputs, from before they are
     /// checked for and pulled until their entry is stored.
     pub fn hold(&mut self, blobs: &[Digest]) {
-        let mut ix = self.store.index();
+        let mut ix = self.store.index_with(blobs);
         for d in blobs {
             *ix.pending.entry(*d).or_default() += 1;
         }
@@ -751,9 +760,8 @@ const PART_LEAST: usize = 1000;
 /// evicted again for the free-space floor ([`Store::resting`]).
 const EVICT_REST: u32 = 20;
 
-/// How long an eviction pass had a store's index locked since it last let others at it. Files are
-/// deleted under that lock, so on a busy drive a pass that took it again at once would keep
-/// every lookup and write of the machine waiting: it rests as long as it held it.
+/// How long an eviction pass has deleted files since it last let others at the drive: it rests as
+/// long as that took, so that on a busy drive the machine's compiles get their share of it.
 #[derive(Default)]
 struct Turns(Duration);
 
@@ -771,7 +779,7 @@ impl Turns {
         }
     }
 
-    /// [`Turns::rest`], then `f`, which locks the index.
+    /// [`Turns::rest`], then `f`, which deletes files.
     fn hold(&mut self, f: impl FnOnce()) {
         self.rest();
         let began = Instant::now();
@@ -1584,7 +1592,7 @@ impl Store {
             root: root.to_path_buf(),
             cap_bytes: AtomicU64::new(cap_bytes),
             cap_waits: AtomicBool::new(false),
-            manifest_lock: Mutex::new(()),
+            manifest_locks: [const { Mutex::new(()) }; 256],
             blob_locks: [const { Mutex::new(()) }; 256],
             shared: Arc::new(Shared {
                 index: Mutex::new(Index {
@@ -1592,6 +1600,7 @@ impl Store {
                     ..Index::default()
                 }),
                 built: Condvar::new(),
+                worked: Condvar::new(),
                 #[cfg(feature = "test-hooks")]
                 entry_reads: AtomicU64::new(0),
                 #[cfg(test)]
@@ -1609,6 +1618,8 @@ impl Store {
             floor_cut: AtomicU64::new(0),
             emergency: AtomicBool::new(false),
             tally: Mutex::new(None),
+            #[cfg(test)]
+            slow: AtomicU64::new(0),
             plain_copied: AtomicU64::new(0),
             sealed_seen: AtomicBool::new(root.join(SEALED).is_dir()),
             sealing,
@@ -1693,9 +1704,9 @@ impl Store {
         self.converted_for.load(Ordering::Relaxed) != self.sealing.epoch()
     }
 
-    /// A file was just put in place in the sealed tree (`sealed`) or the plain one, under the
-    /// index lock. Its write may have begun before the switch changed (a long copy, a peer's
-    /// transfer): in the wrong tree, it is [`Store::convert_tick`]'s to move.
+    /// A file was just put in place in the sealed tree (`sealed`) or the plain one. Its
+    /// write may have begun before the switch changed (a long copy, a peer's transfer): in the
+    /// wrong tree, it is [`Store::convert_tick`]'s to move.
     fn placed(&self, sealed: bool) {
         if sealed {
             self.sealed_seen.store(true, Ordering::Relaxed);
@@ -1708,7 +1719,7 @@ impl Store {
     /// Move up to about `budget` bytes (of plaintext) of files into the tree the switch says:
     /// sealing plain files while it is on, opening sealed ones while it is off, a shard dir at
     /// a time (blobs, then entries, then manifests). Each file moves atomically: the new one
-    /// is linked into place and the old one removed under the index lock, keeping its mtime
+    /// is linked into place and the old one removed with no one else at it, keeping its mtime
     /// (its last use); reads find one or the other meanwhile. A file that doesn't hash to its
     /// name, or doesn't open, is corrupt and removed. Nothing moves without the key. Once a
     /// round over every shard finds nothing to move, nothing is done until the switch or the
@@ -1864,8 +1875,7 @@ impl Store {
             let _ = crate::sys::fs::remove_file(&tmp);
             return res;
         }
-        let _g = (kind == Kind::Manifest)
-            .then(|| self.manifest_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let _g = (kind == Kind::Manifest).then(|| lock(&self.manifest_locks[usize::from(d[0])]));
         let mut raw = Vec::new();
         f.read_to_end(&mut raw)?;
         let (out, len) = if to_sealed {
@@ -1877,13 +1887,13 @@ impl Store {
                     (plain, n)
                 }
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                    let mut ix = self.index();
+                    let work = self.work_on(kind, d);
                     let _ = crate::sys::fs::remove_file(&from);
                     if !to.exists() {
-                        match kind {
+                        work.done(|ix| match kind {
                             Kind::Entry => drop(ix.remove_entry(d)),
                             _ => drop(ix.remove_manifest(d)),
-                        }
+                        });
                     }
                     return Ok(0);
                 }
@@ -1900,7 +1910,7 @@ impl Store {
             if let Some(f) = BEFORE_MOVE.with(|h| h.take()) {
                 f();
             }
-            let _ix = self.index();
+            let _work = self.work_on(kind, d);
             // Evicted or dropped since it was read: it does not come back.
             if !from.exists() {
                 return Ok(0);
@@ -1960,10 +1970,8 @@ impl Store {
             .collect();
         let mut freed = 0;
         for k in keys {
-            let mut ix = self.index();
-            if ix.entries.get(&k).is_some_and(|it| it.locked) {
-                freed += self.drop_entry(&mut ix, &k);
-            }
+            let locked = |ix: &Index| ix.entries.get(&k).is_some_and(|it| it.locked);
+            freed += self.drop_entry(&k, locked).freed;
         }
         freed
     }
@@ -2013,8 +2021,9 @@ impl Store {
     }
 
     /// Write `plain`, the contents of the file of `kind` named `d`, into the tree the switch
-    /// says (sealed there), removing its copy in the other tree; `update` runs with the rename,
-    /// under the index lock, and is told the new file's [`stamp_of`].
+    /// says (sealed there), removing its copy in the other tree: atomically, via `tmp/`. The file
+    /// is in work ([`Store::work_on`]) from the rename until `update`, told its [`stamp_of`], has
+    /// indexed it.
     fn write_meta(
         &self,
         kind: Kind,
@@ -2033,13 +2042,25 @@ impl Store {
         };
         let dst = file_path(&self.root, key.is_some(), kind, d);
         let other = (self.sealed_seen()).then(|| file_path(&self.root, key.is_none(), kind, d));
-        self.write_atomic(&dst, bytes, |ix, stamp| {
+        let tmp = self.write_tmp(bytes)?;
+        let res = (|| {
+            let stamp = stamp_of(&fs::metadata(&tmp)?);
+            if let Some(p) = dst.parent() {
+                make_shard_dir(p)?;
+            }
+            let work = self.work_on(kind, d);
+            crate::sys::fs::rename(&tmp, &dst)?;
             self.placed(key.is_some());
             if let Some(o) = other {
                 let _ = crate::sys::fs::remove_file(o);
             }
-            update(ix, stamp)
-        })
+            work.done(|ix| update(ix, stamp));
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = crate::sys::fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn root(&self) -> &Path {
@@ -2243,7 +2264,7 @@ impl Store {
         it.atime = mtime(&md).max(was.0);
         let mut ix = self.index();
         // Used, replaced or deleted meanwhile: looked at in the next round.
-        if indexed(&ix) != Some(was) {
+        if indexed(&ix) != Some(was) || ix.works.has(Kind::Entry, k) {
             return false;
         }
         let Some(old) = ix.entries.get_mut(k) else {
@@ -2599,25 +2620,27 @@ impl Store {
     /// replaced since), and every entry naming it. True if it was removed.
     fn drop_corrupt(&self, d: &Digest, p: &Path, hashed: Seen) -> bool {
         let _one = self.blob_lock(d);
-        let mut ix = self.index();
         let same = hashed.is_some() && seen_path(p) == hashed;
         if !same {
             return false;
         }
-        let keys: Vec<Digest> = (ix.entries.iter())
+        let keys: Vec<Digest> = (self.index().entries.iter())
             .filter(|(_, it)| it.blobs.contains(d))
             .map(|(k, _)| *k)
             .collect();
         for k in keys {
-            self.drop_entry(&mut ix, &k);
+            self.drop_entry(&k, |ix| {
+                (ix.entries.get(&k)).is_some_and(|it| it.blobs.contains(d))
+            });
         }
         // Gone with its last entry, unless an ingest holds it: it goes all the same.
+        let work = self.work_on(Kind::Blob, d);
         if p.exists() {
             if crate::sys::fs::remove_file(p).is_err() {
                 return false;
             }
             if self.blob_file(d).is_none() {
-                ix.remove_blob(d);
+                work.done(|ix| ix.remove_blob(d));
             }
         }
         true
@@ -2766,36 +2789,11 @@ impl Store {
         file_path(&self.root, false, Kind::Manifest, k)
     }
 
-    /// Atomically write `bytes` to `dst` via `tmp/`; the rename and `update` happen together
-    /// under the index lock. `update` is told the new file's [`stamp_of`].
-    fn write_atomic(
-        &self,
-        dst: &Path,
-        bytes: &[u8],
-        update: impl FnOnce(&mut Index, u64),
-    ) -> io::Result<()> {
-        let tmp = self.write_tmp(bytes)?;
-        let res = (|| {
-            let stamp = stamp_of(&fs::metadata(&tmp)?);
-            if let Some(p) = dst.parent() {
-                make_shard_dir(p)?;
-            }
-            let mut ix = self.index();
-            crate::sys::fs::rename(&tmp, dst)?;
-            update(&mut ix, stamp);
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = crate::sys::fs::remove_file(&tmp);
-        }
-        res
-    }
-
     /// Hold `blobs` against eviction until the guard drops: an ingest holds the blobs it stores
     /// until it has stored the entry that uses them. The guard's own `put_blob` holds each blob
     /// it stores.
     pub fn pending(&self, blobs: &[Digest]) -> PendingGuard<'_> {
-        let mut ix = self.index();
+        let mut ix = self.index_with(blobs);
         for d in blobs {
             *ix.pending.entry(*d).or_default() += 1;
         }
@@ -2826,7 +2824,7 @@ impl Store {
     ) -> io::Result<Digest> {
         let hold = |d: Digest| {
             if let Some(held) = held {
-                *self.index().pending.entry(d).or_default() += 1;
+                *self.index_with(&[d]).pending.entry(d).or_default() += 1;
                 held.push(d);
             }
         };
@@ -3223,8 +3221,8 @@ impl Store {
 
     /// Look up an entry, refreshing its access time. An entry that doesn't parse (or, sealed,
     /// doesn't open), or one of whose blobs is missing or has the wrong size, yields `None` and
-    /// is deleted. Its blobs are checked again under the index lock first (blobs are installed
-    /// and moved between trees under it), and its file is deleted only if it still holds what
+    /// is deleted. Its blobs are checked again under their locks first (blobs are installed
+    /// and moved between trees under them), and its file is deleted only if it still holds what
     /// was read (a put may have replaced it). One whose file is gone is forgotten; one that
     /// can't be read for another reason (out of file descriptors, no key for a sealed one, ...)
     /// is a miss and stays, as do the references to its blobs. A conversion cut short leaves a
@@ -3241,9 +3239,9 @@ impl Store {
         // What was indexed is the deleted file's: its blobs may be unknown.
         let mut it = IndexedEntry::of(&e, encode_entry(&e).map_or(0, |b| b.len() as u64));
         it.protected = true;
-        let mut ix = self.index();
+        let work = self.work_on(Kind::Entry, key);
         if self.meta_exists(Kind::Entry, key) {
-            ix.insert_entry(*key, it);
+            work.done(|ix| ix.insert_entry(*key, it));
         }
         Some(e)
     }
@@ -3254,10 +3252,13 @@ impl Store {
         let (read, path) = match self.read_meta(Kind::Entry, key) {
             Ok(m) => (Some(m.bytes), m.path),
             Err(e) if e.kind() == io::ErrorKind::NotFound && !is_key_unavailable(&e) => {
-                let mut ix = self.index();
-                // Unless a put renamed it into place since (renames happen under the lock).
-                if !self.meta_exists(Kind::Entry, key) {
-                    ix.remove_entry(key);
+                // Most lookups that miss ask for what was never there. What is indexed is forgotten,
+                // unless a put renamed it into place since.
+                let indexed = |ix: &Index| ix.entries.contains_key(key);
+                if let Some(work) = self.work_on_if(Kind::Entry, key, indexed)
+                    && !self.meta_exists(Kind::Entry, key)
+                {
+                    work.done(|ix| drop(ix.remove_entry(key)));
                 }
                 return None;
             }
@@ -3265,6 +3266,14 @@ impl Store {
             Err(_) => return None,
         };
         let intact = |e: &Entry| (e.outputs.iter()).all(|o| self.blob_sized(&o.digest, o.size));
+        // Asked with no one else at the blob: one being put in place, or moved to the other tree,
+        // is there then.
+        let settled = |e: &Entry| {
+            (e.outputs.iter()).all(|o| {
+                let _one = self.blob_lock(&o.digest);
+                self.blob_sized(&o.digest, o.size)
+            })
+        };
         let decoded = read.as_deref().and_then(decode_entry);
         let found = match decoded {
             Some(e) if intact(&e) => Some(e),
@@ -3273,10 +3282,10 @@ impl Store {
                 if let Some(f) = BEFORE_GET_RECHECK.with(|h| h.take()) {
                     f();
                 }
-                let mut ix = self.index();
-                match other.filter(|e| intact(e)) {
+                match other.filter(|e| settled(e)) {
                     Some(e) => Some(e),
                     None => {
+                        let work = self.work_on(Kind::Entry, key);
                         let same = match (self.read_meta(Kind::Entry, key), &read) {
                             (Ok(m), Some(bytes)) => m.path == path && m.bytes == *bytes,
                             (Err(e), None) => {
@@ -3286,7 +3295,7 @@ impl Store {
                         };
                         let removed = same && crate::sys::fs::remove_file(&path).is_ok();
                         if !self.meta_exists(Kind::Entry, key) {
-                            ix.remove_entry(key);
+                            work.done(|ix| drop(ix.remove_entry(key)));
                         } else {
                             *other_left = removed;
                         }
@@ -3398,7 +3407,7 @@ impl Store {
     }
 
     pub fn add_manifest(&self, prekey: &Digest, m: &DepInfo) -> io::Result<()> {
-        let _g = self.manifest_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = lock(&self.manifest_locks[usize::from(prekey[0])]);
         let mut list = self.manifests(prekey);
         list.retain(|x| x != m);
         list.insert(0, m.clone());
@@ -3690,8 +3699,8 @@ impl Store {
     /// to; deleting the last entry of a manifest deletes the manifest; deleting an entry
     /// deletes the blobs it leaves unused. An entry whose own blobs other files share (less
     /// than [`KEEP_SHARED_PERCENT`] of them unshared) is kept, and so is a manifest leading
-    /// to one: deleting it would free almost nothing. Each deletion takes the index
-    /// lock on its own, so lookups and writes go on meanwhile. Returns bytes freed.
+    /// to one: deleting it would free almost nothing. Files are deleted without the index
+    /// lock, so lookups and writes go on meanwhile. Returns bytes freed.
     pub fn evict_to(&self, limit: impl Fn(u64) -> u64) -> io::Result<u64> {
         self.evict_to_measured(limit, &mut |_| true)
     }
@@ -3737,18 +3746,14 @@ impl Store {
         let mut turns = Turns::default();
         for pk in orphan_manifests {
             turns.hold(|| {
-                let mut ix = self.index();
-                if ix.locked == 0 && !ix.by_prekey.contains_key(&pk) {
-                    freed += self.drop_manifest(&mut ix, &pk);
-                }
+                let orphan = |ix: &Index| ix.locked == 0 && !ix.by_prekey.contains_key(&pk);
+                freed += self.drop_manifest(&pk, orphan).freed;
             });
         }
         for d in orphan_blobs {
             turns.hold(|| {
-                let mut ix = self.index();
-                if ix.unused(&d) && ix.used_lately(&d).is_none() {
-                    freed += self.drop_blob(&mut ix, &d);
-                }
+                let orphan = |ix: &Index| ix.unused(&d) && ix.used_lately(&d).is_none();
+                freed += self.drop_blob(&d, orphan).freed;
             });
         }
         let total = self.charged();
@@ -3787,48 +3792,49 @@ impl Store {
                 break;
             }
             turns.rest();
-            let before = real;
             let began = Instant::now();
-            let mut ix = self.index();
-            let indexed = ix.charged();
+            let mut gone = work::Dropped::default();
             // Skip what was used (or replaced, or deleted) since the order was taken, and what
             // would free almost nothing: an entry whose blobs other files share, and a
             // manifest that would take one.
             match victim {
                 Victim::Entry(k) => {
-                    if ix.entries.get(&k).is_some_and(|it| it.atime == when)
-                        && !ix.frees_nothing(&k)
-                    {
-                        real += self.drop_entry(&mut ix, &k);
-                        batch += 1;
-                    }
+                    gone += self.drop_entry(&k, |ix| {
+                        let go = ix.entries.get(&k).is_some_and(|it| it.atime == when)
+                            && !ix.frees_nothing(&k);
+                        batch += usize::from(go);
+                        go
+                    });
                 }
                 Victim::Manifest(pk) => {
-                    let kept = (ix.by_prekey.get(&pk))
-                        .is_some_and(|ks| ks.iter().any(|k| ix.frees_nothing(k)));
-                    if ix.manifests.get(&pk).is_some_and(|m| m.atime == when) && !kept {
-                        real += self.drop_manifest(&mut ix, &pk);
-                        let keys: Vec<Digest> = (ix.by_prekey.get(&pk))
-                            .map(|ks| ks.iter().copied().collect())
-                            .unwrap_or_default();
-                        for k in keys {
-                            real += self.drop_entry(&mut ix, &k);
-                            batch += 1;
+                    let mut keys: Vec<Digest> = Vec::new();
+                    gone += self.drop_manifest(&pk, |ix| {
+                        let its = ix.by_prekey.get(&pk);
+                        let kept = its.is_some_and(|ks| ks.iter().any(|k| ix.frees_nothing(k)));
+                        let go = ix.manifests.get(&pk).is_some_and(|m| m.atime == when) && !kept;
+                        if go {
+                            keys.extend(its.into_iter().flatten());
                         }
+                        go
+                    });
+                    for k in keys {
+                        gone += self.drop_entry(&k, |_| true);
+                        batch += 1;
                     }
                 }
                 Victim::Unused(d) => {
-                    if ix.unused(&d) && ix.released.get(&d) == Some(&when) {
-                        real += self.drop_blob(&mut ix, &d);
-                        batch += 1;
-                    }
+                    gone += self.drop_blob(&d, |ix| {
+                        let go = ix.unused(&d) && ix.released.get(&d) == Some(&when);
+                        batch += usize::from(go);
+                        go
+                    });
                 }
             }
-            cut += indexed.saturating_sub(ix.charged());
-            let now = ix.charged();
-            drop(ix);
             turns.held(began.elapsed());
-            batch_cut += real - before;
+            cut += gone.cut;
+            real += gone.freed;
+            batch_cut += gone.freed;
+            let now = self.charged();
             // The cap was lifted meanwhile: what is left of the order stays.
             if limit(now) >= now {
                 break;
@@ -3847,88 +3853,6 @@ impl Store {
         }
         *lock(&self.tally) = None;
         Ok(freed + real)
-    }
-
-    /// Delete `path` (`size` bytes as indexed): the bytes freed, or `None` if it is still there.
-    /// While an eviction pass measures, its private bytes are tallied first (a file that is not
-    /// there adds nothing).
-    fn delete(&self, path: &Path, size: u64) -> Option<u64> {
-        if let Some((private, unknown)) = lock(&self.tally).as_mut() {
-            match fs::symlink_metadata(path) {
-                Ok(m) => match private_bytes_of(path, &m) {
-                    Some(p) => *private += p,
-                    None => *unknown = true,
-                },
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => *unknown = true,
-            }
-        }
-        match crate::sys::fs::remove_file(path) {
-            Ok(()) => Some(size),
-            // With the store itself gone (its drive unplugged) the file may be back with it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.root.join("tmp").is_dir().then_some(0)
-            }
-            Err(_) => None,
-        }
-    }
-
-    /// [`Store::delete`] the file of `kind` named `d` in both trees (the sealed one once it may
-    /// hold files).
-    fn delete_file(&self, kind: Kind, d: &Digest, size: u64) -> Option<u64> {
-        let plain = self.delete(&file_path(&self.root, false, kind, d), size)?;
-        if !self.sealed_seen() {
-            return Some(plain);
-        }
-        let sealed = self.delete(&file_path(&self.root, true, kind, d), size)?;
-        Some(plain.max(sealed))
-    }
-
-    /// Delete entry `k`, the blobs it leaves unused, and its manifest if it was the last
-    /// entry of it. Returns bytes freed.
-    fn drop_entry(&self, ix: &mut Index, k: &Digest) -> u64 {
-        let Some(it) = ix.entries.get(k) else {
-            return 0;
-        };
-        let Some(mut freed) = self.delete_file(Kind::Entry, k, it.size) else {
-            return 0;
-        };
-        let Some(it) = ix.remove_entry(k) else {
-            return freed;
-        };
-        for d in it.blobs.iter() {
-            if ix.blobs.contains_key(d) && ix.unused(d) {
-                freed += self.drop_blob(ix, d);
-            }
-        }
-        if let Some(pk) = it.prekey
-            && !ix.by_prekey.contains_key(&pk)
-        {
-            freed += self.drop_manifest(ix, &pk);
-        }
-        freed
-    }
-
-    /// Delete manifest `pk` (not its entries). Returns bytes freed.
-    fn drop_manifest(&self, ix: &mut Index, pk: &Digest) -> u64 {
-        let Some(m) = ix.manifests.get(pk) else {
-            return 0;
-        };
-        let Some(freed) = self.delete_file(Kind::Manifest, pk, m.size) else {
-            return 0;
-        };
-        ix.remove_manifest(pk);
-        freed
-    }
-
-    /// Delete blob `d`. Returns bytes freed.
-    fn drop_blob(&self, ix: &mut Index, d: &Digest) -> u64 {
-        let size = ix.blobs.get(d).copied().unwrap_or(0);
-        let Some(freed) = self.delete_file(Kind::Blob, d, size) else {
-            return 0;
-        };
-        ix.remove_blob(d);
-        freed
     }
 
     /// Total bytes of blobs, entries and manifests, by walking the store (plaintext bytes,

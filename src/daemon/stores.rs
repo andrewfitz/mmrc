@@ -1078,6 +1078,14 @@ impl Stores {
             Err(std::sync::TryLockError::WouldBlock) => return,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
         };
+        // Nor beside a daemon that handed over to this one and still ends its commands. (With no
+        // pools yet there is no place for the lock, nor anything to go over.)
+        let theirs = crate::pool::open_lock(&self.cfg().pool_root_dir().join(".pass.lock"));
+        if let Ok(f) = &theirs
+            && !crate::pool::flock(f, crate::sys::LOCK_EX | crate::sys::LOCK_NB)
+        {
+            return;
+        }
         match crate::pool::evict_pools_short(&self.cfg(), self.pools_short()) {
             Ok(0) => {}
             Ok(n) => tracing::info!("pools: freed {n} bytes"),

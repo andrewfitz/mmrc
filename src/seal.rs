@@ -31,7 +31,7 @@ const NONCE_PREFIX: usize = 19;
 pub const HEADER: usize = MAGIC.len() + KEY_ID + NONCE_PREFIX;
 
 /// What a sealed file holds: its chunks are bound to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Blob = 1,
     Entry = 2,
