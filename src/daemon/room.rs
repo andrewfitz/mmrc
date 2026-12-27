@@ -30,6 +30,15 @@ const QUIET: Duration = Duration::from_secs(10);
 const CLEAN_EVERY: Duration = Duration::from_secs(60);
 /// And the janitor drops what else it does for that this often.
 const PRESS_EVERY: Duration = Duration::from_secs(300);
+/// But no sooner than this while no budget pass has ended since: on a slow drive one takes
+/// longer than [`PRESS_EVERY`], and would never end.
+const PRESS_UNENDED: Duration = Duration::from_secs(1800);
+
+/// Whether the janitor is to drop what it does again, `ago` after it last did, budget passes
+/// having ended since (`ended`) or not.
+fn press_again(ago: Duration, ended: bool) -> bool {
+    ago >= if ended { PRESS_EVERY } else { PRESS_UNENDED }
+}
 
 /// What to do about a drive that runs low, for the user.
 pub const FIX: &str = "mmrc frees what it can; delete what you don't need on that drive, or \
@@ -51,7 +60,8 @@ pub fn said(low: &LowDrive) -> String {
 #[derive(Debug, Default)]
 pub struct Room {
     cleaned: Option<Instant>,
-    pressed: Option<Instant>,
+    /// And the budget passes that had ended by then.
+    pressed: Option<(Instant, u64)>,
     budgeted: Option<Instant>,
     /// The fewest compiles at once at the last look.
     least: Option<u32>,
@@ -150,6 +160,7 @@ impl Room {
         let requests = st.stats.requests.load(Ordering::Relaxed);
         let since = |t: Option<Instant>, d: Duration| t.is_none_or(|t| t.elapsed() >= d);
         let first = self.cleaned.is_none();
+        let passes = st.stats.budget_passes.load(Ordering::Relaxed);
         // On an idle machine nothing changes that the last clean-up could not free, but for
         // what grows old.
         let every = match builds || requests != self.requests {
@@ -160,9 +171,9 @@ impl Room {
             && builds
             && (self.least.is_none()
                 || least == Some(1) && self.least > Some(1)
-                || since(self.pressed, PRESS_EVERY));
+                || (self.pressed).is_none_or(|(t, n)| press_again(t.elapsed(), passes != n)));
         if press {
-            self.pressed = Some(Instant::now());
+            self.pressed = Some((Instant::now(), passes));
         } else if !first && !since(self.cleaned, every) {
             return;
         }
@@ -188,4 +199,18 @@ pub fn watch(st: &Arc<State>) -> std::io::Result<()> {
             }
         })
         .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A budget pass that takes longer than the time between two presses comes to its end.
+    #[test]
+    fn a_long_budget_pass_is_let_end() {
+        assert!(!press_again(PRESS_EVERY - EVERY, true));
+        assert!(press_again(PRESS_EVERY, true));
+        assert!(!press_again(PRESS_UNENDED - EVERY, false));
+        assert!(press_again(PRESS_UNENDED, false));
+    }
 }

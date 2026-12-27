@@ -1318,7 +1318,9 @@ const SHORT_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// [`evict_pools`] on a drive `short` bytes short of what is to be free there: until as much is
 /// freed, the least recently used slots go that nobody used for [`SHORT_IDLE`], whatever all
-/// pools may take.
+/// pools may take. No slot is walked for its size before it goes; and while too little went, not
+/// for the pools' cap either, which the next pass holds them to: the walks took the time in
+/// which more slots grew old enough to go.
 pub fn evict_pools_short(cfg: &Config, short: u64) -> std::io::Result<u64> {
     if let Some(dir) = cfg.loaded_for_dir() {
         crate::fetch::merge_pending(dir, crate::fetch::MUTATE_LOCK_WAIT);
@@ -1326,21 +1328,35 @@ pub fn evict_pools_short(cfg: &Config, short: u64) -> std::io::Result<u64> {
     let root = cfg.pool_root_dir();
     let mut slots = unmeasured_slots(&root)?;
     let idle_since = SystemTime::now().checked_sub(cfg.pool_idle());
-    let short_since = SystemTime::now().checked_sub(SHORT_IDLE);
     let mut freed = 0;
     // First what goes whatever the others take: a nearly full drive can't wait for their sizes
     // (seen: eleven minutes for 35 slots).
     slots.retain_mut(|s| {
         let idle = idle_since.is_some_and(|t| s.used < t);
-        let room = freed < short && short_since.is_some_and(|t| s.used < t);
+        // As of now: a pass takes minutes there.
+        let room = freed < short && s.used.elapsed().is_ok_and(|e| e > SHORT_IDLE);
         if !(idle || room) {
             return true;
         }
-        s.bytes = known_bytes(s, true).unwrap_or_else(|| slot_bytes(s));
+        s.bytes = match known_bytes(s, true) {
+            Some(n) => n,
+            None if short == 0 => slot_bytes(s),
+            None => 0,
+        };
+        let known = s.bytes > 0;
+        let before = crate::store::free_bytes(&root);
         let n = remove_slot(s);
-        freed += n;
-        n < s.bytes
+        let gone = !s.dir.exists();
+        freed += match (known, gone) {
+            (false, true) => (crate::store::free_bytes(&root).zip(before))
+                .map_or(0, |(now, before)| now.saturating_sub(before)),
+            _ => n,
+        };
+        !gone
     });
+    if freed < short {
+        return Ok(freed);
+    }
     for s in &mut slots {
         s.bytes = slot_bytes(s);
     }
@@ -2317,6 +2333,12 @@ mod tests {
         assert!(!oldest.exists() && old.exists() && fresh.exists());
         assert_eq!(evict_pools_short(&cfg, 1 << 30).unwrap(), 1 << 20);
         assert!(!old.exists() && fresh.exists(), "used just now");
+        // One never sized goes too, and what stays is not sized while the drive is short.
+        let unknown = slot(4, 30);
+        SLOT_SIZES.lock().unwrap().remove(&fresh);
+        evict_pools_short(&cfg, 1 << 60).unwrap();
+        assert!(!unknown.exists() && fresh.exists());
+        assert!(!SLOT_SIZES.lock().unwrap().contains_key(&fresh));
     }
 
     /// A pass each minute does not walk a slot again that nobody used since.

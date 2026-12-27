@@ -614,16 +614,15 @@ fn scrubbed_corrupt_blob_compiles_and_matches_plain_cargo() {
         .collect();
     all.sort_by_key(|p| std::fs::metadata(p).unwrap().len());
     let victim = all.pop().unwrap();
-    let len = std::fs::metadata(&victim).unwrap().len();
     {
+        // The same size; the scrubber may find it, and delete it, the moment it is written.
         let mut bytes = std::fs::read(&victim).unwrap();
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0xff;
         mmrc::sys::fs::set_mode(&victim, 0o644).unwrap();
         std::fs::write(&victim, &bytes).unwrap();
-        mmrc::sys::fs::set_mode(&victim, 0o444).unwrap();
+        let _ = mmrc::sys::fs::set_mode(&victim, 0o444);
     }
-    assert_eq!(std::fs::metadata(&victim).unwrap().len(), len);
     let deadline = Instant::now() + DAEMON_PATIENCE;
     while r.stat("scrub_corrupt") == 0 {
         assert!(Instant::now() < deadline, "the scrubber never found it");
