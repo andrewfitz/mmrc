@@ -1,6 +1,6 @@
 # mmrc: the guide for coding agents
 
-mmrc is a Rust compile cache behind every `cargo` command. It caches each unit and shares
+mmrc (Multi-Machine Rust Compiling) is a Rust compile cache behind every `cargo` command. It caches each unit and shares
 results across checkouts, worktrees and machines in the farm. It limits parallel compiles.
 The build continues when the daemon cannot answer.
 

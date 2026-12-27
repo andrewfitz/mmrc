@@ -1,6 +1,6 @@
 [package]
 name = "mmrc"
-version = "1.5.10"
+version = "1.5.11"
 edition = "2024"
 # `mmrc-trampoline` (src/bin) is the small native build-script trampoline.
 default-run = "mmrc"
@@ -8,7 +8,7 @@ default-run = "mmrc"
 autotests = false
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Rust compiler cache for distributed builds across your machines."
+description = "Multi-Machine Rust Compiling: a compiler cache with distributed builds across your machines"
 repository = "https://github.com/andrewfitz/mmrc"
 readme = "README.md"
 keywords = ["build-cache", "distributed-build", "rustc-wrapper", "sccache", "compile-cache"]
@@ -19,7 +19,7 @@ exclude = [".superpowers/", "scripts/", "deny.toml"]
 # When this version was released, seconds since the epoch: what a build of the published package
 # gives as its build time (`build.rs`). Set with each new version.
 [package.metadata.released]
-"1.5.10" = 1798397023
+"1.5.11" = 1798398463
 
 [features]
 default = ["discovery"]

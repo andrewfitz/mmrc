@@ -1,6 +1,7 @@
 # mmrc user manual
 
-This manual gives the commands, interface text and placement rules for mmrc. Start with the
+mmrc stands for Multi-Machine Rust Compiling. This manual gives its commands, interface text and
+placement rules. Start with the
 concepts, then install mmrc and follow the daily examples. Read the later sections for farms,
 settings, storage, problems and reference details.
 

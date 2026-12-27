@@ -1,5 +1,7 @@
 # mmrc
 
+**Multi-Machine Rust Compiling**
+
 mmrc is a Rust compiler cache that works across several machines. It compiles each crate one time,
 reuses the result in every checkout, and sends compiles to your other computers when they are faster.
 

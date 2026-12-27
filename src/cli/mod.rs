@@ -105,7 +105,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const SETTLE: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "\
-mmrc: a Rust compile cache shared by every checkout and the machines of a farm
+mmrc: Multi-Machine Rust Compiling, a compile cache for every checkout and machine
 
 Coding agents: `mmrc agents` is the guide (is it set up, building, where outputs go, planning
 builds, `mmrc:` notices, rules, troubleshooting). `mmrc help <command>` gives one command's
