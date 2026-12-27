@@ -361,6 +361,11 @@ fn run_callback(f: Callback) {
 /// committed if that is more), `None` if it is gone. What is in RAM alone says too little
 /// once memory is short (seen: a rustc of 17 GB with 2 in RAM, and more let in beside it).
 pub fn rss(pid: crate::sys::Pid) -> Option<u64> {
+    sys::rss(pid).map(|m| m.0)
+}
+
+/// [`rss`], and how much of it is in swap (Linux; 0 elsewhere).
+pub fn rss_and_swap(pid: crate::sys::Pid) -> Option<(u64, u64)> {
     sys::rss(pid)
 }
 
@@ -1248,9 +1253,9 @@ mod sys {
         }
     }
 
-    pub(super) fn rss(pid: crate::sys::Pid) -> Option<u64> {
+    pub(super) fn rss(pid: crate::sys::Pid) -> Option<(u64, u64)> {
         if let Some(r) = crate::sys::footprint(pid) {
-            return Some(r.ri_phys_footprint);
+            return Some((r.ri_phys_footprint, 0));
         }
         // SAFETY: proc_pidinfo writes at most `size` bytes into the zeroed struct.
         unsafe {
@@ -1263,7 +1268,7 @@ mod sys {
                 (&mut ti as *mut libc::proc_taskinfo).cast(),
                 size,
             );
-            (n == size).then_some(ti.pti_resident_size)
+            (n == size).then_some((ti.pti_resident_size, 0))
         }
     }
 
@@ -1572,14 +1577,15 @@ mod sys {
         }
     }
 
-    pub(super) fn rss(pid: crate::sys::Pid) -> Option<u64> {
+    pub(super) fn rss(pid: crate::sys::Pid) -> Option<(u64, u64)> {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let kib = |key: &str| {
             let line = status.lines().find_map(|l| l.strip_prefix(key))?;
             line.split_whitespace().next()?.parse::<u64>().ok()
         };
         // A process that ended has neither, a kernel without swap no `VmSwap`.
-        Some((kib("VmRSS:")? + kib("VmSwap:").unwrap_or(0)) * 1024)
+        let (ram, swap) = (kib("VmRSS:")?, kib("VmSwap:").unwrap_or(0));
+        Some(((ram + swap) * 1024, swap * 1024))
     }
 
     pub(super) fn start_time(pid: crate::sys::Pid) -> Option<u64> {
@@ -1799,8 +1805,8 @@ mod sys {
         }
     }
 
-    pub(super) fn rss(pid: crate::sys::Pid) -> Option<u64> {
-        crate::sys::windows::rss(pid)
+    pub(super) fn rss(pid: crate::sys::Pid) -> Option<(u64, u64)> {
+        crate::sys::windows::rss(pid).map(|held| (held, 0))
     }
 
     pub(super) fn start_time(pid: crate::sys::Pid) -> Option<u64> {

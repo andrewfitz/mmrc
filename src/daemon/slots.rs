@@ -148,7 +148,7 @@ pub fn drive_state(free: u64, running: u32) -> crate::notice::WaitState {
     }
 }
 
-/// What the admitted compiles are predicted to take beyond what they hold
+/// What the admitted compiles are predicted to take beyond what they hold in RAM
 /// ([`Inner::outstanding`]), in bytes: all of it, and what counts for one that is small.
 #[derive(Clone, Copy, Debug)]
 struct Outstanding {
@@ -420,6 +420,8 @@ struct Inner {
     /// A ticket could be admitted but for a token in the FIFO.
     token_wait: bool,
     probe: MemProbe,
+    /// What a process holds, and how much of it is in swap.
+    held_by: fn(crate::sys::Pid) -> Option<(u64, u64)>,
     /// Told what the compiles hold ([`Inner::outstanding`]).
     sampler: Arc<MemSampler>,
     /// The memory reserve in bytes (config `memory_reserve_mb`); `None`: [`memory::reserve`]
@@ -1312,6 +1314,12 @@ impl Inner {
     /// That holds for one that is small. One that needs [`LARGE`] or more is still there when
     /// they grow: for it all that is predicted counts (seen: twelve release builds let in while
     /// each held a GiB or two, which then took 4 to 17 each on a machine of 64, 40 minutes each).
+    ///
+    /// On Linux, what went to swap of a running one is owed too: the RAM that freed looks
+    /// available, and it is filled by letting more in, whose memory goes to swap in turn (seen: 30
+    /// compiles with 14 GiB of theirs in swap, 29 of 31 GiB of it full, and 16 of 62 GiB
+    /// "available"). All of it for a large one; half for a small one, as part of it is never
+    /// looked at again.
     fn outstanding(&self) -> Outstanding {
         let now = (self.clock)();
         let (mut whole, mut left, mut held) = (0, 0, 0);
@@ -1321,7 +1329,9 @@ impl Inner {
                 whole += h.predicted;
                 continue;
             };
-            let rss = procwatch::rss(pid).unwrap_or(0);
+            let (rss, swapped) = (self.held_by)(pid).unwrap_or((0, 0));
+            whole += swapped;
+            left += swapped / 2;
             let most = h.rss_seen.fetch_max(rss, Ordering::Relaxed).max(rss);
             held += rss;
             let more = h.predicted.saturating_sub(most);
@@ -1711,6 +1721,7 @@ impl Admission {
                 mem_wait: None,
                 token_wait: false,
                 probe,
+                held_by: procwatch::rss_and_swap,
                 sampler: sampler.clone(),
                 reserve: None,
                 mem_resample: MEM_RESAMPLE,
@@ -7056,6 +7067,29 @@ mod tests {
         let small = adm.ticket_for(Kind::Local, build(4), GIB);
         assert!(admitted(&small));
         drop((running, small));
+    }
+
+    /// What the running ones have in swap is not to be had again.
+    #[test]
+    fn memory_of_running_compiles_in_swap_is_owed() {
+        let adm = pool(18, 18);
+        memory(&adm, 16 * GIB, 64 * GIB);
+        adm.lock().held_by = |_| Some((3 * GIB, 0));
+        let _running: Vec<SlotGuard> = (1..=6)
+            .map(|i| {
+                let t = adm.ticket_for(Kind::Local, build(i), 0);
+                let g = t.wait(&|| false).unwrap();
+                assert!(g.bind_rustc(std::process::id() as crate::sys::Pid, 2 * GIB));
+                g
+            })
+            .collect();
+        assert_eq!(adm.mem_headroom(), Some(12 * GIB));
+        adm.lock().held_by = |_| Some((3 * GIB, 2 * GIB));
+        assert_eq!(adm.mem_headroom(), Some(6 * GIB), "half of 12");
+        let large = adm.ticket_for(Kind::Local, build(7), 3 * GIB);
+        assert!(!admitted(&large), "all of it");
+        let small = adm.ticket_for(Kind::Local, build(8), GIB);
+        assert!(admitted(&small));
     }
 
     /// The memory gate's looks keep the most a running rustc was seen to hold.
