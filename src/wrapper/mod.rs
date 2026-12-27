@@ -991,9 +991,16 @@ pub(crate) fn take_slot(
 ) -> Option<fallback::FallbackSlot> {
     let started = Instant::now();
     let cap = u32::try_from(fallback::cap(dir)).unwrap_or(u32::MAX);
-    let notice = |waited: Duration| {
+    let notice = |waited: Duration, waits_for: fallback::WaitsFor| {
         if heard {
-            let reason = format!("the daemon is unavailable; all {cap} slots busy");
+            let reason = match waits_for {
+                fallback::WaitsFor::Slot => {
+                    format!("the daemon is unavailable; all {cap} slots busy")
+                }
+                fallback::WaitsFor::Memory => {
+                    "the daemon is unavailable; memory is short".to_string()
+                }
+            };
             unmanaged_notice(dir, cargo_pid, krate, &reason, cap, waited);
         }
     };

@@ -775,7 +775,13 @@ fn few_threads() -> bool {
 #[test]
 fn fifty_manage_only_peers_stay_under_budget() {
     let _ = mmrc::daemon::server::raise_nofile_limit();
-    let (n, off) = if few_threads() { (15, 5) } else { (50, 25) };
+    // On few cores the daemons of 50 take the time of the tests beside this one.
+    let small = std::thread::available_parallelism().is_ok_and(|n| n.get() < 8);
+    let (n, off) = if small || few_threads() {
+        (15, 5)
+    } else {
+        (50, 25)
+    };
     let w = PeerWorld::new();
     let mut dirs = Vec::new();
     for i in 0..off {

@@ -1269,6 +1269,35 @@ fn a_replaced_daemon_stays_for_a_compile_longer_than_its_drain() {
     drop(daemon);
 }
 
+/// The new daemon dies while the one it took over from, which started it, still drains: that one
+/// ends too and does not hold the service's place or the lock, so the supervisor starts a daemon
+/// again. (Seen: none for minutes, until an old one had finished a long compile.)
+#[cfg(unix)]
+#[test]
+fn a_new_daemon_that_dies_is_followed_by_another() {
+    let _one = heavy();
+    let mut b = Bench::new(2, true);
+    let bin = b.root.join("bin").join("mmrc");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    common::program::copy_program(Path::new(BIN), &bin);
+    let daemon = b.supervised(&bin, &[("MMRC_TEST_DRAIN_MAX_MS", "200")]);
+    let old = daemon.pid().unwrap();
+    let mut w = Wrappers(vec![b.wrapper(0, &[])]);
+    wait_for("the compile running", || b.at_gate() == 1);
+    replace_binary(&bin);
+    let _ = status_json(&b.dir);
+    wait_for("the new daemon", || answers_after(&b.dir, old));
+    let new = daemon_pid(&b.dir).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(running(old), "it stays for its compile");
+    // SAFETY: kill reads no memory.
+    assert_eq!(unsafe { libc::kill(new, libc::SIGKILL) }, 0);
+    second_daemon(&b.dir, &daemon);
+    b.open_gate();
+    w.wait();
+    drop(daemon);
+}
+
 /// A binary that can't start put in the daemon's place: the old daemon drains as on a stop. Its
 /// compiles finish where they run, its queued one goes to the next daemon, nothing runs
 /// unmanaged, and `daemon.pid`, which the failed one had written, names the old daemon again.

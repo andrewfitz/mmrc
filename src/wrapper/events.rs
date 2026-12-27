@@ -561,7 +561,7 @@ mod tests {
         let each = |open: &Path| {
             record(open, &WrapperEvent::UnadmittedRun, me, "x");
             assert!(notice_once(open, me, "mmrc: test notice"));
-            crate::wrapper::fallback::take(open, &|_| {})
+            crate::wrapper::fallback::take(open, &|_, _| {})
         };
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(each(&open).is_err());

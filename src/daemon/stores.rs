@@ -60,6 +60,8 @@ pub struct Stores {
     hooks: Hooks,
     /// Background eviction is held off ([`Stores::hold_eviction`]), and since when.
     eviction_held: std::sync::atomic::AtomicBool,
+    /// Held by the pass over the pools.
+    pools_pass: Mutex<()>,
     held_since: Mutex<Option<Instant>>,
     /// When the upkeep last had a store cut back to its cap ([`Stores::index_tick`]).
     cut_back: Mutex<Option<Instant>>,
@@ -173,6 +175,7 @@ impl Stores {
             devices: None,
             hooks: opts.hooks.clone(),
             eviction_held: std::sync::atomic::AtomicBool::new(false),
+            pools_pass: Mutex::new(()),
             held_since: Mutex::default(),
             cut_back: Mutex::default(),
             cfg: RwLock::new(cfg),
@@ -684,10 +687,12 @@ impl Stores {
     /// Delete from every open store the builds no checkout is at any more
     /// ([`Store::drop_superseded`]); `all`: also those of checkouts that built nothing
     /// for so long, or, deleted, for so long ([`Store::drop_unclaimed`]). Not from one still being indexed, or whose drive
-    /// hangs, nor beside another daemon, which may have given them to a checkout since.
+    /// hangs, nor right beside another daemon ([`Stores::no_eviction`]). That one may have given
+    /// some to a checkout since, which compiles them again then; but it can last for hours, and
+    /// what piles up meanwhile fills a drive (seen: 70 GiB in half an hour).
     pub fn drop_superseded(&self, all: Option<(Duration, Duration)>) {
         use crate::daemon::janitor::{CheckoutUse, checkout_gone};
-        if self.eviction_held.load(Ordering::Relaxed) {
+        if self.no_eviction() {
             return;
         }
         let gone = |p: &Path, dev, last_used| {
@@ -1067,6 +1072,12 @@ impl Stores {
         for s in self.open_stores() {
             self.evict_in_background(&s);
         }
+        // Asked by the timer and by the janitor: one pass at a time.
+        let _one = match self.pools_pass.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        };
         match crate::pool::evict_pools_short(&self.cfg(), self.pools_short()) {
             Ok(0) => {}
             Ok(n) => tracing::info!("pools: freed {n} bytes"),
@@ -1721,6 +1732,52 @@ mod tests {
         st.stores.set_budget_cap(None);
         st.stores.evict_now(&s);
         assert_eq!(s.bytes(), 0);
+    }
+
+    /// The build a newer one replaced goes though the daemon before this one still runs, which it
+    /// may for hours.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn replaced_builds_go_while_an_older_daemon_drains() {
+        let td = tempfile::tempdir().unwrap();
+        let p = paths(td.path());
+        let mut opts = Options::for_paths(&p);
+        opts.store_root = td.path().join("store");
+        let st = State::new(&p, Config::default(), opts);
+        let s = st.stores.store_for(None).unwrap();
+        s.wait_indexed();
+        st.stores.hold_eviction(true);
+        for version in 0..3u8 {
+            let out = td.path().join("out");
+            std::fs::write(&out, [version; 100]).unwrap();
+            let e = store::Entry {
+                outputs: vec![store::OutputRef {
+                    path: "@T@/debug/deps/libapp-0000000000000001.rlib".into(),
+                    digest: s.put_blob(&out).unwrap(),
+                    exec: false,
+                    size: 100,
+                }],
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                manifest: Default::default(),
+                dir_bound: false,
+                compile_ms: 0,
+                prekey: Some([9; 32]),
+                unit: None,
+                remote: false,
+            };
+            s.put(&[version; 32], &e).unwrap();
+            s.claim(&[version; 32], &e, td.path());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // (Not looked up: that would make it the newest.)
+        let all = s.bytes();
+        st.stores.drop_superseded(None);
+        assert_eq!(s.bytes(), all, "held off right after the handover");
+        st.stores.hooks.set_refusal_age(HOLD_MAX);
+        st.stores.drop_superseded(None);
+        assert!(s.get(&[0; 32]).is_none() && s.get(&[1; 32]).is_none());
+        assert!(s.get(&[2; 32]).is_some(), "the newest stays");
     }
 
     /// A nearly full drive has the store give up entries before any budget pass has measured

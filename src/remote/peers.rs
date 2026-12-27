@@ -610,6 +610,8 @@ const HOSTS_KIND: crate::daemon::keep::Kind = crate::daemon::keep::Kind {
 /// A peer whose session was lost no longer ago is taken to connect again: its daemon restarts,
 /// or the network blinked.
 const BACK_WITHIN: Duration = Duration::from_secs(60);
+/// So is one never connected since this daemon started, for this long: less, as it may be off.
+const FIRST_WITHIN: Duration = Duration::from_secs(30);
 
 /// What a peer node said of itself in its last `Welcome`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1010,6 +1012,8 @@ impl Failure {
 /// peer list is copied out of it before any peer's lock is taken.
 struct Peer {
     spec: PeerSpec,
+    /// Since when this daemon connects to it.
+    since: Instant,
     /// The link to the peer (a leaf lock).
     link: Mutex<Option<Arc<Link>>>,
     /// Our node id.
@@ -1446,6 +1450,7 @@ impl Peer {
     ) -> Peer {
         Peer {
             spec,
+            since: Instant::now(),
             link: Mutex::new(link),
             node,
             t,
@@ -2362,6 +2367,7 @@ impl Peer {
             let g = (self.shared.upgrades.lock()).unwrap_or_else(|p| p.into_inner());
             g.get(self.host()).map(|r| (r.outcome.clone(), r.ended))
         };
+        let failed = matches!(upgraded, Some((Some(Err(_)), _)));
         match upgraded {
             Some((None, _)) => return Some("is being upgraded"),
             Some((Some(Ok(())), Some(at))) if at.elapsed() < BACK_WITHIN => {
@@ -2371,8 +2377,10 @@ impl Peer {
         }
         let st = self.lock();
         let lost = st.down_at.is_some_and(|at| at.elapsed() < BACK_WITHIN);
-        // Never connected and no reason yet why not: the first connect is under way.
-        let first = st.down_at.is_none() && st.error.is_none();
+        // Never connected, and no reason yet why not, or this daemon only just started: both may
+        // restart for an upgrade, and the first tries fail.
+        let new = !failed && self.since.elapsed() < FIRST_WITHIN;
+        let first = st.down_at.is_none() && (st.error.is_none() || new);
         (!st.stopping && st.refused.is_none() && (lost || first)).then_some("is connecting")
     }
 
@@ -5182,8 +5190,10 @@ pub(crate) mod tests {
             let _ = done.recv().unwrap();
             assert_eq!(p.coming(), after);
         }
-        let p = upgradable("co-c", timeouts(), &sh);
+        let mut p = upgradable("co-c", timeouts(), &sh);
         p.failed(Failure::Other("no answer".into()));
+        assert_eq!(p.coming(), Some("is connecting"), "just started");
+        p.since = Instant::now().checked_sub(FIRST_WITHIN).unwrap();
         assert_eq!(p.coming(), None);
         p.lock().down_at = Some(Instant::now());
         assert_eq!(p.coming(), Some("is connecting"));

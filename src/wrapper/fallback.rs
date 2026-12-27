@@ -112,26 +112,55 @@ pub const CAP_MAX_WAIT: Duration = Duration::from_secs(600);
 /// admitted work.
 pub const SLOT_ENV: &str = "MMRC_FALLBACK_SLOT";
 
+/// While memory is short, one in this many slots is taken (at least one): work the daemon would
+/// hold back must not take the memory its compiles wait for.
+const SHORT_SHARE: usize = 8;
+/// The longest wait for one of those: then any slot will do, as with memory to spare.
+const SHORT_MAX_WAIT: Duration = Duration::from_secs(1800);
+
+/// What a wait for a slot is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    /// Every slot is held.
+    Slot,
+    /// Memory is short, and the few slots there are then are held.
+    Memory,
+}
+
+/// Whether this machine is so short of memory that the daemon would admit next to nothing.
+fn memory_is_short() -> bool {
+    use crate::daemon::memory;
+    // The unit tests' slots don't depend on what else runs.
+    !cfg!(test)
+        && memory::sample().is_ok_and(|m| {
+            m.pressure >= memory::Pressure::Warn || m.available < memory::reserve(m.physical)
+        })
+}
+
 /// Take a slot: the slot this process inherited from capped work ([`SLOT_ENV`]),
 /// else the first of the `cap` slots to free ([`crate::pool::lock_first_free`]: a scan from a
-/// random one, then a wait on whichever frees first). `notice(waited)` is called once if that
+/// random one, then a wait on whichever frees first). While memory is short only a few of them
+/// ([`SHORT_SHARE`]), for up to [`SHORT_MAX_WAIT`]. `notice(waited, for)` is called once if a
 /// wait reaches [`CAP_NOTICE_AFTER`]. `Ok(None)` after [`CAP_MAX_WAIT`]: run uncapped. `Err`
 /// only if no slot file can be used at all (no usable state dir).
-pub fn take(dir: &Path, notice: &dyn Fn(Duration)) -> io::Result<Option<FallbackSlot>> {
+pub fn take(dir: &Path, notice: &dyn Fn(Duration, WaitsFor)) -> io::Result<Option<FallbackSlot>> {
     take_with(
         dir,
         notice,
         std::env::var_os(SLOT_ENV).as_deref(),
         CAP_MAX_WAIT,
+        &memory_is_short,
     )
 }
 
-/// [`take`] with [`SLOT_ENV`]'s value `inherited` and the wait bounded by `give_up`.
+/// [`take`] with [`SLOT_ENV`]'s value `inherited`, the wait bounded by `give_up` and `short`
+/// telling whether memory is.
 fn take_with(
     dir: &Path,
-    notice: &dyn Fn(Duration),
+    notice: &dyn Fn(Duration, WaitsFor),
     inherited: Option<&std::ffi::OsStr>,
     give_up: Duration,
+    short: &dyn Fn() -> bool,
 ) -> io::Result<Option<FallbackSlot>> {
     // Nothing is written in a dir another user can plant a link in.
     crate::config::create_state_dir(dir)?;
@@ -139,6 +168,9 @@ fn take_with(
         return Ok(Some(slot));
     }
     let n = cap(dir);
+    if let Some((i, f)) = take_while_short(dir, n, notice, short) {
+        return inheritable(f, i).map(Some);
+    }
     let full = dir.join(FALLBACK_DIR).join(FULL);
     let give_up = if is_full(&full) {
         Duration::ZERO
@@ -150,7 +182,7 @@ fn take_with(
         random(n as u64) as usize,
         &|i| open_slot(dir, i),
         CAP_NOTICE_AFTER,
-        &mut |waited| notice(waited),
+        &mut |waited| notice(waited, WaitsFor::Slot),
         Some(give_up),
     )?;
     match got {
@@ -165,6 +197,37 @@ fn take_with(
             Ok(None)
         }
     }
+}
+
+/// One of the few of the `n` slots taken while memory is short; `None` once it isn't, or none of
+/// them was free for [`SHORT_MAX_WAIT`].
+fn take_while_short(
+    dir: &Path,
+    n: usize,
+    notice: &dyn Fn(Duration, WaitsFor),
+    short: &dyn Fn() -> bool,
+) -> Option<(usize, File)> {
+    let few = (n / SHORT_SHARE).max(1);
+    let started = std::time::Instant::now();
+    let mut told = false;
+    while short() {
+        for i in 0..few {
+            let f = open_slot(dir, i).ok()?;
+            if lock(&f, crate::sys::LOCK_NB).ok()? {
+                return Some((i, f));
+            }
+        }
+        let waited = started.elapsed();
+        if waited >= SHORT_MAX_WAIT {
+            break;
+        }
+        if waited >= CAP_NOTICE_AFTER && !std::mem::replace(&mut told, true) {
+            notice(waited, WaitsFor::Memory);
+        }
+        // Not all at once: each look reads the machine's memory.
+        std::thread::sleep(Duration::from_millis(500 + random(1000)));
+    }
+    None
 }
 
 /// `<dir>/fallback/full`: written when a wait for a slot ended in vain, removed when one is
@@ -269,7 +332,7 @@ mod tests {
     fn slot_inherited_across_exec() {
         let d = tempfile::tempdir().unwrap();
         write_cap(d.path(), 1).unwrap();
-        let s = take(d.path(), &|_| {}).unwrap().unwrap();
+        let s = take(d.path(), &|_, _| {}).unwrap().unwrap();
         let flags = unsafe { libc::fcntl(s.fd() as i32, libc::F_GETFD) };
         assert_eq!(flags & libc::FD_CLOEXEC, 0);
     }
@@ -311,7 +374,7 @@ mod tests {
         child.wait().unwrap();
         let started = Instant::now();
         let notices = Mutex::new(0);
-        let _s = take(d.path(), &|_| *notices.lock().unwrap() += 1)
+        let _s = take(d.path(), &|_, _| *notices.lock().unwrap() += 1)
             .unwrap()
             .unwrap();
         assert!(started.elapsed() < CAP_NOTICE_AFTER, "it blocked");
@@ -326,7 +389,7 @@ mod tests {
         let Some(dir) = std::env::var_os(CHILD_ENV).map(PathBuf::from) else {
             return;
         };
-        let _s = take(&dir, &|_| {}).unwrap().unwrap();
+        let _s = take(&dir, &|_, _| {}).unwrap().unwrap();
         std::fs::write(dir.join("ready"), b"").unwrap();
         std::thread::sleep(Duration::from_secs(600));
     }
@@ -337,14 +400,14 @@ mod tests {
     fn take_blocks_when_all_held() {
         let d = tempfile::tempdir().unwrap();
         write_cap(d.path(), 2).unwrap();
-        let a = take(d.path(), &|_| {}).unwrap().unwrap();
-        let b = take(d.path(), &|_| {}).unwrap().unwrap();
+        let a = take(d.path(), &|_, _| {}).unwrap().unwrap();
+        let b = take(d.path(), &|_, _| {}).unwrap().unwrap();
         let seen: Arc<Mutex<Vec<Duration>>> = Arc::default();
         let dir = d.path().to_path_buf();
         let s2 = seen.clone();
         let started = Instant::now();
         let t = std::thread::spawn(move || {
-            take(&dir, &|w| s2.lock().unwrap().push(w))
+            take(&dir, &|w, _| s2.lock().unwrap().push(w))
                 .unwrap()
                 .unwrap();
             started.elapsed()
@@ -372,12 +435,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         write_cap(d.path(), 4).unwrap();
         let mut held: Vec<FallbackSlot> = (0..4)
-            .map(|_| take(d.path(), &|_| {}).unwrap().unwrap())
+            .map(|_| take(d.path(), &|_, _| {}).unwrap().unwrap())
             .collect();
         for free in 0..4 {
             let dir = d.path().to_path_buf();
             let t = std::thread::spawn(move || {
-                take_with(&dir, &|_| {}, None, Duration::from_secs(120))
+                take_with(&dir, &|_, _| {}, None, Duration::from_secs(120), &|| false)
                     .unwrap()
                     .unwrap()
             });
@@ -392,14 +455,49 @@ mod tests {
         }
     }
 
+    /// While memory is short only a few slots are taken, however many are free, and a wait for
+    /// one never ends uncapped; with memory again, any slot will do.
+    #[test]
+    fn few_slots_while_memory_is_short() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        write_cap(d.path(), 16).unwrap();
+        let short = AtomicBool::new(true);
+        let take_now = || {
+            let bound = Duration::from_millis(50);
+            take_with(d.path(), &|_, _| {}, None, bound, &|| {
+                short.load(Ordering::SeqCst)
+            })
+            .unwrap()
+        };
+        let held = [take_now().unwrap(), take_now().unwrap()];
+        assert_eq!([held[0].n, held[1].n], [0, 1]);
+        std::thread::scope(|s| {
+            let third = s.spawn(|| (take_now(), Instant::now()));
+            std::thread::sleep(Duration::from_millis(400));
+            let freed = Instant::now();
+            short.store(false, Ordering::SeqCst);
+            let (got, at) = third.join().unwrap();
+            assert!(at >= freed, "it waited while memory was short");
+            assert!(got.is_some_and(|s| s.n > 1), "a free slot");
+        });
+    }
+
     /// A wait for a slot is bounded: after it the work runs uncapped (`None`).
     #[test]
     fn take_gives_up_after_its_bound() {
         let d = tempfile::tempdir().unwrap();
         write_cap(d.path(), 1).unwrap();
-        let _held = take(d.path(), &|_| {}).unwrap().unwrap();
+        let _held = take(d.path(), &|_, _| {}).unwrap().unwrap();
         let started = Instant::now();
-        let got = take_with(d.path(), &|_| {}, None, Duration::from_millis(300)).unwrap();
+        let got = take_with(
+            d.path(),
+            &|_, _| {},
+            None,
+            Duration::from_millis(300),
+            &|| false,
+        )
+        .unwrap();
         assert!(got.is_none());
         assert!(started.elapsed() >= Duration::from_millis(300));
     }
@@ -410,8 +508,17 @@ mod tests {
     fn slots_held_for_good_cost_one_wait() {
         let d = tempfile::tempdir().unwrap();
         write_cap(d.path(), 1).unwrap();
-        let held = take(d.path(), &|_| {}).unwrap().unwrap();
-        let take_for = |ms| take_with(d.path(), &|_| {}, None, Duration::from_millis(ms)).unwrap();
+        let held = take(d.path(), &|_, _| {}).unwrap().unwrap();
+        let take_for = |ms| {
+            take_with(
+                d.path(),
+                &|_, _| {},
+                None,
+                Duration::from_millis(ms),
+                &|| false,
+            )
+            .unwrap()
+        };
         assert!(take_for(50).is_none());
         let started = Instant::now();
         assert!(take_for(60_000).is_none());
@@ -440,14 +547,15 @@ mod tests {
     fn nested_work_shares_the_inherited_slot() {
         let d = tempfile::tempdir().unwrap();
         write_cap(d.path(), 1).unwrap();
-        let ancestor = take(d.path(), &|_| {}).unwrap().unwrap();
+        let ancestor = take(d.path(), &|_, _| {}).unwrap().unwrap();
         let v = ancestor.env_value();
         let started = Instant::now();
         let nested = take_with(
             d.path(),
-            &|_| {},
+            &|_, _| {},
             Some(std::ffi::OsStr::new(&v)),
             Duration::from_secs(60),
+            &|| true,
         )
         .unwrap()
         .expect("shares the slot");
@@ -463,13 +571,14 @@ mod tests {
         // Not a slot of this dir, a closed descriptor, junk: a slot is waited for as usual.
         let other = tempfile::tempdir().unwrap();
         write_cap(other.path(), 1).unwrap();
-        let foreign = take(other.path(), &|_| {}).unwrap().unwrap();
+        let foreign = take(other.path(), &|_, _| {}).unwrap().unwrap();
         for v in [foreign.env_value(), "0:987654".into(), "junk".into()] {
             let got = take_with(
                 d.path(),
-                &|_| {},
+                &|_, _| {},
                 Some(std::ffi::OsStr::new(&v)),
                 Duration::from_millis(100),
+                &|| false,
             )
             .unwrap();
             assert!(got.is_none(), "{v}");
@@ -500,7 +609,7 @@ mod windows_tests {
     fn inherited_slot_shared_by_a_child() {
         let d = tempfile::tempdir().unwrap();
         write_cap(d.path(), 1).unwrap();
-        let s = take(d.path(), &|_| {}).unwrap().unwrap();
+        let s = take(d.path(), &|_, _| {}).unwrap().unwrap();
         let out = d.path().join("child-took");
         let o = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -533,9 +642,10 @@ mod windows_tests {
         let inherited = std::env::var_os(SLOT_ENV);
         let got = take_with(
             Path::new(&dir),
-            &|_| {},
+            &|_, _| {},
             inherited.as_deref(),
             Duration::from_secs(5),
+            &|| false,
         )
         .unwrap();
         let text = match got {

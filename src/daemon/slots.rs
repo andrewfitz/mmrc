@@ -240,6 +240,10 @@ pub const AGED_SHARE: u64 = 4;
 pub const QUEUE_SAFETY: Duration = Duration::from_secs(600);
 /// The queue is stuck once nothing was admitted from it for this long.
 pub const STUCK_AFTER: Duration = Duration::from_secs(120);
+/// A request that waits on memory is stuck only after this many times as long without any slot
+/// taken or given back: the running ones will free the memory, and one run outside admission
+/// would take what there isn't, so that they, and all behind them, take longer yet.
+const SHORT_OF_MEMORY: u32 = 15;
 /// [`Ticket::position`] simulates at most this many admissions.
 const POSITION_STEPS: u32 = 10_000;
 /// What a build script that ends within a second is taken to need: so little, for so short,
@@ -450,6 +454,8 @@ struct Inner {
     /// When a queued ticket was last admitted, and how long after that the queue is stuck.
     last_admit: Option<Instant>,
     stuck_after: Duration,
+    /// When a slot was last taken or given back.
+    last_move: Option<Instant>,
     /// The drives that run low ([`Admission::set_low_drives`]).
     low: Vec<LowDrive>,
     /// While there are any: the drive of each target dir compiled into, and of what peers'
@@ -1248,6 +1254,7 @@ impl Inner {
         used: Use,
     ) {
         let since = (self.clock)();
+        self.last_move = Some(Instant::now());
         self.held.insert(
             id,
             Held {
@@ -1596,8 +1603,15 @@ impl Inner {
     /// together never all run outside admission at once.
     ///
     /// One in the queue stays while the queue moves: under more load than the machine can take
-    /// in that time, compiles run beside the full pool would only slow it further.
-    fn overdue_turn(&mut self, id: u64, predicted: u64, now: Instant) -> Result<(), Instant> {
+    /// in that time, compiles run beside the full pool would only slow it further. So does one
+    /// (`used`) that waits on memory while slots change hands ([`SHORT_OF_MEMORY`]).
+    fn overdue_turn(
+        &mut self,
+        id: u64,
+        predicted: u64,
+        used: Use,
+        now: Instant,
+    ) -> Result<(), Instant> {
         if self.released.remove(&id) {
             return Ok(());
         }
@@ -1606,6 +1620,14 @@ impl Inner {
             && now < stuck
         {
             return Err(stuck);
+        }
+        if let Some(stuck) = (self.last_move).map(|t| t + self.stuck_after * SHORT_OF_MEMORY)
+            && now < stuck
+            && self.memory_gate(predicted, used).is_some()
+        {
+            // Memory may be there sooner, and another reason to wait then.
+            let again = (self.stuck_after / 8).max(self.mem_resample);
+            return Err(stuck.min(now + again));
         }
         self.overdue.insert((predicted, id));
         // Outside admission nothing counts what it writes: on a drive that runs low no more
@@ -1737,6 +1759,7 @@ impl Admission {
                 last_release: None,
                 last_admit: None,
                 stuck_after: STUCK_AFTER,
+                last_move: None,
                 low: Vec::new(),
                 dirs: HashMap::new(),
                 peers_dir: None,
@@ -2524,7 +2547,7 @@ impl Admission {
             // The queue's safety net, overdue requests leaving one at a time.
             let now = Instant::now();
             let sleep = match deadline {
-                Some(d) if now >= d => match self.lock().overdue_turn(turn, predicted, now) {
+                Some(d) if now >= d => match self.lock().overdue_turn(turn, predicted, used, now) {
                     Ok(()) => break Err(Gone::TimedOut),
                     Err(next) => resample
                         .min(next.saturating_duration_since(now))
@@ -2962,6 +2985,7 @@ impl Admission {
     fn release(&self, g: &mut Inner, id: u64) {
         self.wake_borrows(g);
         if let Some(h) = g.held.remove(&id) {
+            g.last_move = Some(Instant::now());
             if !h.stopped && !h.borrowed {
                 let n = g.count(h.kind);
                 *n = n.saturating_sub(1);
@@ -3751,7 +3775,7 @@ impl Ticket {
         let mut g = self.adm.lock();
         loop {
             let w = g.waiters.get_mut(&self.id).expect("own ticket");
-            let predicted = w.predicted;
+            let (predicted, used) = (w.predicted, w.used);
             if w.admitted {
                 g.waiters.remove(&self.id);
                 g.leave_overdue(self.id, predicted);
@@ -3791,7 +3815,7 @@ impl Ticket {
                             continue;
                         }
                         // Leaves the queue (Drop) at its turn among the overdue.
-                        match g.overdue_turn(self.id, predicted, now) {
+                        match g.overdue_turn(self.id, predicted, used, now) {
                             Ok(()) => {
                                 drop(g);
                                 return Err(Gone::TimedOut);
@@ -4213,8 +4237,11 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// A request past its deadline leaves at its turn, whether or not the queue moved.
     fn pool(cores: u32, remote_cap: u32) -> Arc<Admission> {
-        Admission::new(cores, remote_cap, None)
+        let adm = Admission::new(cores, remote_cap, None);
+        adm.set_stuck_after(Duration::ZERO);
+        adm
     }
 
     /// Wait for `t` on its own thread, report `tag` on `tx` once admitted, and hold the slot
@@ -6871,6 +6898,48 @@ mod tests {
         drop(held);
     }
 
+    /// A request past its deadline that waits on memory stays, though nothing was admitted for
+    /// the stuck time: outside admission it would take the memory there isn't. It leaves once no
+    /// slot changed hands for much longer.
+    #[test]
+    fn an_overdue_request_that_waits_on_memory_stays() {
+        let adm = pool(4, 4);
+        let mem = memory(&adm, 64 * GIB, 64 * GIB);
+        adm.set_stuck_after(Duration::from_millis(100));
+        adm.set_timing(Duration::from_millis(20), KILL_GRACE);
+        let held: Vec<SlotGuard> = (0..2).map(|_| adm.acquire(Kind::Local)).collect();
+        mem.lock().unwrap().available = 0;
+        let began = Instant::now();
+        let queued = adm.ticket_for(Kind::Local, build(1), GIB);
+        let borrower = {
+            let adm = adm.clone();
+            std::thread::spawn(move || {
+                let (none, now) = (|| false, Some(Instant::now()));
+                let r = adm.borrow(&build(2), GIB, Use::Compile, None, &none, now, &|_| {});
+                (r.map(drop), Instant::now())
+            })
+        };
+        let r = queued.wait_until(&|| false, Some(Instant::now()));
+        let left = Instant::now();
+        assert!(matches!(r, Err(Gone::TimedOut)), "{r:?}");
+        let (r, borrower_left) = borrower.join().unwrap();
+        assert_eq!(r, Err(Gone::TimedOut));
+        let stuck = Duration::from_millis(100) * SHORT_OF_MEMORY - Duration::from_millis(50);
+        for at in [left, borrower_left] {
+            assert!(at.duration_since(began) >= stuck, "{:?}", at - began);
+        }
+        // Memory frees: it has its slot, long past the deadline.
+        let queued = adm.ticket_for(Kind::Local, build(1), GIB);
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            mem.lock().unwrap().available = 64 * GIB;
+        });
+        adm.set_stuck_after(Duration::from_secs(60));
+        assert!(queued.wait_until(&|| false, Some(began)).is_ok());
+        freed.join().unwrap();
+        drop(held);
+    }
+
     /// Taken by [`Ticket::try_admitted`], a ticket past its deadline is overdue no more.
     #[test]
     fn try_admitted_leaves_the_overdue() {
@@ -6880,7 +6949,11 @@ mod tests {
         let mut t = adm.ticket_for(Kind::Local, build(1), GIB);
         let now = Instant::now();
         adm.lock().last_release = Some(now);
-        assert!(adm.lock().overdue_turn(t.id, GIB, now).is_err());
+        assert!(
+            adm.lock()
+                .overdue_turn(t.id, GIB, Use::Compile, now)
+                .is_err()
+        );
         drop(held);
         assert!(t.try_admitted().is_some());
         assert!(adm.lock().overdue.is_empty());

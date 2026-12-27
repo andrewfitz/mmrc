@@ -249,7 +249,10 @@ impl State {
         } else {
             opts.drain_max
         };
+        use crate::daemon::handoff::starting;
+        starting("the jobserver");
         let jobserver = Jobserver::start(&paths.dir, cfg.cores(), cfg.jobserver_epoch(), grace);
+        starting("the farm's records");
         let membership = std::sync::Arc::new(crate::farm::membership::Membership::open_or_alone(
             &paths.dir,
             crate::farm::membership::name_of_host(&crate::farm::host_name(&opts.hooks)).as_deref(),
@@ -259,6 +262,7 @@ impl State {
             Ok(js) => (Some(js), None),
             Err(why) => (None, Some(why)),
         };
+        starting("admission");
         let admission = Admission::new(cores(&cfg), cfg.serve_slots(), jobserver);
         // Admission's view: `None` also when admission could not use it.
         let jobserver_off = match (admission.jobserver(), why) {
@@ -289,6 +293,7 @@ impl State {
         let hc = HashCache::with_cap(cfg.hash_cache_cap());
         let cfg = Arc::new(cfg);
         let stats = Arc::new(Stats::default());
+        starting("the janitor's records");
         let targets = Arc::new(Targets::open(
             &paths.dir.join(crate::daemon::janitor::TARGETS_FILE),
         ));
@@ -305,6 +310,7 @@ impl State {
             crate::daemon::daily::Daily::open(&paths.dir.join(crate::daemon::daily::DAILY_FILE));
         let saved = crate::daemon::saved::Saved::open(&paths.dir);
         saved.seed(&daily.days(), crate::daemon::daily::local_day_now());
+        starting("the stores and what earlier builds told");
         State {
             stores: Stores::new(&opts, cfg.clone())
                 .with_sealing(crate::seal::Sealing::from_source(

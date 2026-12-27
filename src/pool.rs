@@ -1205,6 +1205,15 @@ fn last_used(dir: &Path) -> SystemTime {
 
 /// Every slot dir of every pool under `pool_root`, least recently used first, each sized once.
 fn all_slots(pool_root: &Path) -> std::io::Result<Vec<Slot>> {
+    let mut v = unmeasured_slots(pool_root)?;
+    for s in &mut v {
+        s.bytes = dir_size(&s.dir);
+    }
+    Ok(v)
+}
+
+/// [`all_slots`] without their sizes (0), which take minutes on a busy drive.
+fn unmeasured_slots(pool_root: &Path) -> std::io::Result<Vec<Slot>> {
     let rd = match std::fs::read_dir(pool_root) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1222,8 +1231,11 @@ fn all_slots(pool_root: &Path) -> std::io::Result<Vec<Slot>> {
             }
             let dir = e.path();
             let used = last_used(&dir);
-            let bytes = dir_size(&dir);
-            v.push(Slot { dir, used, bytes });
+            v.push(Slot {
+                dir,
+                used,
+                bytes: 0,
+            });
         }
     }
     v.sort_by_key(|s| s.used);
@@ -1262,15 +1274,29 @@ pub fn evict_pools_short(cfg: &Config, short: u64) -> std::io::Result<u64> {
         crate::fetch::merge_pending(dir, crate::fetch::MUTATE_LOCK_WAIT);
     }
     let root = cfg.pool_root_dir();
-    let slots = all_slots(&root)?;
-    let mut total: u64 = slots.iter().map(|s| s.bytes).sum();
+    let mut slots = unmeasured_slots(&root)?;
     let idle_since = SystemTime::now().checked_sub(cfg.pool_idle());
     let short_since = SystemTime::now().checked_sub(SHORT_IDLE);
     let mut freed = 0;
-    for s in &slots {
+    // First what goes whatever the others take: a nearly full drive can't wait for their sizes
+    // (seen: eleven minutes for 35 slots).
+    slots.retain_mut(|s| {
         let idle = idle_since.is_some_and(|t| s.used < t);
         let room = freed < short && short_since.is_some_and(|t| s.used < t);
-        if idle || room || total > cfg.pool_max_bytes() {
+        if !(idle || room) {
+            return true;
+        }
+        s.bytes = dir_size(&s.dir);
+        let n = remove_slot(s);
+        freed += n;
+        n < s.bytes
+    });
+    for s in &mut slots {
+        s.bytes = dir_size(&s.dir);
+    }
+    let mut total: u64 = slots.iter().map(|s| s.bytes).sum();
+    for s in &slots {
+        if total > cfg.pool_max_bytes() {
             let n = remove_slot(s);
             total = total.saturating_sub(n);
             freed += n;
@@ -2070,7 +2096,12 @@ mod tests {
         assert!(flock(&f, crate::sys::LOCK_EX));
         assert!(held(&p), "exclusive");
         drop(f);
-        assert!(!held(&p), "let go");
+        // A program another test starts just then has a copy of it until its `exec`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while held(&p) {
+            assert!(std::time::Instant::now() < deadline, "let go");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Only check, clippy, test, bench, run and nextest's run (not with `--no-run`, nor

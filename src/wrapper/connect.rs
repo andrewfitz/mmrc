@@ -29,9 +29,9 @@ const BACKOFF_FIRST: Duration = Duration::from_millis(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// After this long retrying, the wrapper says the daemon is restarting.
 pub(crate) const RESTART_NOTICE_AFTER: Duration = Duration::from_secs(5);
-/// How long a daemon of an older protocol is waited for: as long as it waits for the new one
-/// it hands over to, and a stale old daemon costs a compile no more.
-const OLDER_WAIT: Duration = crate::daemon::handoff::READY_WAIT;
+/// How long a daemon of an older protocol is waited for: it may be handing over to the new one,
+/// and a stale old daemon costs a compile no more.
+const OLDER_WAIT: Duration = Duration::from_secs(30);
 
 /// [`DAEMON_TIMEOUT`]; under `test-hooks` only, `MMRC_DAEMON_TIMEOUT_MS` overrides it.
 pub(super) fn daemon_timeout() -> Duration {
@@ -1202,7 +1202,6 @@ mod tests {
     /// budget leaves room for (tests may shorten it under `test-hooks` only).
     #[test]
     fn older_wait_covers_a_handover() {
-        assert!(OLDER_WAIT >= crate::daemon::handoff::READY_WAIT);
         assert!(OLDER_WAIT < RECONNECT_MIN);
         if std::env::var_os("MMRC_TEST_OLDER_WAIT_MS").is_none() {
             assert_eq!(older_wait(), OLDER_WAIT);

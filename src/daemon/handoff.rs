@@ -47,8 +47,9 @@ pub const BY_ENV: &str = "MMRC_HANDOFF_BY";
 pub const KEEPER_ENV: &str = "MMRC_KEEPER";
 /// What a successor writes on its stdout once it accepts.
 pub const READY: &str = "ready";
-/// How long a predecessor waits for its successor's [`READY`].
-pub const READY_WAIT: Duration = Duration::from_secs(30);
+/// How long a predecessor waits for its successor's [`READY`]. It serves meanwhile; giving up
+/// ends both, so only one that hangs is given up (seen: 19 s and over a minute on a busy drive).
+pub const READY_WAIT: Duration = Duration::from_secs(300);
 /// How often the predecessor's file is written (when it changed) and read.
 pub const PUBLISH_EVERY: Duration = Duration::from_millis(100);
 /// A successor keeps the jobserver FIFOs of earlier daemons this much longer than its
@@ -122,6 +123,36 @@ pub fn sweep(dir: &Path, keep: Option<Pid>) {
         {
             let _ = std::fs::remove_file(e.path());
         }
+    }
+}
+
+/// What this process does to start, until it accepts ([`starting`]).
+static STEP: Mutex<Option<&str>> = Mutex::new(None);
+/// How often a start that takes long says what it is at.
+const STEP_EVERY: Duration = Duration::from_secs(5);
+
+/// The start is at `step`.
+pub(crate) fn starting(step: &'static str) {
+    *lock(&STEP) = Some(step);
+}
+
+/// Log what the start is at while it takes long, until this process accepts.
+pub(crate) fn watch_start() {
+    starting("its files");
+    let began = std::time::Instant::now();
+    let spawned = std::thread::Builder::new()
+        .name("mmrc-start-watch".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            loop {
+                std::thread::sleep(STEP_EVERY);
+                let Some(step) = *lock(&STEP) else { return };
+                let secs = began.elapsed().as_secs();
+                tracing::warn!("starting for {secs} s, now: {step}");
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::debug!("a slow start will not be logged: {e}");
     }
 }
 
@@ -662,6 +693,7 @@ pub(crate) fn spawn_successor(
 /// A successor says it accepts: [`READY`] on its stdout, once; its stdout goes to its stderr
 /// from then on. Nothing for a daemon that is no successor.
 pub fn announce_ready() {
+    *lock(&STEP) = None;
     static SAID: AtomicBool = AtomicBool::new(false);
     if predecessor().is_none() || SAID.swap(true, Ordering::Relaxed) {
         return;

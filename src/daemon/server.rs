@@ -497,8 +497,10 @@ pub struct Daemon {
 impl Daemon {
     pub fn new(paths: &Paths, cfg: Config, opts: Options) -> Daemon {
         let state = Arc::new(State::new(paths, cfg, opts));
+        crate::daemon::handoff::starting("the storage drive");
         // Before anything asks for a store.
         state.stores.drive().start();
+        crate::daemon::handoff::starting("the network");
         if let Some(port) = state.opts.farm_port
             && let Err(e) = crate::daemon::listen::start(&state, port)
         {
@@ -752,6 +754,10 @@ impl Daemon {
         }
         #[cfg(windows)]
         drop(lock);
+        // The successor holds it alone from here on: once that has ended, the next daemon must
+        // get it, however long this one still drains.
+        #[cfg(unix)]
+        drop(st.handoff.release_lock());
         st.handoff.set_handed();
         st.admission.give_way();
         Ok(())
@@ -1842,6 +1848,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
         tracing::error!("config: {e}");
     }
     tracing::info!("listening on {} ({started_by:?})", paths.socket.display());
+    crate::daemon::handoff::watch_start();
     // What failed is written again below, until it is.
     let mut start_files = StartFiles {
         cap: cap.is_err(),
@@ -1872,6 +1879,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
     ) && let Some(mmrc) = service_program()
     {
         use crate::setup::refresh;
+        crate::daemon::handoff::starting("what setup set up");
         refresh::on_new_build(&paths.dir, crate::build(), || {
             refresh::Place::here(mmrc.clone(), &paths.dir)
         });
@@ -1884,6 +1892,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
             tracing::warn!("an uninstalled mmrc will not be noticed: {e}");
         }
     }
+    crate::daemon::handoff::starting("what earlier daemons left");
     // An earlier daemon's drain is over: we are its successor.
     let _ = std::fs::remove_file(paths.dir.join(DRAIN_UNTIL_FILE));
     crate::daemon::handoff::sweep(&paths.dir, crate::daemon::handoff::predecessor());
@@ -1895,6 +1904,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
     if let Err(e) = raise_nofile_limit() {
         tracing::warn!("raising the open-file limit: {e}");
     }
+    crate::daemon::handoff::starting("the config");
     let mut opts = Options::from_config(paths, &cfg);
     // `Control("shutdown")` ends `serve`, and we save the counters below before exiting.
     opts.exit_on_shutdown = false;
@@ -1916,6 +1926,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
         .config_error
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = config_error;
+    crate::daemon::handoff::starting("the timers");
     // Waking from sleep, or a network change, restarts every peer forward now.
     let weak = Arc::downgrade(daemon.state());
     if let Err(e) = wake::watch(Box::new(move || {
@@ -2318,7 +2329,7 @@ fn stay(st: &State, what: &str, limit: Duration, over: impl Fn() -> bool) {
         let serving = std::fs::read_to_string(&pid_file)
             .ok()
             .and_then(|t| t.trim().parse::<crate::sys::Pid>().ok());
-        if serving.is_some_and(|p| !crate::sys::alive(p)) {
+        if serving.is_some_and(ended) {
             tracing::info!("drain: the new daemon has ended; {what} end here too");
             return;
         }
@@ -2327,6 +2338,18 @@ fn stay(st: &State, what: &str, limit: Duration, over: impl Fn() -> bool) {
             return;
         }
     }
+}
+
+/// Whether daemon `pid` has ended. The successor is this process's child: ended, it stays a
+/// zombie, which [`crate::sys::alive`] can't tell from a running process everywhere, until it is
+/// waited for.
+fn ended(pid: crate::sys::Pid) -> bool {
+    // SAFETY: waitpid on one pid, without blocking or a status; an error for no child of ours.
+    #[cfg(unix)]
+    if pid > 1 && unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == pid {
+        return true;
+    }
+    !crate::sys::alive(pid)
 }
 
 /// The default store's drive and all stores as the eviction timer looks at them ([`Look`]);
