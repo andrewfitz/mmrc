@@ -437,7 +437,7 @@ default: as cargo asks) or `fast`.
 
 ```
 $ mmrc dev fast
-fast for this machine's builds: development builds have front-end threads on free cores, workspace crates at opt-level 0, debug info for backtraces only; release builds are untouched.
+fast for this machine's builds: development builds have front-end threads on free cores, workspace crates at opt-level 0 or, where tests run long, 1, debug info for backtraces only; release builds are untouched.
 
 $ mmrc dev fast opt-level=1 opt-level.codec=3 --dir ~/src/app
 fast opt-level=1 opt-level.codec=3 for builds under ~/src/app: development builds have front-end threads on free cores, workspace crates at opt-level 1, debug info for backtraces only, codec at opt-level 3; release builds are untouched.
@@ -448,7 +448,7 @@ removed the choice for ~/src/app
 
 | Setting | Without it | |
 |---|---|---|
-| `opt-level=<0\|1\|2\|3\|s\|z\|keep>` | `0` | the workspace's own crates, but for its proc macros and build scripts, and for a crate the project gives a level of its own |
+| `opt-level=<0\|1\|2\|3\|s\|z\|keep>` | measured: `0`, or a level up | the workspace's own crates, but for its proc macros and build scripts, and for a crate the project gives a level of its own |
 | `opt-level.<crate>=<the same>` | | one crate, whatever it belongs to |
 | `debug=<0\|line-tables-only\|limited\|full\|keep>` | at most `line-tables-only` | the debug info of every crate |
 | `threads=<on\|off>` | `on` | rustc's front end on several threads |
@@ -457,6 +457,16 @@ A crate named in the project's `[profile.dev.package.<crate>]` keeps the `opt-le
 given there: only `opt-level.<crate>` changes it. `keep` leaves what the project's profile says. `CARGO_PROFILE_DEV_OPT_LEVEL` and
 `CARGO_PROFILE_DEV_DEBUG` in a build's environment win over the mode's defaults, not over a
 setting given here.
+
+**The level is measured.** Without a setting, a package starts at `opt-level=0`. mmrc adds up the CPU
+time of its compiles and of the test programs run on this machine. When the tests take over a
+minute, and more than twice what the compiles take, the package is tried one level up: at 1, or at
+the project's own level if that is higher. After three test runs the two are compared, and the
+package stays there if compiles and tests take at least 15% less together. If its own code is not
+what is slow, the workspace's crates it links are tried with it. A trial that doesn't pay off is
+undone, and repeated after two weeks at the earliest. Only the next compile of a crate has the new
+level: nothing is compiled again for it. `mmrc dev` lists the packages that are a level up and what
+that saves. Each machine measures for its own builds.
 
 The order: `MMRC_DEV` for one build (`MMRC_DEV="fast opt-level=1"`), then the deepest folder
 choice, then this machine's choice. mmrc adds its options after cargo's, where rustc lets them

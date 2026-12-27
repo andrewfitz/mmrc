@@ -52,7 +52,7 @@ in any number of checkouts and worktrees.
   compile slots of this machine and its peers and a few more (fewer while several builds run),
   so it may exceed this machine's cores; mmrc queues what doesn't fit. A lower `-j` only makes a build slower.
 - **Development builds are fast** where `mmrc dev` says so (setup turns it on): threads on free
-  cores, your own crates at `opt-level=0`, debug info for backtraces. Release builds never change.
+  cores, your own crates at `opt-level=0` (1 where their tests run long), debug info for backtraces. Release builds never change.
   Put nothing in a project for it: no profile setting, `RUSTFLAGS`, nightly or `-Z` option. A
   crate too slow in tests: a level in `[profile.dev.package.<crate>]` stays in force. One build:
   `MMRC_DEV="fast debug=full"` (variables in a debugger). Measure speed in release builds only.

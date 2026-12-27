@@ -2893,6 +2893,7 @@ pub fn persist_stats(state: &State) {
     let dir = &state.paths.dir;
     use crate::daemon::handle::{SCRIPT_RUNS_FILE, TARGET_USERS_FILE};
     state.script_runs.save(&dir.join(SCRIPT_RUNS_FILE));
+    state.levels.save();
     state.target_users.save(&dir.join(TARGET_USERS_FILE));
     let Ok(mut body) = serde_json::to_vec_pretty(&snap) else {
         return;

@@ -1004,6 +1004,8 @@ const STATE_OWNED: &[&str] = &[
     crate::remote::peers::READY_FILE,
     crate::daemon::handle::TARGET_USERS_FILE,
     crate::daemon::handle::SCRIPT_RUNS_FILE,
+    crate::daemon::levels::FILE,
+    crate::dev::RAISED_FILE,
     // Windows: the copies of mmrc the service's daemon runs from, and the service's files.
     "bin",
     "service",
@@ -1053,6 +1055,8 @@ const STATE_OWNED_PREFIXES: &[&str] = &[
     ".peer-toolchains.",
     ".target-users.",
     ".script-runs.",
+    ".level-history.",
+    ".dev-raised.json.",
     ".stats.json.",
     ".start.attempt.",
     ".daemon.unreachable.",

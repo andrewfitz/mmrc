@@ -76,7 +76,8 @@ pub(super) fn with_remaps_info(
             let mut roots = Roots::of(&parsed, env);
             let cargo = crate::sys::parent_pid() as u32;
             let mode = crate::dev::mode_of(state_dir, env, cwd, roots.target.as_deref(), cargo);
-            let added = crate::dev::added(&mode, &parsed, &roots, env, release.as_deref());
+            let added =
+                crate::dev::added(&mode, &parsed, &roots, env, release.as_deref(), state_dir);
             argv.extend(added.args.into_iter().map(OsString::from));
             unlock = added.unlock;
             if parsed.incremental {

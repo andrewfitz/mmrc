@@ -3,7 +3,8 @@
 //! project's profile says:
 //! - rustc's front end runs on several threads, as many as there are free cores: they take
 //!   their cores from the machine's jobserver, like rustc's code generation;
-//! - the workspace's own crates are compiled at `opt-level=0`. Dependencies keep their level: they
+//! - the workspace's own crates are compiled at `opt-level=0`, but for the packages whose tests
+//!   run for so long that a level up is faster in all ([`Raised`]). Dependencies keep their level: they
 //!   are compiled once and run often. So does a crate the project gives a level of its own
 //!   (`[profile.dev.package.<crate>]`): it has a reason ([`Project`]);
 //! - debug info holds the lines backtraces need, not every variable and type.
@@ -123,6 +124,12 @@ impl Choice for Mode {
     const ENV: &'static str = "MMRC_DEV";
     const NAME: &'static str = "dev";
 
+    fn more(dir: &Path) -> String {
+        (Raised::load(dir).packages.iter())
+            .map(|(name, p)| format!("{name} {p}\n"))
+            .collect()
+    }
+
     /// `off`, or `fast` and any of these, with spaces or commas between:
     /// - `opt-level=<0|1|2|3|s|z|keep>`: the workspace's own crates (0);
     /// - `opt-level.<crate>=<the same>`: one crate, whatever it belongs to;
@@ -184,7 +191,7 @@ impl Choice for Mode {
             _ => "front-end threads on free cores",
         };
         let opt = match &set.opt {
-            None => "workspace crates at opt-level 0".into(),
+            None => "workspace crates at opt-level 0 or, where tests run long, 1".into(),
             Some(Level::Keep) => "workspace crates at their own opt-level".into(),
             Some(l) => format!("workspace crates at opt-level {l}"),
         };
@@ -272,9 +279,14 @@ pub fn added(
     roots: &Roots,
     env: &[(String, String)],
     release: Option<&str>,
+    state_dir: &Path,
 ) -> Added {
     let project = || Project::of(roots.src.as_deref(), env);
-    added_in(mode, a, roots, env, release, project)
+    let raised = || {
+        lookup(env, "CARGO_PKG_NAME")
+            .is_some_and(|p| Raised::load(state_dir).packages.contains_key(p))
+    };
+    added_in(mode, a, roots, env, release, project, raised)
 }
 
 fn added_in(
@@ -284,6 +296,7 @@ fn added_in(
     env: &[(String, String)],
     release: Option<&str>,
     project: impl FnOnce() -> Project,
+    raised: impl FnOnce() -> bool,
 ) -> Added {
     let mut out = Added::default();
     let Mode::Fast(set) = mode else {
@@ -303,7 +316,7 @@ fn added_in(
 
     let project = project();
     let has = last("opt-level").unwrap_or("0");
-    if let Some(level) = opt_level(set, a, roots, env, has, &project)
+    if let Some(level) = opt_level(set, a, roots, env, has, &project, raised)
         && level != has
     {
         add(format!("opt-level={level}"));
@@ -349,6 +362,58 @@ fn added_in(
         }
     }
     out
+}
+
+/// `<state dir>/<RAISED_FILE>`: [`Raised`], which the daemon writes and wrappers read.
+pub const RAISED_FILE: &str = "dev-raised.json";
+
+/// The workspace packages compiled a level up, as their tests run for longer at 0 than that saves
+/// (measured: [`crate::daemon::levels`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Raised {
+    pub packages: BTreeMap<String, RaisedPackage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RaisedPackage {
+    /// Tried now, to see what it takes.
+    pub trial: bool,
+    /// How much less its compiles and runs take together, of 1.
+    pub less: Option<f64>,
+}
+
+impl fmt::Display for RaisedPackage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.trial, self.less) {
+            (true, _) => f.write_str("is tried a level up: its tests run long"),
+            (_, Some(less)) => write!(
+                f,
+                "is compiled a level up: compiles and tests take {:.0}% less in all",
+                less * 100.0
+            ),
+            _ => f.write_str("is compiled a level up, for the tests of a package that uses it"),
+        }
+    }
+}
+
+impl Raised {
+    /// That of state dir `dir`; none if it can't be read.
+    pub fn load(dir: &Path) -> Raised {
+        std::fs::read(dir.join(RAISED_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Written aside and renamed: a wrapper never reads half of it.
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let tmp = dir.join(format!(".{RAISED_FILE}.{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
+            .and_then(|()| std::fs::rename(&tmp, dir.join(RAISED_FILE)))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+    }
 }
 
 /// What a project's manifest says of its development profiles, for one package of it.
@@ -424,6 +489,7 @@ fn opt_level<'a>(
     env: &[(String, String)],
     has: &str,
     project: &Project,
+    raised: impl FnOnce() -> bool,
 ) -> Option<&'a str> {
     let named = a.crate_name.as_deref().and_then(|n| set.crates.get(n));
     let level = match named {
@@ -436,6 +502,8 @@ fn opt_level<'a>(
         None => match &set.opt {
             Some(l) => l,
             None if lookup(env, "CARGO_PROFILE_DEV_OPT_LEVEL").is_some() => return None,
+            // Its own level, or the first that optimizes.
+            None if raised() => return (has == "0").then_some("1"),
             None => return Some("0"),
         },
     };
@@ -443,6 +511,19 @@ fn opt_level<'a>(
         Level::Keep => None,
         Level::To(l) => Some(l),
     }
+}
+
+/// The level compile `a` is made at, if [`Raised`] may have a say in it: a workspace crate's, in
+/// cargo's `debug` dir, but for what runs inside builds.
+pub fn level_to_choose(a: &RustcArgs, roots: &Roots) -> Option<String> {
+    if roots.src.is_none() || runs_in_builds(a) || !in_debug_dir(a, roots) {
+        return None;
+    }
+    let level = args::flag_values(&a.argv, &["-C", "--codegen"])
+        .iter()
+        .rev()
+        .find_map(|v| v.strip_prefix("opt-level=").map(str::to_string));
+    Some(level.unwrap_or_else(|| "0".into()))
 }
 
 /// A proc macro or a build script.
@@ -566,7 +647,7 @@ mod tests {
         // Its dev profile at 1, its test profile at 0.
         let doc = "[profile.dev]\nopt-level = 1\n[profile.test]\nopt-level = 0\n";
         let project = || Project::parse(&doc.parse().unwrap(), Some("app"), &env);
-        added_in(mode, &a, &roots, &env, Some(release), project)
+        added_in(mode, &a, &roots, &env, Some(release), project, || false)
     }
 
     /// The arguments alone, for a stable rustc.
@@ -674,7 +755,7 @@ mod tests {
                 target: Some("/w/target".into()),
                 ..Roots::of(&a, &[])
             };
-            added_in(mode, &a, &roots, &[], None, || project(doc))
+            added_in(mode, &a, &roots, &[], None, || project(doc), || false)
                 .args
                 .join(" ")
         };
@@ -711,6 +792,39 @@ mod tests {
             ),
             low
         );
+    }
+
+    /// Only what nobody chose a level for: a raised package has its own level, or 1.
+    #[test]
+    fn a_raised_package_has_its_own_level_or_the_first() {
+        let level = |mode: &Mode, has: &str, doc: &str, raised: bool| {
+            let opt = format!("opt-level={has}");
+            let out = ["--out-dir", "/w/target/debug/deps", "-C", &opt];
+            let v = [&["--crate-name", "app", "src/lib.rs"], &out[..]].concat();
+            let a = args::parse(&crate::test_util::os(&v), Path::new("/w")).unwrap();
+            let roots = Roots {
+                target: Some("/w/target".into()),
+                ..Roots::of(&a, &[])
+            };
+            let project = Project::parse(&doc.parse().unwrap(), Some("app"), &[]);
+            let add = added_in(mode, &a, &roots, &[], None, || project, || raised);
+            let last = add
+                .args
+                .iter()
+                .rev()
+                .find_map(|v| v.strip_prefix("opt-level="));
+            last.unwrap_or(has).to_string()
+        };
+        let m = fast("");
+        let two = "[profile.dev]\nopt-level = 2";
+        assert_eq!(level(&m, "0", "", false), "0");
+        assert_eq!(level(&m, "0", "", true), "1");
+        assert_eq!(level(&m, "2", two, false), "0");
+        assert_eq!(level(&m, "2", two, true), "2");
+        assert_eq!(level(&fast("opt-level=0"), "2", two, true), "0");
+        assert_eq!(level(&fast("opt-level.app=3"), "2", two, true), "3");
+        let named = "[profile.dev.package.app]\nopt-level = 0";
+        assert_eq!(level(&m, "0", named, true), "0");
     }
 
     #[test]

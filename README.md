@@ -450,7 +450,8 @@ machine, with the project's own compiler and without a change to the project:
   machine has free cores, and on one when it has none. mmrc's own library compiles in 11 s
   instead of 37 s this way.
 - **No optimizing of your own crates.** A project that raises its dev profile's `opt-level`
-  gets 0 for the workspace's crates. Dependencies and proc macros keep their level: they
+  gets 0 for the workspace's crates. Where a package's tests then run for longer than the
+  compiler saves, mmrc measures that and compiles the package a level up. Dependencies and proc macros keep their level: they
   compile once and run often. A crate with a level of its own in the project
   (`[profile.dev.package.<crate>]`) keeps it too.
 - **Debug info for backtraces only** (`line-tables-only`). A debugger then shows lines, not

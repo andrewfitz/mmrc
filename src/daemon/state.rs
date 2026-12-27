@@ -154,6 +154,8 @@ pub struct State {
     pub compile_times: Arc<crate::daemon::lead::CompileTimes>,
     /// Recent build-script run times per package: their loans' ranks (kept across restarts).
     pub script_runs: Arc<crate::daemon::handle::ScriptRuns>,
+    /// Which packages fast development builds compile a level up.
+    pub levels: Arc<crate::daemon::levels::Levels>,
     /// Who runs the build scripts that have no stored run yet.
     pub script_turns: crate::daemon::scripts::Turns,
     /// Which checkouts built in each target dir lately (kept across restarts).
@@ -374,6 +376,7 @@ impl State {
             script_runs: Arc::new(crate::daemon::handle::ScriptRuns::open(
                 &paths.dir.join(crate::daemon::handle::SCRIPT_RUNS_FILE),
             )),
+            levels: crate::daemon::levels::Levels::open(&paths.dir),
             script_turns: Default::default(),
             target_users: crate::daemon::handle::TargetUsers::open(
                 &paths.dir.join(crate::daemon::handle::TARGET_USERS_FILE),

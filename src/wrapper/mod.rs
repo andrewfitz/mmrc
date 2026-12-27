@@ -649,13 +649,16 @@ impl Ctx {
             self.answers
                 .borrow_mut()
                 .push("with several threads".into());
-            let code = run_threaded(&threaded, stream, cache, &self.printed, &env);
-            return Next::Exit(code.unwrap_or_else(|| {
-                eprintln!(
-                    "mmrc: the compiler crashed on {} with several threads; compiling it with one",
-                    self.krate
-                );
-                self.same_again(|| run_local(&argv, None, false, &self.printed, &env))
+            return Next::Exit(self.unless_refused(&argv, || {
+                let code = run_threaded(&threaded, stream, cache, &self.printed, &env);
+                code.unwrap_or_else(|| {
+                    eprintln!(
+                        "mmrc: the compiler crashed on {} with several threads; compiling it with \
+                         one",
+                        self.krate
+                    );
+                    self.same_again(|| run_local(&argv, None, false, &self.printed, &env))
+                })
             }));
         }
         // Uncached: this process becomes rustc, unless it printed artifact lines
@@ -663,7 +666,34 @@ impl Ctx {
         if !cache && self.exec_uncached && self.printed.is_empty() {
             return Next::Exit(exec_uncached(&argv, stream, &env, &self.printed));
         }
-        Next::Exit(self.same_again(|| run_local(&argv, Some(stream), cache, &self.printed, &env)))
+        Next::Exit(self.unless_refused(&argv, || {
+            self.same_again(|| run_local(&argv, Some(stream), cache, &self.printed, &env))
+        }))
+    }
+
+    /// `run` compiles the crate with `argv`; once more if macOS refused that compile a file
+    /// ([`refused`]), under the cap and after a pause. Its errors are printed only if they are the
+    /// last word.
+    fn unless_refused(&self, argv: &[OsString], run: impl FnOnce() -> i32) -> i32 {
+        self.printed.hold();
+        let code = run();
+        let held = self.printed.release();
+        if held.is_empty() || code == 0 {
+            emit(&mut io::stderr(), &held);
+            return code;
+        }
+        eprintln!(
+            "mmrc: macOS refused the compiler of {} a file, which it does for moments when memory \
+             is short; compiling it again",
+            self.krate
+        );
+        std::thread::sleep(REFUSED_PAUSE);
+        let slot = self.slot();
+        if self.cargo_died() {
+            return 1;
+        }
+        let env = slot_env(slot.as_ref());
+        self.same_again(|| run_local(argv, None, false, &self.printed, &env))
     }
 
     /// `run` compiles the crate, for the second time if cargo was told of its metadata before.
@@ -913,6 +943,17 @@ impl Ctx {
         let env = slot_env(slot.as_ref());
         self.same_again(|| run_local(&self.argv, None, false, &self.printed, &env))
     }
+}
+
+/// Before a compile that was [`refused`] a file is repeated: the service is back within a second.
+const REFUSED_PAUSE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 });
+
+/// Whether `line` of a rustc's stderr says macOS refused it a file. It asks a service of its own
+/// whether a program may use an external drive or a protected folder, and refuses while that is
+/// not there: short of memory, it stops the service over and over.
+fn refused(line: &[u8]) -> bool {
+    const SAYS: &[u8] = b"Operation not permitted (os error 1)";
+    cfg!(target_os = "macos") && line.windows(SAYS.len()).any(|w| w == SAYS)
 }
 
 /// Where [`Ctx::keep_both`] keeps metadata that differed between two compiles, in the state dir.
@@ -1349,6 +1390,10 @@ struct PrintedLines {
     diverged: bool,
     /// Since the output last started over, a line spoke of an error.
     error: bool,
+    /// Lines are held back from the first that says a file was [`refused`] on: `held`, for
+    /// [`Ctx::unless_refused`].
+    holding: bool,
+    held: Vec<u8>,
 }
 
 impl Printed {
@@ -1383,6 +1428,28 @@ impl Printed {
         g.repeated = Some(0);
         g.diverged = false;
         g.error = false;
+    }
+
+    fn hold(&self) {
+        self.lock().holding = true;
+    }
+
+    /// The lines held back, and no more are.
+    fn release(&self) -> Vec<u8> {
+        let mut g = self.lock();
+        g.holding = false;
+        std::mem::take(&mut g.held)
+    }
+
+    /// Whether `line`, to be printed, is held back instead. What cargo acts on never is.
+    fn holds(&self, line: &[u8]) -> bool {
+        let mut g = self.lock();
+        let held =
+            g.holding && (!g.held.is_empty() || refused(line)) && is_artifact_line(line).is_none();
+        if held {
+            g.held.extend_from_slice(line);
+        }
+        held
     }
 
     /// Whether a line since [`Printed::restart`] spoke of an error.
@@ -1652,6 +1719,10 @@ fn run_child(
     drain(out, err, &mut io::stdout(), &mut io::stderr());
 
     let (code, max_rss, signal) = reap(&mut child);
+    if signal.is_some() {
+        // We may die of it too.
+        emit(&mut io::stderr(), &printed.release());
+    }
     let exit = ClientMsg::Exit {
         code: crate::sys::death_code(code, printed.said_error()),
         max_rss,
@@ -1957,7 +2028,7 @@ impl ErrPump {
     /// notification), and to the daemon (`frames`), which gets every line for the entry it
     /// stores.
     fn line(frames: &Sink, printed: &Printed, to: &mut dyn Write, line: &[u8]) {
-        if printed.first(line) {
+        if printed.first(line) && !printed.holds(line) {
             emit(to, line);
         }
         send(frames, &ClientMsg::Stderr(line.to_vec()));
@@ -2178,6 +2249,44 @@ mod tests {
         let q = Printed::new("/".into());
         q.restart();
         assert_eq!([a, a].map(|l| q.first(l)), [true, true]);
+    }
+
+    /// A compile macOS refused a file is repeated once; its errors are not printed, but what cargo
+    /// acts on is, and once only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_compile_refused_a_file_is_repeated() {
+        const NO: &str = "echo 'error: x.rs: Operation not permitted (os error 1)' >&2; exit 1";
+        let d = tempfile::tempdir().unwrap();
+        let tries = d.path().join("tries");
+        let count = || std::fs::read_to_string(&tries).map_or(0, |s| s.lines().count());
+        let run = |then: &str| {
+            let _ = std::fs::remove_file(&tries);
+            let script = format!(
+                "echo t >> {t}; [ $(wc -l < {t}) -gt 1 ] && {{ {then}; }}; {NO}",
+                t = tries.display()
+            );
+            let c = ctx(
+                d.path(),
+                &["/bin/sh", "-c", &script],
+                std::os::unix::process::parent_id(),
+                false,
+            );
+            let code =
+                c.unless_refused(&c.argv, || run_local(&c.argv, None, false, &c.printed, &[]));
+            (code, count(), c.printed.release().len())
+        };
+        assert_eq!(run("exit 0"), (0, 2, 0));
+        // Refused for good: the second one's errors are printed, and it stays at that.
+        assert_eq!(run("true"), (1, 2, 0));
+
+        let p = Printed::new("/".into());
+        p.hold();
+        let no = &b"error: Operation not permitted (os error 1)\n"[..];
+        assert!(!p.holds(b"error: other\n"));
+        assert!(p.holds(no) && p.holds(b"error: other\n") && !p.holds(ARTIFACT));
+        assert!(p.release().starts_with(no));
+        assert!(!p.holds(no));
     }
 
     /// After artifact lines were printed, a rustc that can't be spawned is never exec'd (it

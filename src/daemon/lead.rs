@@ -3826,6 +3826,9 @@ impl Handler<'_> {
         let rest = rest.concat();
         lease.finish(outcome);
         st.stats.remote_compiles.fetch_add(1, Ordering::Relaxed);
+        if let Some(u) = &self.admit.level {
+            st.levels.compiled_elsewhere(u);
+        }
         st.stats.remote_ms_saved.fetch_add(saved, Ordering::Relaxed);
         st.saved.add(saved);
         self.conn

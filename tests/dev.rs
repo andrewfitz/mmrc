@@ -109,3 +109,66 @@ fn a_directory_chooses() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
+
+/// A package whose tests run for long at `opt-level=0` is tried a level up, measured, and stays
+/// there: nobody sets anything.
+#[test]
+fn a_package_with_slow_tests_is_raised_by_itself() {
+    let w = World::new();
+    let dir = w.rf_dir("rf");
+    let socket = dir.join("daemon.sock");
+    let least = [("MMRC_TEST_LEAST_RUN", std::ffi::OsStr::new("0.5"))];
+    let d = start_daemon_with(Path::new(BIN), &dir, &socket, &dir, &least);
+    let ws = w.checkout("ws");
+    let slow = ws.join("slow");
+    std::fs::create_dir_all(slow.join("tests")).unwrap();
+    let write = |p: &str, text: &str| std::fs::write(slow.join(p), text).unwrap();
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"slow\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    );
+    write(
+        "tests/sums.rs",
+        "#[test]\nfn sums() {\n    assert_ne!(slow::sum(std::hint::black_box(150_000_000)), 1);\n}\n",
+    );
+    let runner = format!(
+        "target.{}.runner=[{}, \"run\"]",
+        mmrc::remote::server::host_triple(),
+        toml_edit::Value::from(BIN)
+    );
+    let args = ["--config", &runner, "test", "--test", "sums"];
+    let raised = || {
+        let text = std::fs::read_to_string(dir.join("dev-raised.json")).unwrap_or_default();
+        serde_json::from_str::<serde_json::Value>(&text)
+            .map_or(serde_json::Value::Null, |v| v["packages"]["slow"].clone())
+    };
+    let mut seen = Vec::new();
+    for edit in 0..6 {
+        write(
+            "src.rs",
+            &format!(
+                "pub fn sum(n: u64) -> u64 {{\n    (0..n).map(|i| i ^ {edit}).filter(|i| i % 3 != 0)\
+                 .fold(0, |a, i| a.wrapping_mul(31).wrapping_add(i))\n}}\n"
+            ),
+        );
+        std::fs::create_dir_all(slow.join("src")).unwrap();
+        std::fs::rename(slow.join("src.rs"), slow.join("src/lib.rs")).unwrap();
+        ok(
+            &mut dev("fast", &slow, &w.target("t"), &d.dir, &args),
+            "test",
+        );
+        // The daemon counts a run when it sees the program end.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        seen.push(raised());
+        if seen.last().is_some_and(|v| v["less"].is_number()) {
+            break;
+        }
+    }
+    let last = seen.last().unwrap();
+    assert_eq!(last["trial"], false, "{seen:?}");
+    assert!(last["less"].as_f64().unwrap() > 0.15, "{seen:?}");
+    assert!(seen.iter().any(|v| v["trial"] == true), "{seen:?}");
+    let shown = ok(&mut rf(&d.dir, &["dev"]), "show");
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.contains("slow is compiled a level up"), "{shown}");
+}

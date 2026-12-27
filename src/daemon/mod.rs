@@ -18,6 +18,7 @@ pub mod janitor;
 pub mod jobserver;
 pub mod keep;
 pub mod lead;
+pub mod levels;
 pub mod listen;
 pub mod memory;
 pub mod prefetch;

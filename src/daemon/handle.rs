@@ -49,6 +49,8 @@ pub(crate) struct Admit {
     pub(super) target: Option<String>,
     /// Its class, once parsed: what its `max_rss` is recorded under.
     pub(super) class: Option<UnitClass>,
+    /// Its unit, if fast development builds choose its level.
+    pub(super) level: Option<crate::daemon::levels::Unit>,
     /// The memory it is predicted to need.
     pub(super) predicted: u64,
     /// Its build as [`crate::daemon::critical::Critical`] follows it, once its unit is known.
@@ -107,6 +109,7 @@ impl Handler<'_> {
                 krate: String::new(),
                 target: None,
                 class: None,
+                level: None,
                 predicted: memory::DEFAULT_OTHER,
                 critical_build: None,
                 _pending: None,
@@ -141,6 +144,9 @@ pub(crate) struct RunSlot<'a> {
     /// The rustc running under it (`Started`, no `Exit` yet), and since when.
     rustc: Option<(crate::sys::Pid, Instant)>,
     class: Option<UnitClass>,
+    /// Its unit, if fast development builds choose its level; and its rustc, measured for that.
+    level: Option<crate::daemon::levels::Unit>,
+    measured: Option<crate::daemon::levels::Followed>,
     predicted: u64,
     peer: Option<Peer>,
     /// The wrapper was told it may `exec` rustc (`Watching(true)`).
@@ -196,6 +202,7 @@ impl RunSlot<'_> {
         match peer.rustc(pid, me) {
             Some(start) if slot.bind_rustc_started(pid, start, self.predicted) => {
                 self.rustc = Some((pid, Instant::now()));
+                self.measured = (self.level.take()).map(|u| self.state.levels.compile(pid, u));
                 self.watching()
             }
             _ => {
@@ -208,6 +215,9 @@ impl RunSlot<'_> {
     /// rustc exited with `code` ([`killed`]: killed or crashed) at a peak of `max_rss` bytes.
     fn exited(&mut self, code: i32, max_rss: u64) {
         let st = self.state;
+        if let Some(m) = self.measured.take().filter(|_| code == 0) {
+            m.done();
+        }
         if code == 0
             && max_rss > 0
             && let Some(c) = &self.class
@@ -256,10 +266,14 @@ impl Drop for RunSlot<'_> {
                 let (id, rss) = (slot.id(), self.state.rss.clone());
                 let class = self.class.take();
                 let predicted = self.predicted;
+                let measured = self.measured.take();
                 ProcWatch::global().on_exit_unless_lost(
                     pid,
                     Box::new(move || {
                         adm.record_compile(since.elapsed());
+                        if let Some(m) = measured {
+                            m.done();
+                        }
                         let seen = adm.rss_seen(id);
                         if let Some(c) = class.filter(|_| seen > predicted) {
                             rss.record(&c, seen);
@@ -562,6 +576,7 @@ impl Handler<'_> {
             unit_inputs = record_unit(st, &args, &r.env, cargo_pid);
         }
         let class = UnitClass::of(&args, &r.env);
+        self.admit.level = st.levels.asked(&args, &roots, &r.env);
         let build = build_id(cargo_pid);
         // And what takes whose place there once this build has ended.
         if let Some((id, _)) = &unit_inputs
@@ -1483,6 +1498,15 @@ impl Handler<'_> {
             watching,
             lent: loan.is_some(),
         });
+        if a.kind == AdmitKind::Test
+            && let Some(pid) = pid.filter(|_| watching)
+        {
+            let argv = crate::farm::progress::argv_of(a.pid);
+            let target = &self.admit.build.target_dir;
+            if let Some(m) = st.levels.program(pid, target, &argv) {
+                ProcWatch::global().on_exit_unless_lost(pid, Box::new(move || m.done()));
+            }
+        }
         // The client `exec`s the work: its connection ends then (or with the work).
         while self.conn.read().is_ok() {}
         let Some(pid) = pid.filter(|_| watching) else {
@@ -1571,6 +1595,8 @@ impl<'a> Handler<'a> {
             slot: Some(g),
             rustc: None,
             class: self.admit.class.clone(),
+            level: self.admit.level.clone(),
+            measured: None,
             predicted: self.admit.predicted,
             peer: self.peer,
             exec_told: false,
@@ -1810,6 +1836,8 @@ mod tests {
                 slot: Some(slot),
                 rustc: Some((pid, Instant::now())),
                 class: None,
+                level: None,
+                measured: None,
                 predicted: 0,
                 peer: Some(Peer {
                     pid,

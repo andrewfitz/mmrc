@@ -192,7 +192,8 @@ How workspace crates build (the user's call):
   mmrc dev fast [<setting>=<value>...] [--dir <path>]  this machine's development builds, or a
                                  directory's, compiled for the shortest wait: rustc's front end
                                  on several threads while cores are free, the workspace's
-                                 crates at opt-level 0, debug info for backtraces. Settings:
+                                 crates at opt-level 0 (or 1, where that is measured to be
+                                 faster with their tests), debug info for backtraces. Settings:
                                  opt-level=<0-3|s|z|keep>, opt-level.<crate>=<the same>,
                                  debug=<0|line-tables-only|limited|full|keep>, threads=on|off.
                                  Release builds are never touched
