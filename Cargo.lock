@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "mmrc"
-version = "1.5.7"
+version = "1.5.8"
 dependencies = [
  "aho-corasick",
  "anyhow",

@@ -52,6 +52,18 @@ pub(super) fn at_lock(pid: libc::pid_t) -> Option<PathBuf> {
     open_files(pid).iter().find_map(|p| target_of(p))
 }
 
+/// Process `pid` has a build dir's lock file open, or the lease of a pool's slot
+/// (`<pool>/slot-<n>.lock`).
+#[cfg(unix)]
+pub(super) fn at_a_build(pid: libc::pid_t) -> bool {
+    let lease = |p: &Path| {
+        (p.file_name().and_then(|n| n.to_str()))
+            .and_then(|n| n.strip_prefix("slot-")?.strip_suffix(".lock"))
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+    };
+    (open_files(pid).iter()).any(|p| target_of(p).is_some() || lease(p))
+}
+
 #[cfg(target_os = "linux")]
 fn open_files(pid: libc::pid_t) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {

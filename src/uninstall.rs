@@ -945,6 +945,8 @@ const STATE_OWNED: &[&str] = &[
     crate::daemon::janitor::TRASH_FILE,
     crate::daemon::janitor::JANITOR_LOG,
     crate::daemon::janitor::JANITOR_LOCK,
+    crate::daemon::janitor::WAITED_FILE,
+    crate::daemon::janitor::WAITED_LOCK,
     crate::daemon::janitor::INSTALLED_TOOLCHAINS,
     crate::daemon::janitor::TOOLCHAIN_USES,
     crate::daemon::tidy::UNITS_FILE,

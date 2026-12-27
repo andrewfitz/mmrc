@@ -56,7 +56,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// One checkout a target dir was built from, its device when first seen, and its last use.
@@ -86,6 +86,10 @@ pub const TRASH_FILE: &str = "trash";
 pub const JANITOR_LOG: &str = "janitor.jsonl";
 /// Flocked around every use of the trash journal, in the state dir.
 pub const JANITOR_LOCK: &str = "janitor.lock";
+
+/// The journal of what prunes that waited for a cargo moved out, and its lock.
+pub const WAITED_FILE: &str = "trash-waited";
+pub const WAITED_LOCK: &str = "trash-waited.lock";
 /// `<dir>/<PRUNED_FILE>`: the janitor's prune record per storage-folder workspace
 /// ([`Janitor::built`]), kept across restarts.
 pub const PRUNED_FILE: &str = "pruned";
@@ -809,15 +813,23 @@ struct Claims {
     paths: Vec<PathBuf>,
     targets: Vec<PathBuf>,
     manifest_dirs: Vec<PathBuf>,
+    /// What its arguments say the build dir is (`--config build.build-dir=<p>`, as in a pool's
+    /// slot).
+    build_dir: Option<PathBuf>,
 }
 
 impl Claims {
     /// True if they touch one of `dirs` (a target dir in one, or holding one), or a manifest
     /// is in one of `checkouts`.
     fn touch(&self, dirs: &Roots, checkouts: &Roots) -> bool {
-        self.paths.iter().any(|p| dirs.hold(p))
-            || (self.targets.iter()).any(|t| dirs.hold(t) || dirs.are_in(t))
+        self.name(dirs)
+            || (self.targets.iter()).any(|t| dirs.are_in(t))
             || self.manifest_dirs.iter().any(|m| checkouts.hold(m))
+    }
+
+    /// True if they name one of `dirs` itself, or something in it.
+    fn name(&self, dirs: &Roots) -> bool {
+        (self.paths.iter().chain(&self.targets)).any(|p| dirs.hold(p))
     }
 }
 
@@ -896,8 +908,12 @@ impl Proc {
         while let Some(a) = it.next() {
             let b = a.as_bytes();
             c.paths.extend(paths_in(a).map(resolved));
-            if let Some(dir) = configured_dir(b) {
-                c.targets.push(abs(dir.as_ref())?);
+            if let Some((key, dir)) = configured_dir(b) {
+                let dir = abs(dir.as_ref())?;
+                if key == "build.build-dir" {
+                    c.build_dir = Some(dir.clone());
+                }
+                c.targets.push(dir);
             }
             for (flag, is_target) in [(&b"--target-dir"[..], true), (b"--manifest-path", false)] {
                 let value = if b == flag {
@@ -951,18 +967,19 @@ impl Proc {
 
 /// The dir argument `a` has cargo build in: `build.target-dir="<p>"` or `build.build-dir="<p>"`,
 /// the value of a `--config` (or all of it, as `--config=<that>`). A template
-/// (`{workspace-root}/x`) names none: the workspace tells that one.
-fn configured_dir(a: &[u8]) -> Option<String> {
+/// (`{workspace-root}/x`) names none: the workspace tells that one. With its key.
+fn configured_dir(a: &[u8]) -> Option<(&str, String)> {
     let a = std::str::from_utf8(a.strip_prefix(b"--config=").unwrap_or(a)).ok()?;
     let (key, value) = a.split_once('=')?;
-    if !matches!(key.trim(), "build.target-dir" | "build.build-dir") {
+    let key = key.trim();
+    if !matches!(key, "build.target-dir" | "build.build-dir") {
         return None;
     }
     let value = value.trim().parse::<toml_edit::Value>().ok()?;
     value
         .as_str()
         .filter(|v| !v.contains('{'))
-        .map(String::from)
+        .map(|v| (key, v.to_string()))
 }
 
 /// The absolute paths argument `a` names: itself, and what follows its first `=`.
@@ -1071,44 +1088,143 @@ fn uses(
     again: impl Fn(crate::sys::Pid) -> Proc,
 ) -> bool {
     let spelled = |v: &[PathBuf]| Roots::new(v.iter().flat_map(|d| spellings(d)));
-    uses_any(&spelled(dirs), &spelled(checkouts), true, all, again)
+    let ask = Ask {
+        again: &again,
+        builds: &|_| false,
+        parent: &|_| None,
+    };
+    uses_any(&spelled(dirs), &spelled(checkouts), true, all, &ask)
+}
+
+/// What [`uses_any`] asks about one process.
+struct Ask<'a> {
+    /// Read it a second time.
+    again: &'a dyn Fn(crate::sys::Pid) -> Proc,
+    /// It has a build dir's lock file open, or the lease of a pool's slot.
+    builds: &'a dyn Fn(crate::sys::Pid) -> bool,
+    parent: &'a dyn Fn(crate::sys::Pid) -> Option<crate::sys::Pid>,
+}
+
+/// The cargo-like processes of `all` that start no program of a target dir whose locks are held
+/// here, whatever checkout they are in:
+/// - a cargo with a build dir's lock file open: it builds elsewhere, or waits for these locks
+///   (once it is done with programs or tests to start, it has none open);
+/// - one of `elsewhere`, whose arguments name another build dir, and an `mmrc cargo` with a
+///   pool's slot;
+/// - what those run, and the `mmrc cargo` and `cargo nextest` that wait for such a cargo to end.
+///
+/// A program between them (a test that runs cargo) says nothing of the cargo that started it.
+struct AtABuild<'a> {
+    /// The user's cargo-like processes, and whether each only waits for the cargo it runs.
+    like: HashMap<crate::sys::Pid, bool>,
+    elsewhere: HashSet<crate::sys::Pid>,
+    /// Above a cargo that is at a build.
+    above: HashSet<crate::sys::Pid>,
+    ask: &'a Ask<'a>,
+}
+
+impl<'a> AtABuild<'a> {
+    fn new(all: &[Proc], elsewhere: HashSet<crate::sys::Pid>, ask: &'a Ask<'a>) -> AtABuild<'a> {
+        let is = |p: &Proc, names: &[&str]| {
+            (p.exe.as_deref().and_then(Path::file_name))
+                .and_then(crate::sys::fs::program_name)
+                .is_some_and(|n| names.contains(&n))
+        };
+        let mine = || all.iter().filter(|p| p.mine && p.cargo_like());
+        let mut b = AtABuild {
+            like: mine()
+                .map(|p| (p.pid, is(p, &["mmrc", "cargo-nextest", "nextest"])))
+                .collect(),
+            elsewhere,
+            above: HashSet::new(),
+            ask,
+        };
+        for p in mine().filter(|p| is(p, &["cargo"])) {
+            if b.elsewhere.contains(&p.pid) || (ask.builds)(p.pid) {
+                let mut at = p.pid;
+                while let Some(up) = (ask.parent)(at).filter(|up| b.like.get(up) == Some(&true)) {
+                    if !b.above.insert(up) {
+                        break;
+                    }
+                    at = up;
+                }
+            }
+        }
+        b
+    }
+
+    /// `pid` is one of them.
+    fn has(&self, pid: crate::sys::Pid) -> bool {
+        // As deep as such processes nest, at most: a pid used again may close a ring.
+        let up =
+            |at: &crate::sys::Pid| (self.ask.parent)(*at).filter(|up| self.like.contains_key(up));
+        self.above.contains(&pid)
+            || std::iter::successors(Some(pid), up)
+                .take(16)
+                .any(|p| self.elsewhere.contains(&p) || (self.ask.builds)(p))
+    }
 }
 
 /// [`uses`], of dirs in each of their spellings. Without `any_cwd`, only a cargo-like process
-/// uses a dir by being in one of `checkouts`, not a shell or an editor there.
-fn uses_any(
-    dirs: &Roots,
-    checkouts: &Roots,
-    any_cwd: bool,
-    all: Vec<Proc>,
-    again: impl Fn(crate::sys::Pid) -> Proc,
-) -> bool {
+/// uses a dir by being in one of `checkouts`, not a shell or an editor there, and none
+/// [`AtABuild`] does.
+fn uses_any(dirs: &Roots, checkouts: &Roots, any_cwd: bool, all: Vec<Proc>, ask: &Ask<'_>) -> bool {
     look_up_paths(&all);
     let inside = |p: &Option<PathBuf>, r: &Roots| p.as_ref().is_some_and(|p| r.hold(p));
     // The daemon itself builds nothing: what its argv and environment name (a
     // `CARGO_TARGET_DIR` it inherited) claims nothing.
     let me = crate::sys::Pid::try_from(std::process::id()).unwrap_or(0);
-    // Some(true): in use; Some(false): not; None: a cargo-like process that can't be told.
+    enum Use {
+        Yes,
+        No,
+        /// By what it claims alone.
+        Claimed,
+        /// It would, but that its arguments name another build dir.
+        Elsewhere,
+        /// A cargo-like process that can't be told.
+        Unsure,
+    }
     let judge = |p: &Proc| {
         let there = any_cwd && inside(&p.cwd, checkouts);
         if inside(&p.exe, dirs) || inside(&p.cwd, dirs) || there {
-            return Some(true);
+            return Use::Yes;
         }
         if p.pid != me && p.open.iter().any(|f| dirs.hold(f)) {
-            return Some(true);
+            return Use::Yes;
         }
         if !(p.mine && p.cargo_like()) || p.pid == me {
-            return Some(false);
+            return Use::No;
         }
-        p.claims().map(|c| c.touch(dirs, checkouts))
+        match p.claims() {
+            None => Use::Unsure,
+            Some(c) if c.name(dirs) => Use::Yes,
+            Some(c) if !c.touch(dirs, checkouts) => Use::No,
+            Some(_) if any_cwd => Use::Yes,
+            Some(c) => match &c.build_dir {
+                Some(d) if !dirs.are_in(d) => Use::Elsewhere,
+                _ => Use::Claimed,
+            },
+        }
     };
-    let mut unsure = Vec::new();
+    let (mut claimed, mut unsure, mut elsewhere) = (Vec::new(), Vec::new(), HashSet::new());
     for p in &all {
         match judge(p) {
-            Some(true) => return true,
-            Some(false) => {}
-            None => unsure.push(p.pid),
+            Use::Yes => return true,
+            Use::No => {}
+            Use::Claimed => claimed.push(p.pid),
+            Use::Elsewhere => {
+                elsewhere.insert(p.pid);
+            }
+            Use::Unsure => unsure.push(p.pid),
         }
+    }
+    if claimed.is_empty() && unsure.is_empty() {
+        return false;
+    }
+    // With `any_cwd`, each of those was a use at once: only the unsure are left.
+    let building = AtABuild::new(&all, elsewhere, ask);
+    if claimed.iter().any(|p| !building.has(*p)) {
+        return true;
     }
     if unsure.is_empty() {
         return false;
@@ -1116,13 +1232,19 @@ fn uses_any(
     std::thread::sleep(PROCESS_RECHECK);
     unsure
         .into_iter()
-        .any(|pid| judge(&again(pid)) != Some(false))
+        .any(|pid| match judge(&(ask.again)(pid)) {
+            Use::No | Use::Elsewhere => false,
+            Use::Claimed => !building.has(pid),
+            Use::Yes | Use::Unsure => true,
+        })
 }
 
 /// Files and dirs below target dir `dir`, with no link between: what [`idle_twice`] and
 /// [`in_use`] look for, only `dir` being looked up, as there may be thousands of them. A cargo
 /// running in one of `checkouts` uses them too: it starts programs it has built, long after it
-/// let go of its locks, and which it will start cannot be told.
+/// let go of its locks, and which it will start cannot be told. One that has a build dir's lock
+/// file open is not at that ([`AtABuild`]), so the locks of `dir` that cover the files are to
+/// be held here while this is asked.
 pub(crate) struct Below {
     dir: PathBuf,
     roots: Roots,
@@ -1146,7 +1268,16 @@ impl Below {
     /// [`in_use`], of these.
     pub(crate) fn in_use(&self) -> io::Result<bool> {
         let all = processes()?;
-        Ok(uses_any(&self.roots, &self.checkouts, false, all, process))
+        #[cfg(unix)]
+        let builds = super::dirlock::at_a_build;
+        #[cfg(not(unix))]
+        let builds = |_| false;
+        let ask = Ask {
+            again: &process,
+            builds: &builds,
+            parent: &|pid| Some(super::procwatch::parent_and_start(pid)?.0),
+        };
+        Ok(uses_any(&self.roots, &self.checkouts, false, all, &ask))
     }
 
     /// [`idle_twice`], of these.
@@ -1531,14 +1662,7 @@ impl TrashJournal {
     /// another daemon on the state dir neither edits the journal nor reclaims meanwhile.
     pub fn lock(&self) -> io::Result<JournalLock<'_>> {
         let here = lock(&self.here);
-        let f = crate::sys::fs::no_follow(
-            fs::File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(0o600),
-        )
-        .open(&self.lock_path)?;
+        let f = self.lock_file()?;
         loop {
             match crate::sys::flock(&f, crate::sys::LOCK_EX) {
                 Ok(()) => break,
@@ -1551,6 +1675,43 @@ impl TrashJournal {
             _here: here,
             _flock: f,
         })
+    }
+
+    /// [`TrashJournal::lock`], given up after `wait`.
+    fn lock_within(&self, wait: Duration) -> Option<JournalLock<'_>> {
+        let until = Instant::now() + wait;
+        loop {
+            let here = match self.here.try_lock() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(g)) => Some(g.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(here) = here {
+                let f = self.lock_file().ok()?;
+                if crate::sys::flock(&f, LOCK_EX | LOCK_NB).is_ok() {
+                    return Some(JournalLock {
+                        journal: self,
+                        _here: here,
+                        _flock: f,
+                    });
+                }
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn lock_file(&self) -> io::Result<fs::File> {
+        crate::sys::fs::no_follow(
+            fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600),
+        )
+        .open(&self.lock_path)
     }
 
     /// The trash dirs journaled, pending or ready (none if the journal can't be locked).
@@ -1686,7 +1847,7 @@ impl JournalLock<'_> {
                     if crate::daemon::tidy::is_prune_trash(p) {
                         // A prune cut short: deleted, never put back into
                         // a target dir cargo may be building in; cargo rebuilds what is missing.
-                        match self.delete(p) {
+                        match self.journal.delete(p) {
                             Ok(()) => {
                                 deleted += 1;
                                 tracing::info!(
@@ -1705,7 +1866,7 @@ impl JournalLock<'_> {
                     }
                     true
                 }
-                Ok(m) if m.is_dir() && is_trash(p) => match self.delete(p) {
+                Ok(m) if m.is_dir() && is_trash(p) => match self.journal.delete(p) {
                     Ok(()) => {
                         deleted += 1;
                         true
@@ -1731,12 +1892,12 @@ impl JournalLock<'_> {
     }
 }
 
-impl JournalLock<'_> {
+impl TrashJournal {
     /// Delete trash dir `p`; one with a dir in it that can't be written (a read-only copy a
     /// build made) is made writable and deleted again. A failure is logged at
     /// most once a minute per dir and kept for [`TrashJournal::take_stuck`].
     fn delete(&self, p: &Path) -> io::Result<()> {
-        let stop = &self.journal.stop;
+        let stop = &self.stop;
         let res = remove_unless(p, stop, TRASH_LEVELS).or_else(|e| {
             if e.kind() != io::ErrorKind::PermissionDenied {
                 return Err(e);
@@ -1748,7 +1909,7 @@ impl JournalLock<'_> {
         if res.is_err() && stop.load(Ordering::Relaxed) {
             return res;
         }
-        let mut stuck = lock(&self.journal.stuck);
+        let mut stuck = lock(&self.stuck);
         match &res {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 crate::log::limited_for("janitor_trash", &p.to_string_lossy(), |n| {
@@ -1921,7 +2082,9 @@ pub fn reclaim(r: &TargetRecord, trash: &JournalLock<'_>) -> io::Result<Option<u
         // Deleted now, the locks still held. An exit cut short leaves an unjournaled trash dir
         // of a recorded dir, which the next daemon deletes under these checks; a delete
         // that fails is journaled now that it freed something, or reported.
-        if trash.delete(&t).is_err() && trash.add(&t).and_then(|()| trash.ready(&t)).is_err() {
+        if trash.journal.delete(&t).is_err()
+            && trash.add(&t).and_then(|()| trash.ready(&t)).is_err()
+        {
             tracing::error!(
                 "reclaiming {}: {} could not be deleted nor journaled; delete it by hand",
                 r.dir.display(),
@@ -2188,9 +2351,189 @@ impl Work {
     }
 }
 
-/// A workspace's dead units as recorded, their paths (profile dir, path relative to it), and
-/// how many of them have files.
-type DeadUnits = (Vec<tidy::UnitId>, Vec<(PathBuf, PathBuf)>, u64);
+/// A workspace's dead units and their paths (profile dir, path relative to it).
+#[derive(Clone, Debug, Default)]
+struct DeadUnits {
+    units: Vec<DeadUnit>,
+    paths: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Clone, Debug)]
+struct DeadUnit {
+    /// As recorded.
+    id: tidy::UnitId,
+    /// Its profile dir, as the pass spells it.
+    profile: Arc<Path>,
+    /// It has files.
+    files: bool,
+}
+
+impl DeadUnits {
+    /// `units` of target dir `dir`, each with its profile dir as `dir` is spelled.
+    fn new(dir: &Path, units: Vec<(tidy::UnitId, Arc<Path>)>) -> DeadUnits {
+        if units.is_empty() {
+            return DeadUnits::default();
+        }
+        let there: Vec<tidy::UnitId> = (units.iter())
+            .map(|(id, p)| tidy::UnitId {
+                profile_dir: p.clone(),
+                ..id.clone()
+            })
+            .collect();
+        let (paths, files) = tidy::unit_paths_told(dir, &there);
+        DeadUnits {
+            units: (units.into_iter().zip(files))
+                .map(|((id, profile), files)| DeadUnit { id, profile, files })
+                .collect(),
+            paths,
+        }
+    }
+}
+
+/// Which units a pass lets go of: told again, of the records as they are then, once a cargo that
+/// was in the way is done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// [`tidy::replaced_units`]
+    Replaced(Duration),
+    /// [`tidy::dead_units`]
+    Dead(Duration),
+    /// [`tidy::unused_units`]
+    Unused(Duration),
+}
+
+impl Rule {
+    fn units(self, records: &[Arc<tidy::UnitRecord>], now: SystemTime) -> Vec<tidy::UnitId> {
+        match self {
+            Rule::Replaced(keep) => tidy::replaced_units(records, now, keep, &tidy::was_made),
+            Rule::Dead(keep) => tidy::dead_units(records, now, keep),
+            Rule::Unused(keep) => tidy::unused_units(records, now, keep),
+        }
+    }
+}
+
+/// A rule, and what the units it lets go of are called (`WHY_*`).
+#[derive(Clone, Copy, Debug)]
+struct Cause {
+    rule: Rule,
+    what: &'static str,
+}
+
+/// What a prune let go of.
+#[derive(Debug, Default)]
+struct Went {
+    units: Vec<tidy::UnitId>,
+    /// How many of them had files.
+    files: u64,
+    bytes: u64,
+}
+
+/// The most prunes that wait for a cargo at once: each has a thread.
+const WAITS: usize = 4;
+
+/// How often one waits its turn again where a program there was still in use, and how long
+/// after.
+const WAIT_TURNS: u32 = 20;
+const WAIT_REST: Duration = Duration::from_secs(30);
+
+/// How long after one was done none waits for the same profile dir.
+const WAIT_AGAIN: Duration = Duration::from_secs(600);
+
+/// How long one that has cargo's locks waits for what else it needs: a cargo stands still
+/// meanwhile.
+const WAIT_HOLDING: Duration = Duration::from_secs(2);
+
+/// The prunes that wait for a cargo ([`Janitor::wait_for`]), by profile dir.
+#[derive(Debug, Default)]
+struct Waits {
+    waiting: HashSet<PathBuf>,
+    rests: HashMap<PathBuf, Instant>,
+}
+
+/// A prune that waits for the cargo in a profile dir.
+struct Waiter {
+    janitor: Weak<Janitor>,
+    /// The target dir and the profile dir, as the pass spells them.
+    dir: PathBuf,
+    profile: PathBuf,
+    /// The profile dir's lock files.
+    locks: Vec<PathBuf>,
+    /// The profile dir and the target dir as the units' records name them.
+    recorded: HashSet<Arc<Path>>,
+    roots: HashSet<PathBuf>,
+    cause: Cause,
+}
+
+impl Waiter {
+    fn run(self) {
+        for turn in 0..WAIT_TURNS {
+            if turn > 0 {
+                std::thread::sleep(WAIT_REST);
+            }
+            // Not held while it waits, for hours maybe.
+            let Some(held) = wait_for_locks(&self.locks) else {
+                return;
+            };
+            let Some(j) = self.janitor.upgrade() else {
+                return;
+            };
+            if j.prune_waited(&self, held) {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        if let Some(j) = self.janitor.upgrade() {
+            let mut w = lock(&j.waits);
+            w.waiting.remove(&self.profile);
+            (w.rests).insert(self.profile.clone(), Instant::now() + WAIT_AGAIN);
+        }
+    }
+}
+
+/// Wait in line for `locks`, as a cargo does, until all are held; `None` if they are gone. One
+/// is waited for at a time with none held: two that wait for each other's would do so for good.
+fn wait_for_locks(locks: &[PathBuf]) -> Option<Held> {
+    let mut first = 0;
+    loop {
+        let p = locks.get(first)?;
+        let f = match crate::sys::fs::no_follow(fs::File::options().read(true)).open(p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                first += 1;
+                continue;
+            }
+            Err(_) => return None,
+        };
+        match crate::sys::flock(&f, LOCK_EX) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+        let id = crate::sys::fs::file_id_of(&f).ok()?;
+        // Another file has its name now (`cargo clean`, and a build after it).
+        if crate::sys::fs::link_id(p).ok() != Some(id) {
+            continue;
+        }
+        let mut held = Held(HashMap::from([(id, f)]));
+        let until = Instant::now() + WAIT_HOLDING;
+        let busy = loop {
+            let busy = (locks.iter())
+                .position(|l| !matches!(held.take(std::slice::from_ref(l)), Ok(true)));
+            if busy.is_none() || Instant::now() >= until {
+                break busy;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        match busy {
+            None => return Some(held),
+            Some(i) => first = i,
+        }
+    }
+}
 
 /// All that units `d` hold: blocks shared with the store keep its blobs.
 fn held(d: &DeadUnits) -> u64 {
@@ -2200,7 +2543,7 @@ fn held(d: &DeadUnits) -> u64 {
 /// [`held`], or less once at least `enough` is counted.
 fn held_up_to(d: &DeadUnits, enough: u64) -> u64 {
     let mut n = 0;
-    for (p, rel) in &d.1 {
+    for (p, rel) in &d.paths {
         if n >= enough {
             break;
         }
@@ -2283,29 +2626,17 @@ fn by_workspace(
     let at: HashMap<&Path, usize> = (cands.iter().enumerate())
         .map(|(i, c)| (c.dir.as_path(), i))
         .collect();
-    let mut recorded: Vec<Vec<tidy::UnitId>> = vec![Vec::new(); cands.len()];
-    let mut respelled = recorded.clone();
+    let mut mine: Vec<Vec<(tidy::UnitId, Arc<Path>)>> = vec![Vec::new(); cands.len()];
     for u in units {
         let Some((p, ws)) = places.find(&u.profile_dir) else {
             continue;
         };
-        let Some(&i) = at.get(ws.as_path()) else {
-            continue;
-        };
-        respelled[i].push(tidy::UnitId {
-            profile_dir: p.into(),
-            ..u.clone()
-        });
-        recorded[i].push(u);
+        if let Some(&i) = at.get(ws.as_path()) {
+            mine[i].push((u, p.into()));
+        }
     }
-    (recorded.into_iter().zip(respelled).zip(cands))
-        .map(|((units, there), c)| {
-            if units.is_empty() {
-                return DeadUnits::default();
-            }
-            let (paths, with_files) = tidy::unit_paths_counted(&c.dir, &there);
-            (units, paths, with_files)
-        })
+    (mine.into_iter().zip(cands))
+        .map(|(units, c)| DeadUnits::new(&c.dir, units))
         .collect()
 }
 
@@ -2431,6 +2762,12 @@ pub struct Janitor {
     /// The daemon is draining: no more work (the next daemon does it).
     stopped: AtomicBool,
     trash: TrashJournal,
+    /// What prunes that waited for a cargo moved out: a journal of its own, for a pass holds
+    /// the other for minutes, and a cargo stands still while they need it.
+    waited: TrashJournal,
+    waits: Mutex<Waits>,
+    /// Itself, once it has a worker: for the threads that wait.
+    me: OnceLock<Weak<Janitor>>,
     /// Drives fill faster than the pass under way frees them: it ends early, and a reclaim pass
     /// runs ([`Janitor::trigger`]).
     pressed: Arc<AtomicBool>,
@@ -2553,6 +2890,9 @@ impl Janitor {
         let pressed = Arc::<AtomicBool>::default();
         let mut trash = TrashJournal::open(&dir.join(TRASH_FILE));
         trash.drives = Some(drives.clone());
+        let mut waited = TrashJournal::open(&dir.join(WAITED_FILE));
+        waited.lock_path = dir.join(WAITED_LOCK);
+        waited.drives = Some(drives.clone());
         Janitor {
             targets,
             stats,
@@ -2568,6 +2908,9 @@ impl Janitor {
             enabled: AtomicBool::new(enabled),
             stopped: AtomicBool::new(false),
             trash,
+            waited,
+            waits: Mutex::default(),
+            me: OnceLock::new(),
             pass: Mutex::new(()),
             queue: Mutex::new(Queue::default()),
             last_trigger: Mutex::new(None),
@@ -2625,6 +2968,7 @@ impl Janitor {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.trash.stop.store(true, Ordering::Relaxed);
+        self.waited.stop.store(true, Ordering::Relaxed);
         self.targets.save_at_exit();
         self.save_at_exit();
         self.targets.hand_over();
@@ -2708,6 +3052,7 @@ impl Janitor {
         if self.stopped() {
             return;
         }
+        self.me.get_or_init(|| Arc::downgrade(self));
         {
             let mut q = lock(&self.queue);
             q.pending.merge(w);
@@ -2781,7 +3126,7 @@ impl Janitor {
             if w.trash && !self.stopped() {
                 // Not while a reclaim pass runs: it would put back a dir being checked.
                 let _one = lock(&self.pass);
-                self.trash.empty();
+                self.empty_trash();
                 self.report_stuck();
             }
             if w.orphans && !self.stopped() {
@@ -2806,7 +3151,9 @@ impl Janitor {
                 });
             }
         };
-        let named: HashSet<PathBuf> = journal.list().into_iter().collect();
+        let named: HashSet<PathBuf> = (journal.list().into_iter())
+            .chain(self.waited.list())
+            .collect();
         for r in self.targets.list() {
             let (Some(parent), Some(name)) = (r.dir.parent(), r.dir.file_name()) else {
                 continue;
@@ -3142,7 +3489,11 @@ impl Janitor {
         };
         for p in self.places() {
             let units = replaced(&self.units_in(&p));
-            self.prune_recorded(units, &p, &journal, WHY_REPLACED, 0, &|| false);
+            let cause = Cause {
+                rule: Rule::Replaced(s.older_keep),
+                what: WHY_REPLACED,
+            };
+            self.prune_recorded(units, &p, &journal, cause, 0, &|| false);
         }
     }
 
@@ -3225,7 +3576,7 @@ impl Janitor {
         if !self.stopped() {
             {
                 let _one = lock(&self.pass);
-                self.trash.empty();
+                self.empty_trash();
                 self.report_stuck();
             }
             self.sweep_pass();
@@ -3337,29 +3688,206 @@ impl Janitor {
                 continue;
             }
             let mine = by_owner.remove(d.as_path()).unwrap_or_default();
-            let (mut paths, with_files) = tidy::unit_paths_counted(d, &mine);
+            let mine = mine.into_iter().map(|u| (u.clone(), u.profile_dir));
+            let mut dead = DeadUnits::new(d, mine.collect());
             if let Some(c) = cutoff {
-                paths.extend(tidy::stale_incremental(d, c));
-            }
-            if paths.is_empty() {
-                // Dead, and nothing of them on disk.
-                self.units.forget(&mine);
-                continue;
+                dead.paths.extend(tidy::stale_incremental(d, c));
             }
             let ws = self.dated_as(d);
             let before = self.built(&ws, budget::last_built(&ws));
-            match tidy::prune_paths(d, &paths, &self.checkouts_of(d), &journal) {
-                Ok(Some(bytes)) => {
-                    self.pruned(d, &mine, with_files, bytes);
+            let cause = Cause {
+                rule: Rule::Dead(s.unit_keep),
+                what: WHY_PRUNED,
+            };
+            match self.prune_units(d, &dead, cause, &journal) {
+                Ok(Some(went)) => {
+                    self.pruned(d, went.files, went.bytes);
                     self.touch(ws, before);
                 }
-                Ok(None) => {
-                    self.stats
-                        .tidy_skipped_locked
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(None) => {}
                 Err(e) => self.refused(d, &e),
             }
+        }
+    }
+
+    /// Prune `dead` from target dir `dir`, those of each profile dir by themselves
+    /// ([`tidy::prune_paths`]), and forget what went. Where a cargo is in the way, a prune
+    /// waits for it ([`Janitor::wait_for`]). `None`: nothing went.
+    fn prune_units(
+        &self,
+        dir: &Path,
+        dead: &DeadUnits,
+        cause: Cause,
+        journal: &JournalLock<'_>,
+    ) -> io::Result<Option<Went>> {
+        // Dead, and nothing of them on disk.
+        let on_disk: HashSet<&Path> = dead.paths.iter().map(|(p, _)| p.as_path()).collect();
+        let none: Vec<tidy::UnitId> = (dead.units.iter())
+            .filter(|u| !on_disk.contains(&*u.profile))
+            .map(|u| u.id.clone())
+            .collect();
+        if !none.is_empty() {
+            self.units.forget(&none);
+        }
+        if on_disk.is_empty() {
+            return Ok(None);
+        }
+        let mut went: Option<Went> = None;
+        let checkouts = self.checkouts_of(dir);
+        let done = tidy::prune_paths(dir, &dead.paths, &checkouts, journal, &mut |profile| {
+            let went = went.get_or_insert_default();
+            let before = went.units.len();
+            for u in dead.units.iter().filter(|u| *u.profile == *profile) {
+                went.files += u64::from(u.files);
+                went.units.push(u.id.clone());
+            }
+            self.units.forget(&went.units[before..]);
+        })?;
+        if !done.busy.is_empty() {
+            self.stats
+                .tidy_skipped_locked
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        for (profile, locks) in done.busy {
+            self.wait_for(dir, dead, profile, locks, cause);
+        }
+        if let Some(w) = &mut went {
+            w.bytes = done.bytes;
+        }
+        Ok(went)
+    }
+
+    /// Have a prune of what `cause` lets go of in profile dir `profile` of target dir `dir` wait
+    /// in line for cargo's `locks` there, as the next cargo would: a dir that several agents
+    /// build in is never found free. Only where that frees something worth it, one per profile
+    /// dir, and none in a pool's slot, which others leave alone while it is in use.
+    fn wait_for(
+        &self,
+        dir: &Path,
+        dead: &DeadUnits,
+        profile: PathBuf,
+        locks: Vec<PathBuf>,
+        cause: Cause,
+    ) {
+        let Some(me) = self.me.get().filter(|_| self.may_wait()) else {
+            return;
+        };
+        let Ok(rel) = profile.strip_prefix(dir) else {
+            return;
+        };
+        if locks.is_empty() || is_pool_slot(dir) {
+            return;
+        }
+        let depth = rel.components().count();
+        let mine = DeadUnits {
+            units: Vec::new(),
+            paths: (dead.paths.iter().filter(|(p, _)| *p == profile))
+                .cloned()
+                .collect(),
+        };
+        let least = self.worth(dir);
+        if held_up_to(&mine, least) < least {
+            return;
+        }
+        let recorded: HashSet<Arc<Path>> = (dead.units.iter())
+            .filter(|u| *u.profile == *profile)
+            .map(|u| u.id.profile_dir.clone())
+            .collect();
+        {
+            let mut w = lock(&self.waits);
+            let now = Instant::now();
+            w.rests.retain(|_, until| *until > now);
+            if w.waiting.len() >= WAITS
+                || w.rests.contains_key(&profile)
+                || !w.waiting.insert(profile.clone())
+            {
+                return;
+            }
+        }
+        let waiter = Waiter {
+            janitor: me.clone(),
+            dir: dir.to_path_buf(),
+            profile,
+            locks,
+            roots: (recorded.iter())
+                .filter_map(|p| Some(p.ancestors().nth(depth)?.to_path_buf()))
+                .collect(),
+            recorded,
+            cause,
+        };
+        // Dropped if no thread can be had: it waits no more.
+        let _ = std::thread::Builder::new()
+            .name("mmrc-prune-wait".into())
+            .spawn(move || waiter.run());
+    }
+
+    /// Prunes may wait for a cargo, and do their work after.
+    fn may_wait(&self) -> bool {
+        !self.stopped() && self.enabled.load(Ordering::Relaxed) && self.tidy_on()
+    }
+
+    /// The prune `w` waited for: its profile dir's locks are `held`. What goes is told again, for
+    /// builds have run since. False if it is to wait again: a program there is in use.
+    fn prune_waited(&self, w: &Waiter, mut held: Held) -> bool {
+        if !self.may_wait() || self.hung(&w.dir) {
+            return true;
+        }
+        let records: Vec<Arc<tidy::UnitRecord>> = (self.units.list().into_iter())
+            .filter(|r| (r.id.profile_dir.ancestors()).any(|a| w.roots.contains(a)))
+            .collect();
+        let now = SystemTime::now();
+        let profile: Arc<Path> = w.profile.as_path().into();
+        let units = (w.cause.rule.units(&records, now).into_iter())
+            .filter(|u| w.recorded.contains(&u.profile_dir))
+            .map(|u| (u, profile.clone()));
+        let dead = DeadUnits::new(&w.dir, units.collect());
+        let rels: Vec<&Path> = dead.paths.iter().map(|(_, rel)| rel.as_path()).collect();
+        if rels.is_empty() {
+            return true;
+        }
+        let Some(journal) = self.waited.lock_within(WAIT_HOLDING) else {
+            return false;
+        };
+        let checkouts = self.checkouts_of(&w.dir);
+        let moved = tidy::prune_profile(&w.dir, &w.profile, &rels, &mut held, &checkouts, &journal);
+        let trash = match moved {
+            Ok(Some(t)) => t,
+            Ok(None) => return false,
+            Err(e) => {
+                self.refused(&w.dir, &e);
+                return true;
+            }
+        };
+        let units: Vec<tidy::UnitId> = dead.units.iter().map(|u| u.id.clone()).collect();
+        self.units.forget(&units);
+        // The next cargo's turn.
+        drop(held);
+        drop(journal);
+        crate::sys::low_priority_thread();
+        self.touch(self.dated_as(&w.dir), Some(now));
+        let went = Went {
+            files: dead.units.iter().filter(|u| u.files).count() as u64,
+            bytes: tidy::trashed_bytes(&trash, &rels),
+            units,
+        };
+        self.budget_pruned(&w.dir, &went, w.cause.what);
+        match self.waited.delete(&trash) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+            _ => {
+                if let Ok(j) = self.waited.lock() {
+                    j.remove(&trash);
+                }
+            }
+        }
+        true
+    }
+
+    /// Delete what the journals list ([`JournalLock::empty`]); of the waiting prunes', only
+    /// what an earlier daemon or a failure left, while none is under way.
+    fn empty_trash(&self) {
+        self.trash.empty();
+        if lock(&self.waits).waiting.is_empty() {
+            self.waited.empty();
         }
     }
 
@@ -3664,12 +4192,20 @@ impl Janitor {
             return;
         }
         let (records, now) = (self.units_in(places), SystemTime::now());
-        let units = tidy::replaced_units(&records, now, s.older_keep, &tidy::was_made);
-        self.prune_recorded(units, places, journal, WHY_REPLACED, 0, &|| false);
+        let cause = Cause {
+            rule: Rule::Replaced(s.older_keep),
+            what: WHY_REPLACED,
+        };
+        let units = cause.rule.units(&records, now);
+        self.prune_recorded(units, places, journal, cause, 0, &|| false);
         let unused = budget::unit_keep_on_drive(self.unused_keep, drive, self.free(at));
         let unused = unused.max(s.older_keep);
-        let units = tidy::unused_units(&self.units_in(places), now, unused);
-        self.prune_recorded(units, places, journal, WHY_OLDER, self.worth(at), &|| false);
+        let cause = Cause {
+            rule: Rule::Unused(unused),
+            what: WHY_OLDER,
+        };
+        let units = cause.rule.units(&self.units_in(places), now);
+        self.prune_recorded(units, places, journal, cause, self.worth(at), &|| false);
     }
 
     /// A budget pass over the storage folder ([`crate::daemon::budget`]): measure its store,
@@ -3870,16 +4406,20 @@ impl Janitor {
             *part = part.saturating_sub(n);
         };
         // Superseded units of each workspace.
+        let superseded = Cause {
+            rule: Rule::Dead(self.pressure_keep),
+            what: WHY_PRUNED,
+        };
         let mut dead: Vec<DeadUnits> = vec![DeadUnits::default(); cands.len()];
         // Where a prune is not worth its walks and locks.
         let mut little: Vec<bool> = vec![false; cands.len()];
         let mut order = budget::Order::default();
         let present = || self.units_in(places);
         if over {
-            let units = tidy::dead_units(&present(), now, self.pressure_keep);
+            let units = superseded.rule.units(&present(), now);
             dead = by_workspace(units, &cands, places);
-            for (i, d) in dead.iter().enumerate().filter(|(_, d)| !d.0.is_empty()) {
-                cands[i].superseded = (d.1.iter())
+            for (i, d) in dead.iter().enumerate().filter(|(_, d)| !d.units.is_empty()) {
+                cands[i].superseded = (d.paths.iter())
                     .map(|(p, rel)| sizes.bytes_of(&p.join(rel), now))
                     .sum();
                 let least = budget::prune_least(budget);
@@ -3956,15 +4496,15 @@ impl Janitor {
         reclaim_some(&order.stale, &cands, store, &mut left);
         // Prune units `d` of workspace `i`: whether they went.
         let prune_in = |(i, d): (usize, &DeadUnits),
-                        what: &'static str,
+                        cause: Cause,
                         cands: &mut [budget::Candidate],
                         sizes: &mut budget::Sizes,
                         left: &mut Left|
          -> bool {
             let dir = cands[i].dir.clone();
-            match tidy::prune_paths(&dir, &d.1, &self.checkouts_of(&dir), &journal) {
-                Ok(Some(bytes)) => {
-                    self.budget_pruned(&dir, &d.0, d.2, bytes, what);
+            match self.prune_units(&dir, d, cause, &journal) {
+                Ok(Some(went)) => {
+                    self.budget_pruned(&dir, &went, cause.what);
                     journal.empty();
                     // Measured again: a pruned file with another hard link left in the
                     // workspace (cargo's uplifted output) freed nothing.
@@ -3974,11 +4514,7 @@ impl Janitor {
                     self.touch(dir, builds[i]);
                     return true;
                 }
-                Ok(None) => {
-                    self.stats
-                        .tidy_skipped_locked
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(None) => {}
                 Err(e) => self.refused(&dir, &e),
             }
             false
@@ -3991,7 +4527,7 @@ impl Janitor {
                 if !little[i] {
                     let d = (i, &dead[i]);
                     let (c, s) = (&mut cands, &mut sizes);
-                    prune_in(d, WHY_PRUNED, c, s, &mut left);
+                    prune_in(d, superseded, c, s, &mut left);
                 }
             }
         }
@@ -4018,11 +4554,15 @@ impl Janitor {
         }
         if over && enabled && left.all() + least(&su) > goal && !self.cut_short() {
             let keep = budget::unit_keep_on_drive(self.pressure_keep, drive, self.free(storage));
-            let units = tidy::unused_units(&present(), now, keep);
+            let cause = Cause {
+                rule: Rule::Unused(keep),
+                what: WHY_UNUSED,
+            };
+            let units = cause.rule.units(&present(), now);
             let mut unused: Vec<(u64, usize, DeadUnits)> = (by_workspace(units, &cands, places)
                 .into_iter())
             .enumerate()
-            .filter(|(_, d)| !d.0.is_empty())
+            .filter(|(_, d)| !d.units.is_empty())
             .map(|(i, d)| (held(&d), i, d))
             .filter(|(n, ..)| *n >= budget::prune_least(budget))
             .collect();
@@ -4036,7 +4576,7 @@ impl Janitor {
                     break;
                 }
                 let (d, c, s) = ((*i, d), &mut cands, &mut sizes);
-                if prune_in(d, WHY_UNUSED, c, s, &mut left) {
+                if prune_in(d, cause, c, s, &mut left) {
                     unshared += n;
                 }
                 if unshared >= budget / 50 {
@@ -4125,8 +4665,12 @@ impl Janitor {
             return;
         }
         let keep = budget::unit_keep_on_drive(self.pressure_keep, Some(drive), free);
-        let units = tidy::unused_units(&self.units_in(places), SystemTime::now(), keep);
-        self.prune_recorded(units, places, journal, WHY_UNUSED, self.worth(at), &|| {
+        let cause = Cause {
+            rule: Rule::Unused(keep),
+            what: WHY_UNUSED,
+        };
+        let units = cause.rule.units(&self.units_in(places), SystemTime::now());
+        self.prune_recorded(units, places, journal, cause, self.worth(at), &|| {
             self.free(at).is_none_or(|f| f >= reserve)
         });
     }
@@ -4138,7 +4682,7 @@ impl Janitor {
         units: Vec<tidy::UnitId>,
         places: &Places,
         journal: &JournalLock<'_>,
-        what: &'static str,
+        cause: Cause,
         least: u64,
         enough: &dyn Fn() -> bool,
     ) {
@@ -4163,37 +4707,25 @@ impl Janitor {
             if self.cut_short() || enough() {
                 return;
             }
-            if d.0.is_empty() || held_up_to(&d, least) < least {
+            if d.units.is_empty() || held_up_to(&d, least) < least {
                 continue;
             }
             let built = self.built(&c.dir, budget::last_built(&c.dir));
-            match tidy::prune_paths(&c.dir, &d.1, &self.checkouts_of(&c.dir), journal) {
-                Ok(Some(bytes)) => {
-                    self.budget_pruned(&c.dir, &d.0, d.2, bytes, what);
+            match self.prune_units(&c.dir, &d, cause, journal) {
+                Ok(Some(went)) => {
+                    self.budget_pruned(&c.dir, &went, cause.what);
                     journal.empty();
                     self.touch(c.dir.clone(), built);
                 }
-                Ok(None) => {
-                    self.stats
-                        .tidy_skipped_locked
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(None) => {}
                 Err(e) => self.refused(&c.dir, &e),
             }
         }
     }
 
-    /// Record units `units` of workspace `dir` pruned over budget (`bytes` freed, `n` of them
-    /// with files): forget them; count, report and log the `n`.
-    fn budget_pruned(
-        &self,
-        dir: &Path,
-        units: &[tidy::UnitId],
-        n: u64,
-        bytes: u64,
-        what: &'static str,
-    ) {
-        self.units.forget(units);
+    /// Count, report and log units pruned from workspace `dir`: `what` they are called.
+    fn budget_pruned(&self, dir: &Path, went: &Went, what: &'static str) {
+        let (n, bytes) = (went.files, went.bytes);
         self.stats
             .budget_units_pruned
             .fetch_add(n, Ordering::Relaxed);
@@ -4201,7 +4733,7 @@ impl Janitor {
         tracing::info!(
             "storage: pruned {n} {what} in {} ({bytes} bytes): {}",
             dir.display(),
-            tidy::some_names(units, NAMES_LOGGED)
+            tidy::some_names(&went.units, NAMES_LOGGED)
         );
         self.maintenance
             .report(format!("pruned {n} {what} in {}", dir.display()));
@@ -4235,10 +4767,9 @@ impl Janitor {
         })
     }
 
-    /// Record units `units` of target dir `dir` pruned (`bytes` freed, stale incremental
-    /// dirs included; `n` of them with files): forget them; count, report and log the `n`.
-    fn pruned(&self, dir: &Path, units: &[tidy::UnitId], n: u64, bytes: u64) {
-        self.units.forget(units);
+    /// Count, report and log `n` units with files pruned from target dir `dir` (`bytes` freed,
+    /// stale incremental dirs included).
+    fn pruned(&self, dir: &Path, n: u64, bytes: u64) {
         self.stats.tidy_units_pruned.fetch_add(n, Ordering::Relaxed);
         self.stats.tidy_bytes.fetch_add(bytes, Ordering::Relaxed);
         tracing::info!(
@@ -4537,7 +5068,8 @@ impl Janitor {
 
     /// Report each trash dir that could not be deleted, once (`status`, `doctor`).
     fn report_stuck(&self) {
-        for (p, why) in self.trash.take_stuck() {
+        let stuck = [&self.trash, &self.waited].map(TrashJournal::take_stuck);
+        for (p, why) in stuck.into_iter().flatten() {
             self.maintenance.report(format!(
                 "can't delete {} ({why}): it is retried; delete it by hand if it stays",
                 p.display()
@@ -5363,7 +5895,7 @@ mod tests {
         old.ready(&t).unwrap();
         old.stop.store(true, Ordering::Relaxed);
         assert_eq!(old.empty(), 0);
-        assert!(old.lock().unwrap().delete(&t).is_err());
+        assert!(old.delete(&t).is_err());
         assert!(old.take_stuck().is_empty(), "cut short, not stuck");
         assert!(t.join("debug/deps/a/f").exists());
         let next = TrashJournal::open(&td.path().join("trash"));
@@ -5452,6 +5984,11 @@ mod tests {
 
     /// A copy of `sleep` at `exe`, run for a minute with cwd `cwd`.
     fn sleeper(exe: &Path, cwd: &Path) -> std::process::Child {
+        sleeper_with(exe, cwd, std::process::Stdio::null())
+    }
+
+    /// [`sleeper`], with `stdin` open.
+    fn sleeper_with(exe: &Path, cwd: &Path, stdin: std::process::Stdio) -> std::process::Child {
         // A copy of this test binary running `sleep_a_minute` (copies of system binaries are
         // killed at launch on recent macOS).
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
@@ -5466,6 +6003,7 @@ mod tests {
             ])
             .env(SLEEPER, "1")
             .current_dir(cwd)
+            .stdin(stdin)
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
@@ -7181,9 +7719,12 @@ mod tests {
                 args: Some((argv.iter().map(Into::into).collect(), Vec::new())),
                 open: Vec::new(),
             };
-            uses_any(&below.roots, &below.checkouts, false, vec![p], |_| {
-                panic!("nothing to read again")
-            })
+            let ask = Ask {
+                again: &|_| panic!("nothing to read again"),
+                builds: &|_| false,
+                parent: &|_| None,
+            };
+            uses_any(&below.roots, &below.checkouts, false, vec![p], &ask)
         };
         let (cargo, mmrc) = ("/opt/rust/bin/cargo", "/opt/bin/mmrc");
         let (inside, other) = (co.join("crates/a"), PathBuf::from("/mm-test/other"));
@@ -7199,6 +7740,103 @@ mod tests {
             &co,
             &["cargo-watch", "watch"]
         ));
+    }
+
+    /// A cargo with a build dir's lock file open starts no program: neither it, nor what it
+    /// runs, nor the `mmrc cargo` and `cargo nextest` above it use files of a dir whose locks
+    /// are held. One without (its tests run), one beside it, and one a test program started
+    /// keep them, as does one that names a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_at_a_build_uses_no_files_of_another() {
+        let dir = PathBuf::from("/mm-test/build/d");
+        let co = PathBuf::from("/mm-test/co");
+        let file = dir.join("debug/deps/a-1");
+        let below = Below::new(&dir, std::slice::from_ref(&file), std::slice::from_ref(&co));
+        // (pid, its parent, its program, its last argument)
+        type P<'a> = (crate::sys::Pid, crate::sys::Pid, &'a str, &'a str);
+        let used = |procs: &[P<'_>], building: &[crate::sys::Pid]| {
+            let all = (procs.iter())
+                .map(|(pid, _, name, arg)| Proc {
+                    pid: *pid,
+                    exe: Some(Path::new("/opt/bin").join(name)),
+                    cwd: Some(co.clone()),
+                    mine: true,
+                    args: Some((vec![name.into(), arg.into()], Vec::new())),
+                    open: Vec::new(),
+                })
+                .collect();
+            let ask = Ask {
+                again: &|_| panic!("nothing to read again"),
+                builds: &|pid| building.contains(&pid),
+                parent: &|pid| Some(procs.iter().find(|p| p.0 == pid)?.1),
+            };
+            uses_any(&below.roots, &below.checkouts, false, all, &ask)
+        };
+        let run = [
+            (10, 1, "mmrc", "cargo"),
+            (11, 10, "cargo-nextest", "run"),
+            (12, 11, "cargo", "test"),
+            (13, 12, "mmrc", "rustc"),
+        ];
+        assert!(!used(&run, &[12]));
+        assert!(used(&run, &[]), "its tests run");
+        let beside = [run.as_slice(), &[(20, 1, "cargo", "test")]].concat();
+        assert!(used(&beside, &[12]));
+        assert!(!used(&beside, &[12, 20]));
+        let by_a_test = [
+            (30, 1, "cargo", "test"),
+            (31, 30, "a-1", ""),
+            (32, 31, "cargo", "build"),
+        ];
+        assert!(used(&by_a_test, &[32]));
+        // A pool's slot: by the lease `mmrc cargo` has, and by what cargo is told.
+        assert!(!used(&run[..2], &[10]));
+        let slot = "build.build-dir=\"/mm-test/build/slot-0\"";
+        let pooled = [(10, 1, "mmrc", "cargo"), (12, 10, "cargo", slot)];
+        assert!(!used(&pooled, &[]));
+        let here = [(12, 1, "cargo", "build.build-dir=\"/mm-test/build/d\"")];
+        assert!(used(&here, &[]));
+        let names = [(12, 1, "cargo", file.to_str().unwrap())];
+        assert!(used(&names, &[12]));
+    }
+
+    /// The same of real processes: a cargo in the checkout uses its programs, but not while it
+    /// has a lock file of a build dir open or, as `mmrc cargo`, the lease of a pool's slot.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_cargo_with_a_lock_open_uses_no_files() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let (co, dir) = (root.join("co"), root.join("d"));
+        fs::create_dir_all(&co).unwrap();
+        fs::create_dir_all(dir.join("debug/deps")).unwrap();
+        let below = Below::new(
+            &dir,
+            &[dir.join("debug/deps/a-1")],
+            std::slice::from_ref(&co),
+        );
+        let mut runs = 0;
+        let mut used_by = |name: &str, open: Option<&Path>| {
+            // A program of its own each time: macOS kills one written over another that ran.
+            runs += 1;
+            let exe = root.join(format!("bin{runs}")).join(name);
+            let stdin = match open {
+                Some(p) => fs::File::create(p).unwrap().into(),
+                None => std::process::Stdio::null(),
+            };
+            let mut child = sleeper_with(&exe, &co, stdin);
+            let used = below.in_use().unwrap();
+            assert!(child.try_wait().unwrap().is_none(), "it ended");
+            let _ = child.kill();
+            let _ = child.wait();
+            used
+        };
+        assert!(used_by("cargo", None));
+        assert!(!used_by("cargo", Some(&dir.join("debug/.cargo-lock"))));
+        assert!(used_by("cargo", Some(&dir.join("debug/other"))));
+        assert!(used_by("mmrc", None));
+        assert!(!used_by("mmrc", Some(&root.join("slot-3.lock"))));
     }
 
     /// Hundreds of files are looked for among thousands of paths that running
@@ -7238,7 +7876,12 @@ mod tests {
         let used = |more: Option<PathBuf>| {
             let mut all: Vec<Proc> = (1..20).map(|pid| compile(pid, None)).collect();
             all.push(compile(99, more));
-            uses_any(&below.roots, &none, false, all, |_| Proc::default())
+            let ask = Ask {
+                again: &|_| Proc::default(),
+                builds: &|_| false,
+                parent: &|_| None,
+            };
+            uses_any(&below.roots, &none, false, all, &ask)
         };
         assert!(!used(None));
         assert!(used(Some(unit(750))));

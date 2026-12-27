@@ -1831,6 +1831,61 @@ fn over_budget_locked_workspace_left_alone() {
     assert!(new.iter().all(|d| d.is_dir()), "a current unit went");
 }
 
+/// A build dir in which one cargo always waits for the other to end is never found free: a prune
+/// waits in line with them, and what is superseded there goes while they build on.
+#[cfg(unix)]
+#[test]
+fn a_dir_that_is_always_built_in_is_pruned_between_two_builds() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let w = World::new();
+    let (chosen, storage) = storage_folder(&w.root);
+    let dir = w.rf_dir("rf");
+    let ws = fake_workspace(&storage, "aa", "0123456789abcd");
+    let co = w.root.join("co");
+    std::fs::create_dir_all(&co).unwrap();
+    let (old, new) = superseded_tree(&dir, &ws, &co);
+    let lock = ws.join("debug/.cargo-build-lock");
+    let (stop, builds) = (AtomicBool::new(false), AtomicU32::new(0));
+    std::thread::scope(|s| {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _stop = Stop(&stop);
+        let first = hold(&lock);
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _building = hold(&lock);
+                    builds.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        drop(first);
+        let r = Rig::start_in(
+            w,
+            &storage_config(&chosen),
+            &[("MMRC_TEST_STORAGE_BUDGET_BYTES", &(3 * MIB).to_string())],
+        );
+        r.until("pruned while builds go on", || {
+            old.iter().all(|d| !d.exists())
+        });
+        let so_far = builds.load(Ordering::Relaxed);
+        r.until("builds go on", || {
+            builds.load(Ordering::Relaxed) > so_far + 2
+        });
+        assert!(new.iter().all(|d| d.is_dir()), "a current unit went");
+        r.until("counted, and its trash deleted", || {
+            r.stat("budget_units_pruned") == 2 && trash_left(&ws).is_empty()
+        });
+        assert!(r.stat("tidy_skipped_locked") >= 1, "never found busy");
+    });
+}
+
 /// The bytes of the storage folder's build dirs and pools, as a fresh measure finds them now.
 fn fresh_measure(storage: &Path) -> u64 {
     let m = mmrc::daemon::budget::Sizes::default().measure(storage, std::time::SystemTime::now());

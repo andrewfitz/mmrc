@@ -1417,6 +1417,12 @@ Step 4 takes target dirs elsewhere only while less than 10% of the drive is free
 that comes back rebuilds from the store. A running build (its cargo lock, or a pool
 slot's lease) is never touched, nor a dir mmrc has no record of.
 
+Units go from one profile dir at a time, so a release build does not keep `debug` from being
+cleaned. In a dir that is always being built in, the clean-up waits in line for cargo's lock as
+the next build does, holds it for a second or two, and deletes only after the next build has gone
+on. While a `cargo test` or `cargo run` there runs its programs, nothing goes. A unit counts as
+used whenever the command that built it runs, also where cargo finds it fresh.
+
 **A drive that runs low** is looked at every two seconds while anything is built. With less than
 10% of it free the clean-up above starts at once, and again every minute. With less free than
 4 GiB and 2 GiB for each slot (at most 5% of the drive), only as many compiles that write to
@@ -1432,7 +1438,7 @@ superseded unit goes once unused for `tidy_unit_days` (1) and old `incremental/`
 too, as do the files of old upgrade transfers and the checkouts copied here for
 [other machines' commands](#builds-for-other-platforms) after 14 days unused;
 toolchains mmrc installed itself go after 30 days unused; the state dir's `.jsonl` files are capped at 10 MiB. Every removal holds cargo's
-lock on the target dir. With `tidy = false` target dirs and toolchains are left alone; the log
+lock on what it removes. With `tidy = false` target dirs and toolchains are left alone; the log
 cap, the old transfers and checkouts and the budget above still run.
 
 A build mmrc had no part in counts as use too. A dir that was there before cargo built in it

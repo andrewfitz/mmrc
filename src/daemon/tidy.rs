@@ -950,19 +950,40 @@ pub fn was_made(u: &UnitId) -> bool {
         .any(output)
 }
 
-/// The records of units that are none of: seen or referenced within `keep_for`, of the newest
-/// build of their profile dir, with `keep_last` superseded by nothing, or an input of such a
-/// one.
+/// The records of units that are none of: seen or referenced within `keep_for`, what a command
+/// that ran within it built last of a target ([`Use`]), of the newest build of their profile dir,
+/// with `keep_last` superseded by nothing, or an input of such a one.
+///
+/// Cargo asks for no unit that is fresh: of a round of tests whose programs are nearly all built,
+/// only the few it builds again are seen, and the others are in use as much.
 fn not_kept(
     records: &[Arc<UnitRecord>],
     now: SystemTime,
     keep_for: Duration,
     keep_last: bool,
 ) -> Vec<UnitId> {
-    let recent = |r: &UnitRecord| {
-        now.duration_since(r.last_seen.max(r.last_referenced))
-            .map_or(true, |d| d <= keep_for)
+    let lately = |t: SystemTime| now.duration_since(t).map_or(true, |d| d <= keep_for);
+    // When each command last built in each profile dir, and when it last asked for a unit of
+    // each target there.
+    let mut ran: HashMap<(&Path, u64), SystemTime> = HashMap::new();
+    let mut asked: HashMap<(&Path, u64, u64), SystemTime> = HashMap::new();
+    for r in records {
+        let dir = &*r.id.profile_dir;
+        for u in r.uses.iter().filter(|u| u.command != COMMAND_UNKNOWN) {
+            let at = ran.entry((dir, u.command)).or_insert(u.at);
+            *at = (*at).max(u.at);
+            let at = asked.entry((dir, r.target, u.command)).or_insert(u.at);
+            *at = (*at).max(u.at);
+        }
+    }
+    let fresh = |r: &UnitRecord| {
+        let dir = &*r.id.profile_dir;
+        r.target > TARGET_DEPENDENCY
+            && (r.uses.iter().filter(|u| u.command != COMMAND_UNKNOWN)).any(|u| {
+                lately(ran[&(dir, u.command)]) && asked[&(dir, r.target, u.command)] <= u.at
+            })
     };
+    let recent = |r: &UnitRecord| lately(r.last_seen.max(r.last_referenced)) || fresh(r);
     // The newest build of each profile dir: that of its most recently seen unit (all of them,
     // on a tie).
     let mut newest: HashMap<&Path, (SystemTime, HashSet<u64>)> = HashMap::new();
@@ -1133,14 +1154,14 @@ fn fingerprint_of(d: &Path, u: &UnitId) -> bool {
 ///   `.`), the `.fingerprint/*-<hash>` dir that proves to be the unit's ([`fingerprint_of`]),
 ///   and a build script's run dir `build/<name>-<hash>`.
 pub fn unit_paths(target: &Path, dead: &[UnitId]) -> Vec<(PathBuf, PathBuf)> {
-    unit_paths_counted(target, dead).0
+    unit_paths_told(target, dead).0
 }
 
-/// [`unit_paths`], and how many of `dead` have files among them (a build script's compile,
+/// [`unit_paths`], and which of `dead` have files among them (a build script's compile,
 /// or a unit whose files are gone, has none).
-pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, PathBuf)>, u64) {
+pub fn unit_paths_told(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, PathBuf)>, Vec<bool>) {
     let mut out = Vec::new();
-    let mut with_files = 0;
+    let mut with_files = vec![false; dead.len()];
     /// The entries of a profile dir's `deps/` by their names up to a `.`, and those of its
     /// `.fingerprint/` by the hash they end in: thousands each, looked up for each unit.
     #[derive(Default)]
@@ -1162,7 +1183,7 @@ pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, Path
         l
     };
     let mut listed: HashMap<&Path, Files> = HashMap::new();
-    for u in dead {
+    for (u, has) in dead.iter().zip(&mut with_files) {
         let p = &u.profile_dir;
         if !inside(target, p) {
             continue;
@@ -1172,7 +1193,7 @@ pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, Path
         if real_dir(&p.join(&unit_dir)) && is_hash(&u.hash) {
             if !build_script_compile(&p.join(&unit_dir)) {
                 out.push((p.to_path_buf(), unit_dir));
-                with_files += 1;
+                *has = true;
             }
             continue;
         }
@@ -1193,9 +1214,7 @@ pub fn unit_paths_counted(target: &Path, dead: &[UnitId]) -> (Vec<(PathBuf, Path
         if real_dir(&p.join(&run)) && !build_script_compile(&p.join(&run)) {
             out.push((p.to_path_buf(), run));
         }
-        if out.len() > before {
-            with_files += 1;
-        }
+        *has = out.len() > before;
     }
     out.sort();
     out.dedup();
@@ -1304,13 +1323,15 @@ fn freed_bytes(p: &Path, links: &mut HashMap<(u64, u64), u64>) -> u64 {
 }
 
 /// Prune dead units `dead` of target dir `target_dir` (their [`unit_paths`]) under
-/// [`prune_paths`]'s checks. `None`: a `.cargo-lock` is held or a file is in use.
+/// [`prune_paths`]'s checks. `None`: a profile dir is in use.
 pub fn prune(
     target_dir: &Path,
     dead: &[UnitId],
     trash: &JournalLock<'_>,
 ) -> io::Result<Option<u64>> {
-    prune_paths(target_dir, &unit_paths(target_dir, dead), &[], trash)
+    let paths = unit_paths(target_dir, dead);
+    let p = prune_paths(target_dir, &paths, &[], trash, &mut |_| {})?;
+    Ok(p.busy.is_empty().then_some(p.bytes))
 }
 
 /// One profile dir's moves into its trash dir.
@@ -1320,29 +1341,79 @@ struct Moves {
     moved: Vec<PathBuf>,
 }
 
+/// What a prune did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Freed once the janitor empties the trash.
+    pub bytes: u64,
+    /// The profile dirs left as they were, a lock being held there or a file in use, each with
+    /// its lock files ([`locks_of`]).
+    pub busy: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
 /// Move `paths` ((profile dir, path relative to it), all inside target dir `target_dir`) into
-/// the journaled trash, with the checks:
-/// 1. refuse a dir that is not a plain cargo target dir (an `InvalidInput` error);
-/// 2. take every `.cargo-*lock` in it, non-blocking, and hold them;
-/// 3. refuse while a run has the pool slot `target_dir` is, or a process may use one of the
-///    files, a cargo in one of `checkouts` among them ([`janitor::Below`]): `cargo test` holds no
-///    lock while it starts one test program after another;
-/// 4. per profile dir, journal `<profile>.mmrc-trash-<n>` as pending, write its manifest,
-///    and move the files into it (same relative paths);
-/// 5. check again (new locks, processes on the files where they were and where they are): if
-///    anything is in use, put everything back; else mark the trash dirs ready.
-///
-/// `Ok(None)` if anything is held or in use (nothing moved); `Some(bytes)` freed once the
-/// janitor empties the trash.
+/// the journaled trash, each profile dir's by itself ([`prune_profile`]): a release build under
+/// way keeps nothing of `debug`. `gone` is told each profile dir whose paths went before its
+/// locks are let go: a cargo that waits for them builds the same units again at once. A dir that
+/// is not a plain cargo target dir is refused (an `InvalidInput` error).
 pub fn prune_paths(
     target_dir: &Path,
     paths: &[(PathBuf, PathBuf)],
     checkouts: &[PathBuf],
     trash: &JournalLock<'_>,
-) -> io::Result<Option<u64>> {
+    gone: &mut dyn FnMut(&Path),
+) -> io::Result<Pruned> {
+    let mut done = Pruned::default();
     if paths.is_empty() {
-        return Ok(Some(0));
+        return Ok(done);
     }
+    let locks = prunable(target_dir, paths)?;
+    let mut by_profile: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
+    for (p, rel) in paths {
+        by_profile.entry(p).or_default().push(rel);
+    }
+    let mut pruned = false;
+    for (profile, rels) in by_profile {
+        let mut held = janitor::Held::default();
+        let locks = locks_of(profile, &locks);
+        let moved = match held.take(&locks) {
+            Ok(true) => prune_profile(target_dir, profile, &rels, &mut held, checkouts, trash),
+            Ok(false) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match moved {
+            Ok(Some(moved)) => {
+                gone(profile);
+                // Cargo may go on: counting takes a look at every file.
+                drop(held);
+                done.bytes += trashed_bytes(&moved, &rels);
+                pruned = true;
+            }
+            Ok(None) => {
+                done.busy.insert(profile.to_path_buf(), locks);
+            }
+            // What went before it is told all the same.
+            Err(e) if pruned => {
+                tracing::debug!("pruning in {}: {e}", profile.display());
+                done.busy.insert(profile.to_path_buf(), locks);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
+
+/// What deleting trash dir `moved`, with `rels` in it, frees.
+pub(crate) fn trashed_bytes(moved: &Path, rels: &[&Path]) -> u64 {
+    let mut links = HashMap::new();
+    (rels.iter())
+        .map(|rel| freed_bytes(&moved.join(rel), &mut links))
+        .sum()
+}
+
+/// Whether `paths` of target dir `target_dir` may be pruned at all: the lock files of the whole
+/// dir. It walks the dir, so it is asked before any lock is held.
+fn prunable(target_dir: &Path, paths: &[(PathBuf, PathBuf)]) -> io::Result<Vec<PathBuf>> {
     let refuse = |why: &str| {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1358,25 +1429,54 @@ pub fn prune_paths(
     if let Some(why) = janitor::unsafe_to_reclaim(&record) {
         return refuse(why);
     }
-    let mut by_profile: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
+    let plain = |rel: &Path| {
+        rel.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    };
+    let mut profiles: HashSet<&Path> = HashSet::new();
     for (p, rel) in paths {
-        let plain = rel
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)));
-        if !plain || !inside(target_dir, p) {
+        if !plain(rel) || (profiles.insert(p) && !inside(target_dir, p)) {
             return refuse("a path outside its profile dirs");
         }
-        by_profile.entry(p).or_default().push(rel);
     }
-    let found = match janitor::scan(target_dir)? {
-        Ok(s) => s,
-        Err(why) => return refuse(why),
-    };
-    let mut held = janitor::Held::default();
-    if !held.take(&found.locks)? {
-        return Ok(None);
+    match janitor::scan(target_dir)? {
+        Ok(s) => Ok(s.locks),
+        Err(why) => refuse(why),
     }
-    let files: Vec<PathBuf> = paths.iter().map(|(p, rel)| p.join(rel)).collect();
+}
+
+/// Those of a target dir's `locks` a cargo takes to use profile dir `profile`: the ones in it.
+/// The one a waiting cargo stands at comes first.
+fn locks_of(profile: &Path, locks: &[PathBuf]) -> Vec<PathBuf> {
+    let mut mine: Vec<PathBuf> = (locks.iter())
+        .filter(|l| l.starts_with(profile))
+        .cloned()
+        .collect();
+    mine.sort_by_key(|l| (l.components().count(), !l.ends_with(".cargo-build-lock")));
+    mine
+}
+
+/// Move `rels`, below profile dir `profile` of target dir `target_dir`, into the journaled
+/// trash, `held` being every lock of the profile dir ([`locks_of`]) and staying so to the end.
+/// What is asked first ([`prunable`]) holds. Then:
+/// 1. refuse while a run has the pool slot `target_dir` is, or a process may use one of the
+///    files, a cargo in one of `checkouts` among them ([`janitor::Below`]): `cargo test` holds no
+///    lock while it starts one test program after another;
+/// 2. journal `<profile>.mmrc-trash-<n>` as pending, write its manifest, and move the files into
+///    it (same relative paths);
+/// 3. check again (new locks, processes on the files where they were and where they are): if
+///    anything is in use, put everything back; else mark the trash dir ready.
+///
+/// `Ok(None)` if anything is held or in use (nothing moved); else the trash dir.
+pub(crate) fn prune_profile(
+    target_dir: &Path,
+    profile: &Path,
+    rels: &[&Path],
+    held: &mut janitor::Held,
+    checkouts: &[PathBuf],
+    trash: &JournalLock<'_>,
+) -> io::Result<Option<PathBuf>> {
+    let files: Vec<PathBuf> = rels.iter().map(|rel| profile.join(rel)).collect();
     // Only looked at: a run that takes the slot from now on waits for the locks held here.
     if janitor::is_pool_slot(target_dir) && janitor::slot_lease(target_dir).is_none() {
         return Ok(None);
@@ -1384,46 +1484,33 @@ pub fn prune_paths(
     if !janitor::Below::new(target_dir, &files, checkouts).idle_twice() {
         return Ok(None);
     }
-    let mut links = HashMap::new();
-    let bytes: u64 = files.iter().map(|f| freed_bytes(f, &mut links)).sum();
-    let mut done: Vec<Moves> = Vec::new();
-    for (profile, rels) in by_profile {
-        match move_into_trash(profile, &rels, trash) {
-            Ok(m) => done.push(m),
-            Err(e) => {
-                put_back(&done, trash);
-                return Err(e);
-            }
-        }
-    }
+    let done = [move_into_trash(profile, rels, trash)?];
     // Test hook: the daemon dies with the files moved and the trash still pending.
     #[cfg(feature = "test-hooks")]
     if std::env::var_os("MMRC_TEST_PRUNE_EXIT").is_some() {
         std::process::exit(86);
     }
-    let mut watched: Vec<PathBuf> = files.clone();
-    for m in &done {
-        watched.push(m.trash.clone());
-    }
-    let still_free = match janitor::scan(target_dir) {
-        Ok(Ok(again)) => held.take(&again.locks).unwrap_or(false),
-        _ => false,
-    } && matches!(
-        janitor::Below::new(target_dir, &watched, checkouts).in_use(),
-        Ok(false)
-    );
+    let moved = done[0].trash.clone();
+    let mut watched = files;
+    watched.push(moved.clone());
+    let new_locks: Vec<PathBuf> = (entries(profile).into_iter())
+        .filter(|f| f.starts_with(".cargo") && f.ends_with("lock"))
+        .map(|f| profile.join(f))
+        .collect();
+    let still_free = held.take(&new_locks).unwrap_or(false)
+        && matches!(
+            janitor::Below::new(target_dir, &watched, checkouts).in_use(),
+            Ok(false)
+        );
     if !still_free {
         put_back(&done, trash);
         return Ok(None);
     }
-    for m in &done {
-        if let Err(e) = trash.ready(&m.trash) {
-            put_back(&done, trash);
-            return Err(e);
-        }
+    if let Err(e) = trash.ready(&moved) {
+        put_back(&done, trash);
+        return Err(e);
     }
-    drop(held);
-    Ok(Some(bytes))
+    Ok(Some(moved))
 }
 
 /// Journal a trash dir for `profile`, write its manifest of `rels`, and move them into it.
@@ -1911,6 +1998,50 @@ mod tests {
         assert!(!got.contains(&run1) && !got.contains(&am), "{got:?}");
     }
 
+    /// What a command built stays in use for as long as the command runs, though cargo asks again
+    /// only for what is not fresh, and though a smaller build came after it. What the command has
+    /// since built anew goes, as does what no command that ran lately built.
+    #[test]
+    fn fresh_units_of_a_command_that_ran_lately_are_in_use() {
+        const MIN: Duration = Duration::from_secs(60);
+        let now = SystemTime::now();
+        let id = |name: &str, n: u64| uid("/t/debug", name, &format!("{n:016x}"));
+        // `name`, asked for by build `build` of `command` so long ago.
+        let one = |name: &str, n: u64, ago: Duration, build: u64, command: u64| {
+            let mut r = rec(
+                now,
+                &id(name, n),
+                &format!("test {name}"),
+                ago,
+                Some(ago),
+                build,
+                &[],
+            );
+            r.target = 100 + name.bytes().map(u64::from).sum::<u64>();
+            r.uses = vec![Use {
+                command,
+                build,
+                at: now - ago,
+            }];
+            Arc::new(r)
+        };
+        let (tests, check, other) = (7, 8, 9);
+        let records = [
+            one("a", 1, 300 * MIN, 1, tests),
+            one("b", 2, 300 * MIN, 1, tests),
+            one("b", 3, 20 * MIN, 2, tests),
+            one("c", 4, 10 * MIN, 3, check),
+            one("d", 5, 300 * MIN, 1, other),
+        ];
+        let unused = |keep| unused_units(&records, now, keep);
+        assert_eq!(unused(30 * MIN), [id("b", 2), id("d", 5)]);
+        // The round of tests is long ago too.
+        assert_eq!(
+            unused(15 * MIN),
+            [id("a", 1), id("b", 2), id("b", 3), id("d", 5)]
+        );
+    }
+
     /// A build script's run that is kept keeps the script's compile, and so what only the script
     /// was built from: without that cargo makes them all again, and all that is built on them.
     #[test]
@@ -2270,8 +2401,12 @@ mod tests {
             // Outside the target dir: never.
             uid("/elsewhere/debug", "foo_bar", h),
         ];
-        let (paths, with_files) = unit_paths_counted(&t, &dead);
-        assert_eq!(with_files, 3, "the build script compiles have none");
+        let (paths, with_files) = unit_paths_told(&t, &dead);
+        assert_eq!(
+            with_files,
+            [true, true, false, false, true, false, false],
+            "the build script compiles have none"
+        );
         let got: Vec<String> = paths
             .into_iter()
             .map(|(p, rel)| {
@@ -2340,6 +2475,50 @@ mod tests {
         assert!(trash[0].join(format!("deps/liba-{old}.rlib")).is_file());
         assert_eq!(j.empty(), 1);
         assert!(!trash[0].exists());
+    }
+
+    /// A build in one profile dir keeps nothing of another: what is dead there goes, and the busy
+    /// one is told, with the locks to wait for. `gone` hears of a profile dir while its locks are
+    /// held still.
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_dir_in_use_leaves_the_others_to_be_pruned() {
+        let td = tempfile::tempdir().unwrap();
+        let j = janitor::TrashJournal::open(&td.path().join("trash"));
+        let t = target(td.path());
+        let (debug, release) = (t.join("debug"), t.join("release"));
+        touch(&release.join(".cargo-lock"));
+        let h = "0123abcd0123abcd";
+        let dead: Vec<UnitId> = [&debug, &release]
+            .map(|d| {
+                touch(&d.join(format!("deps/liba-{h}.rlib")));
+                uid(d.to_str().unwrap(), "a", h)
+            })
+            .to_vec();
+        let paths = unit_paths(&t, &dead);
+        let _building = hold(&release.join(".cargo-lock"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut gone = Vec::new();
+        let done = loop {
+            let done = prune_paths(&t, &paths, &[], &j.lock().unwrap(), &mut |p| {
+                let f = fs::File::open(p.join(".cargo-lock")).unwrap();
+                let op = crate::sys::LOCK_EX | crate::sys::LOCK_NB;
+                assert!(crate::sys::flock(&f, op).is_err(), "its lock was let go");
+                gone.push(p.to_path_buf());
+            })
+            .unwrap();
+            // Another test's fork may share a lock's descriptor for a moment.
+            if !done.busy.contains_key(&debug) {
+                break done;
+            }
+            assert!(Instant::now() < deadline, "never pruned");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(gone, std::slice::from_ref(&debug));
+        assert!(!debug.join(format!("deps/liba-{h}.rlib")).exists());
+        assert!(release.join(format!("deps/liba-{h}.rlib")).is_file());
+        let busy = BTreeMap::from([(release.clone(), vec![release.join(".cargo-lock")])]);
+        assert_eq!(done.busy, busy);
     }
 
     /// A run holds its pool slot's lease to its end, also while `cargo test` starts what it has
