@@ -554,7 +554,8 @@ fn suspended(pid: Pid) -> bool {
     }
 }
 
-/// `pid`'s working set in bytes.
+/// `pid`'s working set in bytes, or what it committed if that is more (some of it may be in the
+/// page file).
 pub fn rss(pid: Pid) -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -563,7 +564,8 @@ pub fn rss(pid: Pid) -> Option<u64> {
     // SAFETY: an all-zero struct is valid; the call writes at most `cb` bytes.
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    (unsafe { K32GetProcessMemoryInfo(h.0, &mut c, cb) } != 0).then_some(c.WorkingSetSize as u64)
+    (unsafe { K32GetProcessMemoryInfo(h.0, &mut c, cb) } != 0)
+        .then_some(c.WorkingSetSize.max(c.PagefileUsage) as u64)
 }
 
 /// Every process now: (pid, parent pid).
@@ -797,7 +799,8 @@ pub fn detach_console() {
     }
 }
 
-/// The peak working set of `child` (exited or not), in bytes.
+/// The peak working set of `child` (exited or not) in bytes, or the most it committed if that is
+/// more.
 pub fn peak_rss(child: &std::process::Child) -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -807,7 +810,8 @@ pub fn peak_rss(child: &std::process::Child) -> Option<u64> {
     let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     let h = child.as_raw_handle() as HANDLE;
     // SAFETY: the child's own handle, open while `child` lives.
-    (unsafe { K32GetProcessMemoryInfo(h, &mut c, cb) } != 0).then_some(c.PeakWorkingSetSize as u64)
+    (unsafe { K32GetProcessMemoryInfo(h, &mut c, cb) } != 0)
+        .then_some(c.PeakWorkingSetSize.max(c.PeakPagefileUsage) as u64)
 }
 
 /// Each logical processor's CPU time since boot, in 100 ns units: (busy, total). Idle time is

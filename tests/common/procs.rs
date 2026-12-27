@@ -183,11 +183,18 @@ pub fn resume(pid: Pid) {
 }
 
 /// Whether process `pid` is [`pause`]d: state `T` in `/proc/<pid>/stat` on Linux, in
-/// `ps -o stat=` on macOS; on Windows every thread suspended.
+/// `ps -o stat=` on macOS; on Windows, whose threads [`pause`] suspended, that one still is
+/// ([`resume`] leaves none). Not every one: the system starts threads of its own in a stopped
+/// process too, such as its thread pool's once a process the daemon watches ends.
 pub fn paused(pid: Pid) -> bool {
     #[cfg(windows)]
     {
-        threads::each(pid, threads::suspended)
+        let mut any = false;
+        threads::each(pid, |h| {
+            any |= threads::suspended(h);
+            true
+        });
+        any
     }
     #[cfg(unix)]
     {

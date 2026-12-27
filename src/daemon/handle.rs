@@ -212,7 +212,9 @@ impl RunSlot<'_> {
             && max_rss > 0
             && let Some(c) = &self.class
         {
-            st.rss.record(c, max_rss);
+            // What it was seen to hold counts swapped memory too, which its peak RSS may not.
+            let seen = (self.slot.as_ref()).map_or(0, |s| st.admission.rss_seen(s.id()));
+            st.rss.record(c, max_rss.max(seen));
         }
         let Some((_, since)) = self.rustc.take() else {
             return;

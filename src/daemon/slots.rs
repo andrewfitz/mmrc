@@ -148,6 +148,14 @@ pub fn drive_state(free: u64, running: u32) -> crate::notice::WaitState {
     }
 }
 
+/// What the admitted compiles are predicted to take beyond what they hold
+/// ([`Inner::outstanding`]), in bytes: all of it, and what counts for one that is small.
+#[derive(Clone, Copy, Debug)]
+struct Outstanding {
+    whole: u64,
+    soon: u64,
+}
+
 /// What a queued ticket waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitOn {
@@ -156,7 +164,12 @@ pub enum WaitOn {
     /// Memory: it is the head, and admitting it would leave less than the reserve. `need` is
     /// its prediction, `headroom` what is free beyond the reserve and what admitted compiles
     /// are predicted to take yet.
-    Memory { need: u64, headroom: u64 },
+    /// `small`: the same for one that is small ([`LARGE`]).
+    Memory {
+        need: u64,
+        headroom: u64,
+        small: u64,
+    },
     /// Room on the drive it writes to, which has `free` bytes: `running` compiles run there,
     /// all that may at once ([`LowDrive`]).
     Drive { free: u64, running: u32 },
@@ -238,6 +251,9 @@ pub const TRIFLE: u64 = 32 << 20;
 pub const SETTLED: Duration = Duration::from_secs(60);
 /// The least such a rustc counts for beyond what it holds, up to its prediction.
 const SETTLED_LEAST: u64 = 1 << 30;
+/// A compile that needs this much runs for many minutes itself: what the running ones are yet to
+/// take ([`Inner::outstanding`]) counts for it in full.
+const LARGE: u64 = 2 << 30;
 /// How many queued tickets are looked at for one small enough to pass a head that waits on
 /// memory.
 const PASS_LOOKS: usize = 4096;
@@ -1107,14 +1123,48 @@ impl Inner {
     /// The most memory a ticket may need to pass a head that waits as `wait`; `None` while none
     /// may ([`Inner::passing`]).
     fn room_to_pass(&self, wait: WaitOn) -> Option<u64> {
-        let WaitOn::Memory { need, headroom } = wait else {
+        let WaitOn::Memory {
+            need,
+            headroom,
+            small,
+        } = wait
+        else {
             return None;
         };
         let passed: u64 = (self.held.values())
             .filter(|h| h.passed && !h.exited)
             .map(|h| h.predicted)
             .sum();
-        (headroom.saturating_add(passed) < need).then_some(headroom)
+        (headroom.saturating_add(passed) < need).then_some(headroom.max(small.min(LARGE - 1)))
+    }
+
+    /// What a ticket predicted to need `predicted` bytes waits on when that is too much to pass
+    /// the head, which waits on memory: memory for itself. `None` if it could pass.
+    fn waits_with_head(&self, predicted: u64) -> Option<WaitOn> {
+        let (_, wait) = self.mem_wait?;
+        let WaitOn::Memory {
+            headroom, small, ..
+        } = wait
+        else {
+            return None;
+        };
+        let room = self.room_to_pass(wait).unwrap_or(0).max(TRIFLE);
+        (predicted > room).then_some(WaitOn::Memory {
+            need: predicted,
+            headroom,
+            small,
+        })
+    }
+
+    /// What queued ticket `t` waits on.
+    fn waits_on(&self, full: &[(LowDrive, u32)], t: u64) -> WaitOn {
+        match self.mem_wait {
+            Some((id, w)) if id == t => w,
+            _ => (self.waiters.get(&t))
+                .and_then(|w| self.waits_with_head(w.predicted))
+                .or_else(|| self.ticket_waits(full, t))
+                .unwrap_or(WaitOn::Tokens),
+        }
     }
 
     /// Whether a request of `build` (`None`: of any drive) for `used`, predicted to need
@@ -1258,18 +1308,24 @@ impl Inner {
     /// (Seen: two that held 2 GiB together counted for 23 more over ten minutes, and 80
     /// compiles waited at 4 of 18 slots.) What the kernel compressed or swapped out of it left
     /// its resident size, but is no growth still to come: so the most it held, not what it holds.
-    fn outstanding(&self) -> u64 {
+    ///
+    /// That holds for one that is small. One that needs [`LARGE`] or more is still there when
+    /// they grow: for it all that is predicted counts (seen: twelve release builds let in while
+    /// each held a GiB or two, which then took 4 to 17 each on a machine of 64, 40 minutes each).
+    fn outstanding(&self) -> Outstanding {
         let now = (self.clock)();
-        let (mut left, mut held) = (0, 0);
+        let (mut whole, mut left, mut held) = (0, 0, 0);
         for h in self.held.values().filter(|h| !h.exited) {
             let Some(pid) = h.pid else {
                 left += h.predicted;
+                whole += h.predicted;
                 continue;
             };
             let rss = procwatch::rss(pid).unwrap_or(0);
             let most = h.rss_seen.fetch_max(rss, Ordering::Relaxed).max(rss);
             held += rss;
             let more = h.predicted.saturating_sub(most);
+            whole += more;
             let settled = now.saturating_duration_since(h.since) >= SETTLED;
             left += match settled {
                 true => more.min(most.max(SETTLED_LEAST)),
@@ -1277,7 +1333,7 @@ impl Inner {
             };
         }
         self.sampler.set_compiles(held);
-        left
+        Outstanding { whole, soon: left }
     }
 
     /// Compiles admitted whatever the memory headroom, unless pressure is critical: max(2,
@@ -1408,13 +1464,14 @@ impl Inner {
         if (moves || trifle) && s.pressure < Pressure::Critical {
             return None;
         }
-        let headroom = s
-            .available
-            .saturating_sub(outstanding)
-            .saturating_sub(self.reserve(s.physical));
-        (s.pressure >= Pressure::Warn || headroom < predicted).then_some(WaitOn::Memory {
+        let left = s.available.saturating_sub(self.reserve(s.physical));
+        let headroom = left.saturating_sub(outstanding.whole);
+        let small = left.saturating_sub(outstanding.soon);
+        let room = if predicted < LARGE { small } else { headroom };
+        (s.pressure >= Pressure::Warn || room < predicted).then_some(WaitOn::Memory {
             need: predicted,
             headroom,
+            small,
         })
     }
 
@@ -2645,9 +2702,13 @@ impl Admission {
         if !g.q.live.contains_key(&id) {
             return None;
         }
-        if let Some((head, WaitOn::Memory { need, headroom })) = g.mem_wait
+        if let Some((head, WaitOn::Memory { need, headroom, .. })) = g.mem_wait
             && head == id
         {
+            return Some(memory_state(need, headroom));
+        }
+        let own = g.waiters.get(&id).map_or(0, |w| w.predicted);
+        if let Some(WaitOn::Memory { need, headroom, .. }) = g.waits_with_head(own) {
             return Some(memory_state(need, headroom));
         }
         if let Some(WaitOn::Drive { free, running }) = g.ticket_waits(&g.full_drives(), id) {
@@ -2689,10 +2750,7 @@ impl Admission {
                 .get(&t)
                 .map(|w| w.label.clone())
                 .unwrap_or_default(),
-            waiting_on: match g.mem_wait {
-                Some((id, w)) if id == t => w,
-                _ => g.ticket_waits(&full, t).unwrap_or(WaitOn::Tokens),
-            },
+            waiting_on: g.waits_on(&full, t),
             position,
         };
         let mut out: Vec<QueuedTicket> = order
@@ -2736,7 +2794,7 @@ impl Admission {
         let s = (g.probe)().ok()?;
         Some(
             s.available
-                .saturating_sub(outstanding)
+                .saturating_sub(outstanding.soon)
                 .saturating_sub(g.reserve(s.physical)),
         )
     }
@@ -2756,7 +2814,7 @@ impl Admission {
         if s.pressure > Pressure::Normal {
             return Some(headroom);
         }
-        Some(headroom.max(s.available.saturating_sub(outstanding)))
+        Some(headroom.max(s.available.saturating_sub(outstanding.soon)))
     }
 
     /// Remote compiles that could be admitted right now: the free tokens, at most what is left
@@ -3122,7 +3180,9 @@ impl Admission {
     /// The slots that turn over: those admitted now ([`turning_slots`]); while a head of the
     /// other use waits on memory, this use's floor (the gate lets this use in up to it). Unless
     /// one does, at least as long as tickets waited with nothing admitted: how long a queue
-    /// stands still says how long it may yet. Tokens lent to threads come back within
+    /// stands still says how long it may yet. One that needs too much memory to pass such a head
+    /// waits as that does, at least as long as the oldest ticket has: the small ones that go in
+    /// meanwhile say nothing of it. Tokens lent to threads come back within
     /// [`LENT_BACK`], for as many of the first in the queue, until a ticket has waited
     /// [`LENT_LATE`]: where other programs have the cores, those threads take long too. `None`
     /// with neither mean.
@@ -3132,19 +3192,21 @@ impl Admission {
         ticket: Option<u64>,
         used: Use,
     ) -> Option<Duration> {
-        self.wait_for(None, mean, ticket, used)
+        self.wait_for(None, mean, ticket, used, 0)
     }
 
     /// [`Admission::queue_wait`] of a request of `build`: about to queue, it goes in its
-    /// build's turn, behind the build's own tickets and as many of each other build.
+    /// build's turn, behind the build's own tickets and as many of each other build. It is
+    /// predicted to need `predicted` bytes.
     pub fn queue_wait_in(
         &self,
         build: &BuildId,
         mean: Option<Duration>,
         ticket: Option<u64>,
         used: Use,
+        predicted: u64,
     ) -> Option<Duration> {
-        self.wait_for(Some(build), mean, ticket, used)
+        self.wait_for(Some(build), mean, ticket, used, predicted)
     }
 
     fn wait_for(
@@ -3153,9 +3215,11 @@ impl Admission {
         mean: Option<Duration>,
         ticket: Option<u64>,
         used: Use,
+        predicted: u64,
     ) -> Option<Duration> {
         let mut g = self.lock();
-        let used = (ticket.and_then(|t| g.waiters.get(&t))).map_or(used, |w| w.used);
+        let (used, predicted) = (ticket.and_then(|t| g.waiters.get(&t)))
+            .map_or((used, predicted), |w| (w.used, w.predicted));
         let held = g
             .mem_wait
             .map(|(head, _)| g.waiters.get(&head).map_or(used, |w| w.used));
@@ -3165,6 +3229,7 @@ impl Admission {
             .map_or(Duration::ZERO, |(_, at)| now.saturating_duration_since(*at));
         let stands = g.last_admit.map_or(Duration::ZERO, |t| t.elapsed());
         let still = match held {
+            Some(h) if h == used && g.waits_with_head(predicted).is_some() => stands.max(oldest),
             Some(h) if h == used => stands,
             Some(_) => Duration::ZERO,
             None => stands.min(oldest),
@@ -3613,13 +3678,10 @@ impl Ticket {
     }
 
     /// What it waits for now: memory if it is the head and admitting it would leave less than
-    /// the reserve, room on its drive if that has none, else tokens.
+    /// the reserve, or needs too much to pass such a head; room on its drive if that has none, else tokens.
     pub fn waiting_on(&self) -> WaitOn {
         let g = self.adm.lock();
-        match g.mem_wait {
-            Some((id, w)) if id == self.id => w,
-            _ => (g.ticket_waits(&g.full_drives(), self.id)).unwrap_or(WaitOn::Tokens),
-        }
+        g.waits_on(&g.full_drives(), self.id)
     }
 
     /// Blocks until admitted (see the module doc for the order; a Remote ticket also needs
@@ -4707,6 +4769,7 @@ mod tests {
             WaitOn::Memory {
                 need,
                 headroom: 8 * GIB - 2 * need - reserve,
+                small: 8 * GIB - 2 * need - reserve,
             }
         );
         assert_eq!(adm.remote_available(), 0, "peers send none for its tokens");
@@ -4745,6 +4808,48 @@ mod tests {
         let sibling = adm.ticket_for(Kind::Local, build(3), GIB / 2);
         assert!(admitted(&sibling));
         assert!(!admitted(&head) && !admitted(&large));
+        drop((running, small));
+    }
+
+    /// One too large to pass a head that waits on memory waits as long as that does, however
+    /// many small ones go in meanwhile: that is its estimate, and memory is what it is told.
+    /// (Seen: a compile that needed 13 GB waited 25 minutes at "3 of 22, ~7 s", and went to no
+    /// other machine as it would start here sooner.)
+    #[test]
+    fn a_large_compile_behind_a_head_waiting_on_memory_expects_to_wait_as_long() {
+        let s = Duration::from_secs;
+        let adm = pool(8, 8);
+        let (base, offset) = (Instant::now(), Arc::new(Mutex::new(Duration::ZERO)));
+        let o = offset.clone();
+        adm.set_clock(Arc::new(move || base + *o.lock().unwrap()));
+        let _mem = memory(&adm, 10 * GIB, 64 * GIB);
+        let take = |i, need| {
+            let t = adm.ticket_for(Kind::Local, build(i), need);
+            t.wait(&|| false).unwrap()
+        };
+        let running = [take(1, 2 * GIB), take(2, 2 * GIB)];
+        let head = adm.ticket_for(Kind::Local, build(3), 6 * GIB);
+        let large = adm.ticket_for(Kind::Local, build(4), 5 * GIB);
+        *offset.lock().unwrap() += s(600);
+        let small = take(5, GIB / 4);
+        for _ in 0..5 {
+            adm.record_compile(s(1));
+        }
+        let new = |need| {
+            let b = build(6);
+            (adm.queue_wait_in(&b, Some(s(1)), None, Use::Compile, need)).unwrap()
+        };
+        let queued = |t: &Ticket| adm.queue_wait(None, Some(t.id()), Use::Compile).unwrap();
+        assert!(queued(&head) >= s(600) && queued(&large) >= s(600));
+        assert!(new(5 * GIB) >= s(600), "one about to queue");
+        assert!(new(GIB / 4) < s(60), "a small one passes");
+        for t in [&head, &large] {
+            assert!(matches!(t.waiting_on(), WaitOn::Memory { .. }));
+            // `None` while the pump has the lock.
+            let told = std::iter::repeat_with(|| adm.try_wait_state(t.id()));
+            let told = told.flatten().next().unwrap();
+            assert!(matches!(told, crate::notice::WaitState::Memory { .. }));
+        }
         drop((running, small));
     }
 
@@ -6429,12 +6534,12 @@ mod tests {
         let _small: Vec<_> = (0..2)
             .map(|_| adm.ticket_for(Kind::Local, build(2), GIB))
             .collect();
-        let new = adm.queue_wait_in(&build(2), Some(s(1)), None, Use::Compile);
+        let new = adm.queue_wait_in(&build(2), Some(s(1)), None, Use::Compile, GIB);
         let t = adm.ticket_for(Kind::Local, build(2), GIB);
         let queued = adm.queue_wait(Some(s(1)), Some(t.id()), Use::Compile);
         assert_eq!((new, queued), (Some(s(6)), Some(s(6))));
         // The build with the backlog waits behind all of it.
-        let big = adm.queue_wait_in(&build(1), Some(s(1)), None, Use::Compile);
+        let big = adm.queue_wait_in(&build(1), Some(s(1)), None, Use::Compile, GIB);
         assert_eq!(big, Some(s(64)));
     }
 
@@ -6928,6 +7033,29 @@ mod tests {
         // 14 less the reserve and a GiB or so for each of the two.
         assert!(n() <= 9, "{}", n());
         drop(running);
+    }
+
+    /// A large one waits for what the running ones are yet to take: it would grow with them, and
+    /// all of them swap. Small ones go in meanwhile.
+    #[test]
+    fn a_large_compile_counts_what_the_running_ones_will_take() {
+        let adm = pool(18, 18);
+        memory(&adm, 20 * GIB, 64 * GIB);
+        let offset = moving_clock(&adm);
+        let running: Vec<SlotGuard> = (1..=2)
+            .map(|i| {
+                let t = adm.ticket_for(Kind::Local, build(i), 11 * GIB);
+                let g = t.wait(&|| false).unwrap();
+                assert!(g.bind_rustc(std::process::id() as crate::sys::Pid, 11 * GIB));
+                g
+            })
+            .collect();
+        *offset.lock().unwrap() = SETTLED;
+        let large = adm.ticket_for(Kind::Local, build(3), 6 * GIB);
+        assert!(!admitted(&large));
+        let small = adm.ticket_for(Kind::Local, build(4), GIB);
+        assert!(admitted(&small));
+        drop((running, small));
     }
 
     /// The memory gate's looks keep the most a running rustc was seen to hold.

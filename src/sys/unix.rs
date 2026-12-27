@@ -51,6 +51,38 @@ pub fn exited_stat(stat: &str) -> bool {
         .is_some_and(|(_, rest)| rest.trim_start().starts_with(['Z', 'X']))
 }
 
+/// What the kernel keeps of process `pid`'s memory: its footprint (what is compressed or swapped
+/// out included) now and at its peak. `None` if it can't be read. A process that ended still has
+/// its peak until it is reaped.
+#[cfg(target_os = "macos")]
+pub fn footprint(pid: Pid) -> Option<libc::rusage_info_v4> {
+    // SAFETY: an all-zero struct is valid; the call fills one of the version asked for.
+    unsafe {
+        let mut r: libc::rusage_info_v4 = std::mem::zeroed();
+        let to = (&mut r as *mut libc::rusage_info_v4).cast();
+        (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, to) == 0).then_some(r)
+    }
+}
+
+/// Wait until our child `pid` ended, leaving it to be reaped: its peak footprint in bytes.
+#[cfg(target_os = "macos")]
+pub fn footprint_at_exit(pid: Pid) -> Option<u64> {
+    loop {
+        // SAFETY: an all-zero siginfo is valid for waitid to fill; WNOWAIT leaves the child.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let how = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how)
+        };
+        if r == 0 {
+            return footprint(pid).map(|f| f.ri_lifetime_max_phys_footprint);
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+}
+
 /// Ask `pid` to end (`SIGTERM`).
 pub fn terminate(pid: Pid) -> io::Result<()> {
     // SAFETY: kill reads no memory.
@@ -620,6 +652,26 @@ pub fn emulated_libs() -> Option<(&'static str, std::path::PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The peak of a child that ended is had before it is reaped, and memory it gave back counts
+    /// in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ended_child_still_tells_its_peak() {
+        let mut c = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", "my $x = 'a' x (64 << 20); undef $x;"])
+            .spawn()
+            .unwrap();
+        let peak = footprint_at_exit(c.id() as Pid).unwrap();
+        assert!(peak >= 64 << 20, "{peak}");
+        assert!(c.wait().unwrap().success());
+        assert!(
+            footprint(std::process::id() as Pid)
+                .unwrap()
+                .ri_phys_footprint
+                > 0
+        );
+    }
 
     const NO_ECHO_CHILD: &str = "MMRC_NO_ECHO_TEST";
 

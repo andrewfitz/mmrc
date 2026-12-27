@@ -356,8 +356,10 @@ fn run_callback(f: Callback) {
     }
 }
 
-/// `pid`'s resident size in bytes (`proc_pidinfo` `PROC_PIDTASKINFO`; Linux
-/// `/proc/<pid>/statm`), `None` if it is gone.
+/// The memory `pid` holds in bytes, what the system compressed or swapped out of it included
+/// (macOS: its footprint; Linux: `VmRSS` and `VmSwap`; Windows: its working set, or what it
+/// committed if that is more), `None` if it is gone. What is in RAM alone says too little
+/// once memory is short (seen: a rustc of 17 GB with 2 in RAM, and more let in beside it).
 pub fn rss(pid: crate::sys::Pid) -> Option<u64> {
     sys::rss(pid)
 }
@@ -1247,6 +1249,9 @@ mod sys {
     }
 
     pub(super) fn rss(pid: crate::sys::Pid) -> Option<u64> {
+        if let Some(r) = crate::sys::footprint(pid) {
+            return Some(r.ri_phys_footprint);
+        }
         // SAFETY: proc_pidinfo writes at most `size` bytes into the zeroed struct.
         unsafe {
             let mut ti: libc::proc_taskinfo = std::mem::zeroed();
@@ -1568,11 +1573,13 @@ mod sys {
     }
 
     pub(super) fn rss(pid: crate::sys::Pid) -> Option<u64> {
-        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-        // SAFETY: sysconf has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-        Some(pages * page)
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let kib = |key: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(key))?;
+            line.split_whitespace().next()?.parse::<u64>().ok()
+        };
+        // A process that ended has neither, a kernel without swap no `VmSwap`.
+        Some((kib("VmRSS:")? + kib("VmSwap:").unwrap_or(0)) * 1024)
     }
 
     pub(super) fn start_time(pid: crate::sys::Pid) -> Option<u64> {

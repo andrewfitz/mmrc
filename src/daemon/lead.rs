@@ -1912,6 +1912,7 @@ impl Handler<'_> {
             self.raw_expected(),
             self.admit.ticket.get(),
             self.admit.used,
+            self.admit.predicted,
         );
         (self.state.tuning.corrected(Estimate::QueueWait, raw), raw)
     }
@@ -2532,7 +2533,7 @@ impl Handler<'_> {
                         }
                         // Notices say what holds it back, as last sampled.
                         let state = match on {
-                            WaitOn::Memory { need, headroom } => memory_state(need, headroom),
+                            WaitOn::Memory { need, headroom, .. } => memory_state(need, headroom),
                             WaitOn::Drive { free, running } => slots::drive_state(free, running),
                             WaitOn::Tokens => return,
                         };
@@ -4348,6 +4349,7 @@ impl RemoteLead<'_> {
             Some(here),
             self.queued.as_ref().map(Ticket::id),
             Use::Compile,
+            self.predicted,
         );
         let wait = (self.st.tuning)
             .corrected(Estimate::QueueWait, wait)

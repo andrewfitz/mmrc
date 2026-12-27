@@ -1777,12 +1777,17 @@ fn reap(child: &mut std::process::Child) -> (i32, u64, Option<i32>) {
 }
 
 /// Wait for `child` with `wait4`: its exit code (128 + n if signal n killed it), its peak RSS
-/// in bytes (`ru_maxrss`: bytes on macOS, KiB on Linux; 0 if unknown), and the signal that
-/// killed it, if one did.
+/// in bytes (`ru_maxrss`: bytes on macOS, KiB on Linux; 0 if unknown; on macOS its peak
+/// footprint if that is more), and the signal that killed it, if one did.
 #[cfg(unix)]
 fn reap(child: &mut std::process::Child) -> (i32, u64, Option<libc::c_int>) {
     let pid = child.id() as crate::sys::Pid;
     let mut status = 0;
+    // What was compressed is in no RSS; the footprint can be read until the child is reaped.
+    #[cfg(target_os = "macos")]
+    let peak = crate::sys::footprint_at_exit(pid).unwrap_or(0);
+    #[cfg(not(target_os = "macos"))]
+    let peak = 0;
     // SAFETY: an all-zero rusage is valid for wait4 to fill.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
@@ -1809,7 +1814,8 @@ fn reap(child: &mut std::process::Child) -> (i32, u64, Option<libc::c_int>) {
         (1, None)
     };
     let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
-    (code, u64::try_from(ru.ru_maxrss).unwrap_or(0) * unit, sig)
+    let rss = u64::try_from(ru.ru_maxrss).unwrap_or(0) * unit;
+    (code, rss.max(peak), sig)
 }
 
 /// Run `run(item)` on a new thread; if the thread cannot be created, hand `item` back so the

@@ -1376,9 +1376,9 @@ pub fn fake_launchctl(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let p = dir.join("launchctl");
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-    std::fs::write(
+    let made = write_once(
         &p,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              case \"$1 $2\" in \"print gui/\"*/*) ;; \"print gui/\"*) [ -e {nogui} ] && exit 112; exit 0 ;; esac\n\
              printf '%s\\n' \"$*\" >> {log}\n\
@@ -1399,9 +1399,10 @@ pub fn fake_launchctl(dir: &Path) -> PathBuf {
             noop = q(&dir.join("launchctl.noop")),
             bin = q(Path::new(BIN)),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
+    if made {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     p
 }
 
@@ -1415,9 +1416,9 @@ pub fn fake_launchctl(dir: &Path) -> PathBuf {
 pub fn fake_launchctl(dir: &Path) -> PathBuf {
     let p = dir.join("launchctl.cmd");
     let q = |p: &Path| format!("\"{}\"", p.display());
-    std::fs::write(
+    write_once(
         &p,
-        format!(
+        &format!(
             "@echo off\r\n\
              >>{log} echo(%*\r\n\
              if exist {fail} exit /b 1\r\n\
@@ -1430,9 +1431,18 @@ pub fn fake_launchctl(dir: &Path) -> PathBuf {
             noop = q(&dir.join("launchctl.noop")),
             bin = q(Path::new(BIN)),
         ),
-    )
-    .unwrap();
+    );
     p
+}
+
+/// Write `text` to `p` unless that is what it holds; whether it was written. A script that runs
+/// already must not be cut short to be written again: what starts it then runs an empty one.
+fn write_once(p: &Path, text: &str) -> bool {
+    if std::fs::read_to_string(p).is_ok_and(|t| t == text) {
+        return false;
+    }
+    std::fs::write(p, text).unwrap();
+    true
 }
 
 /// The calls [`fake_launchctl`] in `dir` received, one argv (space-joined) per line.
