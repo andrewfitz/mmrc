@@ -1058,7 +1058,7 @@ fn has_toolchain_answered() {
         PeerReply::ToolchainAnswer {
             id: 3,
             have: false,
-            link_tools: None,
+            link_tools: Vec::new(),
         }
     );
 }

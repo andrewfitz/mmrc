@@ -1296,11 +1296,14 @@ fn accept(
     own_lld: bool,
 ) -> Result<Accepted, Refusal> {
     // The same lookup as `HasToolchain` (`HasTarget`) answers with, but that one with the std
-    // sources the client's has is taken first: its rmeta can go ahead (`crate::key::Srcs`).
+    // sources the client's has is taken first: its rmeta can go ahead (`crate::key::Srcs`). For
+    // a job that links, one with the client's linker pieces before that.
     let like = Some(crate::key::srcs_of(&spec.args));
     let found = match &spec.cross {
         None => {
-            crate::remote::server::find_tools(&state.tcs, &spec.toolchain, &spec.toolchain_id, like)
+            let (fp, id) = (&spec.toolchain, &spec.toolchain_id);
+            let link = spec.link_tools.filter(|_| spec.links);
+            crate::remote::server::find_tools(&state.tcs, fp, id, link, like)
         }
         Some(c) => crate::remote::server::find_target_tools(
             state,

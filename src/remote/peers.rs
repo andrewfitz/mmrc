@@ -1271,9 +1271,9 @@ struct PeerState {
     /// asks again about the settled ones and keeps those being checked or synced. Keyed by
     /// [`Want::key`].
     toolchains: HashMap<Digest, ToolchainState>,
-    /// The linker pieces of each toolchain the peer said it has, by fingerprint
+    /// The linker pieces of the toolchains the peer said it has, by fingerprint
     /// ([`PeerReply::ToolchainAnswer`]).
-    link_tools: HashMap<Digest, Digest>,
+    link_tools: HashMap<Digest, Vec<Digest>>,
     /// The target of each target identity among `toolchains` (status: the targets the peer
     /// compiles for).
     targets: HashMap<Digest, String>,
@@ -2886,8 +2886,8 @@ struct PushBases {
 
 /// A peer's answer to `HasToolchain`.
 enum Answer {
-    /// Whether it has it, and for a toolchain it has, that toolchain's linker pieces.
-    Have(bool, Option<Digest>),
+    /// Whether it has it, and for a toolchain it has, the linker pieces of each install of it.
+    Have(bool, Vec<Digest>),
     /// Some other reply: the text says what.
     Odd(String),
     Lost,
@@ -3245,9 +3245,9 @@ impl PeerHandle {
         }
         match self.has_toolchain(want) {
             Answer::Have(true, link_tools) => {
-                self.note_link_tools(fp, link_tools);
+                self.note_link_tools(fp, link_tools.clone());
                 set(ToolchainState::Ready);
-                return self.complete_link_tools(want, link_tools);
+                return self.complete_link_tools(want, &link_tools);
             }
             Answer::Have(false, _) => {}
             Answer::Odd(why) => return set(ToolchainState::Unavailable(why)),
@@ -3330,9 +3330,10 @@ impl PeerHandle {
     /// machine's come with a component ([`crate::setup::brings_link_tools`]), ask the peer, once,
     /// to add it to its copy, as it installs a toolchain it lacks. Until it has, and if it won't,
     /// only links that run those pieces stay here ([`PeerHandle::links_alike`]).
-    fn complete_link_tools(&self, want: &Want, theirs: Option<Digest>) {
+    fn complete_link_tools(&self, want: &Want, theirs: &[Digest]) {
         let Want::Toolchain(tc) = want else { return };
-        if theirs.is_none_or(|t| t == tc.link_tools)
+        if theirs.is_empty()
+            || theirs.contains(&tc.link_tools)
             || !crate::setup::brings_link_tools(&tc.sysroot)
             || !self.peer.lock().completed.insert(tc.fingerprint)
         {
@@ -3349,36 +3350,33 @@ impl PeerHandle {
             return;
         }
         if let Answer::Have(true, now) = self.has_toolchain(want) {
+            let alike = now.contains(&tc.link_tools);
             self.note_link_tools(tc.fingerprint, now);
             tracing::info!(
                 "peer {host}: {what} was given this machine's linker components: links {}",
-                if now == Some(tc.link_tools) {
-                    "alike"
-                } else {
-                    "differently still"
-                }
+                if alike { "alike" } else { "differently still" }
             );
             self.peer.shared.wake_all();
         }
     }
 
     /// Keep the linker pieces `link_tools` the peer answered for toolchain `fp`.
-    fn note_link_tools(&self, fp: Digest, link_tools: Option<Digest>) {
+    fn note_link_tools(&self, fp: Digest, link_tools: Vec<Digest>) {
         let mut st = self.peer.lock();
-        match link_tools {
-            Some(l) => st.link_tools.insert(fp, l),
-            None => st.link_tools.remove(&fp),
+        match link_tools.is_empty() {
+            false => st.link_tools.insert(fp, link_tools),
+            true => st.link_tools.remove(&fp),
         };
     }
 
     /// Whether a unit that links runs with `want` there with this machine's linker pieces
     /// ([`crate::toolchain::Toolchain::link_tools`]), as the peer's job server requires: for
-    /// this machine's toolchain, its pieces are the ones the peer answered (not answered yet:
+    /// this machine's toolchain, its pieces are among those the peer answered (not answered yet:
     /// it may); a target's job links with that target's own `rust-lld` anywhere.
     pub fn links_alike(&self, want: &Want) -> bool {
         match want {
             Want::Toolchain(tc) => (self.peer.lock().link_tools.get(&tc.fingerprint))
-                .is_none_or(|l| *l == tc.link_tools),
+                .is_none_or(|l| l.contains(&tc.link_tools)),
             Want::Target(_) => true,
         }
     }
@@ -6546,9 +6544,10 @@ pub(crate) mod tests {
         let a = fake("a", 1, 8, load(8, 0), Instant::now(), &[tc.fingerprint]);
         let ps = peers(vec![a.clone()]);
         let h = ps.connected().into_iter().next().unwrap();
-        h.note_link_tools(tc.fingerprint, Some(tc.link_tools));
+        // Of two installs of the release there, one is as this machine's.
+        h.note_link_tools(tc.fingerprint, vec![[9; 32], tc.link_tools]);
         assert!(ps.pick(&tc, Some(&link("clang-1")), GIB).is_some());
-        h.note_link_tools(tc.fingerprint, Some([9; 32]));
+        h.note_link_tools(tc.fingerprint, vec![[9; 32]]);
         assert!(
             ps.pick(&tc, Some(&link("clang-1")), GIB).is_none(),
             "other linker pieces"
@@ -7293,7 +7292,7 @@ pub(crate) mod tests {
             &PeerReply::ToolchainAnswer {
                 id,
                 have: true,
-                link_tools: None,
+                link_tools: Vec::new(),
             },
         )
         .unwrap();
@@ -7358,7 +7357,7 @@ pub(crate) mod tests {
             &PeerReply::ToolchainAnswer {
                 id,
                 have: false,
-                link_tools: None,
+                link_tools: Vec::new(),
             },
         )
         .unwrap();
@@ -7373,7 +7372,7 @@ pub(crate) mod tests {
             &PeerReply::ToolchainAnswer {
                 id,
                 have: false,
-                link_tools: None,
+                link_tools: Vec::new(),
             },
         )
         .unwrap();
@@ -7456,7 +7455,7 @@ pub(crate) mod tests {
         let h = p.handle().unwrap();
         let answer = |peer: &mut PeerEnd, pieces: u8| loop {
             if let PeerMsg::HasToolchain { id, .. } = next_msg(peer) {
-                let link_tools = Some([pieces; 32]);
+                let link_tools = vec![[pieces; 32]];
                 let reply = PeerReply::ToolchainAnswer {
                     id,
                     have: true,
@@ -7524,7 +7523,7 @@ pub(crate) mod tests {
                     &PeerReply::ToolchainAnswer {
                         id,
                         have,
-                        link_tools: None,
+                        link_tools: Vec::new(),
                     },
                 )
                 .unwrap();
@@ -7683,7 +7682,7 @@ pub(crate) mod tests {
                 let have = PeerReply::ToolchainAnswer {
                     id,
                     have: true,
-                    link_tools: None,
+                    link_tools: Vec::new(),
                 };
                 crate::protocol::write_frame(peer, &have).unwrap();
                 return;
@@ -7774,7 +7773,7 @@ pub(crate) mod tests {
                 let have = PeerReply::ToolchainAnswer {
                     id,
                     have: true,
-                    link_tools: None,
+                    link_tools: Vec::new(),
                 };
                 crate::protocol::write_frame(peer, &have).unwrap();
                 return;

@@ -4166,7 +4166,7 @@ fn find_in(
     fp: &Digest,
     id: &ToolchainId,
 ) -> Option<PathBuf> {
-    let (tools, _) = crate::remote::server::find_tools_in(list, tcs, fp, id, None)?;
+    let (tools, _) = crate::remote::server::find_tools_in(list, tcs, fp, id, None, None)?;
     tools.last().cloned()
 }
 

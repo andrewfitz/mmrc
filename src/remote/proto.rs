@@ -639,9 +639,11 @@ pub enum PeerReply {
     ToolchainAnswer {
         id: u64,
         have: bool,
-        /// For a `HasToolchain` it has: that toolchain's linker pieces
-        /// ([`crate::toolchain::Toolchain::link_tools`]), which a linking job's must match.
-        link_tools: Option<Digest>,
+        /// For a `HasToolchain` it has: the linker pieces
+        /// ([`crate::toolchain::Toolchain::link_tools`]) of each toolchain of that fingerprint
+        /// it has (two installs of one release may differ in them), one of which a linking
+        /// job's must match.
+        link_tools: Vec<Digest>,
     },
     /// The input blobs the peer needs, each with the plaintext bytes of it the client sent
     /// before in a transfer that broke: the client sends each from there.
@@ -1217,7 +1219,7 @@ mod tests {
             PeerReply::ToolchainAnswer {
                 id: 6,
                 have: true,
-                link_tools: Some([2; 32]),
+                link_tools: vec![[2; 32], [3; 32]],
             },
             PeerReply::Need(vec![([1; 32], 0), ([2; 32], 4 << 20)]),
             PeerReply::Ready { queued_us: 7 },
