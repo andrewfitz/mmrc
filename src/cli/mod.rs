@@ -256,7 +256,7 @@ const CARGO_HELP: &str = "\
 mmrc cargo <args>: cargo in a warm target dir leased from this checkout's pool
 
   Each run leases a free one of `pool_size` (8) target dirs for the checkout, one more when all
-  are held for 3 s (up to four times `pool_size`), so parallel cargo runs in one checkout never
+  are held for 3 s (up to twice `pool_size`, none while the drive is low), so parallel cargo runs in one checkout never
   wait on cargo's target-dir lock. Outputs are in the leased dir, not ./target: use
   `mmrc cargo run` or `mmrc cargo test`, or read paths from --message-format=json.
   Test binaries run through `mmrc run` and rustdoc through mmrc, as under the cargo shim.

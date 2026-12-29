@@ -309,7 +309,8 @@ janitor    reclaimed ~/src/old/target (3.0 GiB, idle 14 days), 2 h ago
 `mmrc cargo <args>` runs cargo in a pooled target dir of the current checkout. It leases a free
 one of `pool_size` (8) and holds it until cargo exits. So parallel runs in one checkout never
 wait on cargo's target-dir lock, and they usually find a warm dir. When all of them are held for
-3 s, it takes one more, up to four times `pool_size`. It waits only when those are held too.
+3 s, it takes one more, up to twice `pool_size`. It waits when those are held too. While less than
+10% of the drive is free, the pool does not grow, and the run waits for one of the first `pool_size`.
 Outputs are in the leased dir, not in `./target`. Use `mmrc cargo run`, `mmrc cargo test` or the
 paths in `--message-format=json`.
 

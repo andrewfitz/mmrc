@@ -48,7 +48,7 @@ hash_cache_entries = 1000000  # files whose content hash the daemon remembers
 jobserver_epoch_minutes = 10  # start a new jobserver this often
 
 # Target-dir pools of `mmrc cargo`
-pool_size = 8               # target dirs for each checkout (up to four times as many when all are busy)
+pool_size = 8               # target dirs for each checkout (up to twice as many when all are busy)
 pool_root = "/fast/mmrc-pools"  # default: <storage>/mmrc/pools, else <state dir>/pools
 pool_max_gb = 200           # all pools together (default: 20% of the volume, at most 200 GiB)
 pool_idle_days = 7          # delete a pool slot after this long without use

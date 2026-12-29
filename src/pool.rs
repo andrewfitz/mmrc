@@ -28,8 +28,11 @@ struct Lease {
 /// A checkout's pool grows past its `pool_size` slots, up to this many times that, while every
 /// slot is held: a run builds in a slot of its own (crates the cache has are restored) instead
 /// of waiting for one. Slots past `pool_size` go unused once builds stop contending, and are
-/// reclaimed as any idle slot.
-const GROW_FACTOR: usize = 4;
+/// reclaimed as any idle slot. Each may take tens of GiB, and none goes while it is held.
+const GROW_FACTOR: usize = 2;
+
+/// A pool does not grow while less than this share (percent) of its drive is free.
+const GROW_FREE_PERCENT: u64 = 10;
 
 /// How long a run waits for one of the first `pool_size` slots (warm ones) to free before it
 /// takes one past them.
@@ -38,6 +41,15 @@ const GROW_AFTER: Duration = Duration::from_secs(3);
 /// The most slots a pool of `k` grows to.
 fn grown(k: usize) -> usize {
     k.max(1).saturating_mul(GROW_FACTOR)
+}
+
+/// The most slots a pool of `k` may have now, on a drive of `space` (total and free bytes, if
+/// known): [`grown`], or `k` while the drive is low.
+fn most(k: usize, space: Option<(u64, u64)>) -> usize {
+    match space {
+        Some((total, free)) if free < total / 100 * GROW_FREE_PERCENT => k.max(1),
+        _ => grown(k),
+    }
 }
 
 pub(crate) fn flock(f: &File, op: libc::c_int) -> bool {
@@ -230,14 +242,15 @@ fn hold_base(base: &Path) -> std::io::Result<File> {
 }
 
 /// A slot of pool base `base` of `k` slots, leased: one of them that frees within
-/// [`GROW_AFTER`], else one past them free now (the pool grows, up to [`grown`]`(k)`), else
-/// whichever of all of those frees first.
+/// [`GROW_AFTER`], else one past them free now (the pool grows, up to `max`), else whichever
+/// of all of those frees first.
 fn lease(
     base: &Path,
     k: usize,
+    max: usize,
     notices: &dyn Fn(u32) -> crate::notice::Waiting,
 ) -> std::io::Result<Lease> {
-    lease_within(base, k, grown(k), GROW_AFTER, notices)
+    lease_within(base, k, max, GROW_AFTER, notices)
 }
 
 /// [`lease`] in a pool of `k` slots that grows to `max`, after `grow_after`.
@@ -317,7 +330,7 @@ fn lease_or_none(
 /// this process (`None`).
 fn lease_or_own(
     base: &Path,
-    k: usize,
+    max: usize,
     own: &OwnDir,
     state_dir: &Path,
     notices: &dyn Fn(u32) -> crate::notice::Waiting,
@@ -325,23 +338,23 @@ fn lease_or_own(
     let mut waiting = None;
     let mut pause = Duration::from_millis(10);
     loop {
-        if let Some(l) = try_lease(base, k) {
+        if let Some(l) = try_lease(base, max) {
             return Some(l);
         }
         if own.claim(state_dir) {
             return None;
         }
-        waiting.get_or_insert_with(|| notices(u32::try_from(grown(k)).unwrap_or(u32::MAX)));
+        waiting.get_or_insert_with(|| notices(u32::try_from(max).unwrap_or(u32::MAX)));
         std::thread::sleep(pause);
         pause = (pause * 2).min(RESCAN_MAX);
     }
 }
 
-/// A slot of pool base `base` (of `k`, grown up to [`grown`]`(k)`) that is free now, leased;
+/// A slot of pool base `base` (of at most `max`) that is free now, leased;
 /// `None` if every one is held (or the base can't be had).
-fn try_lease(base: &Path, k: usize) -> Option<Lease> {
+fn try_lease(base: &Path, max: usize) -> Option<Lease> {
     let held = hold_base(base).ok()?;
-    let (i, f) = (0..grown(k)).find_map(|i| {
+    let (i, f) = (0..max).find_map(|i| {
         let f = open_lock(&base.join(format!("slot-{i}.lock"))).ok()?;
         flock(&f, crate::sys::LOCK_EX | crate::sys::LOCK_NB).then_some((i, f))
     })?;
@@ -1808,10 +1821,11 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
             crate::notice::WaitState::TargetDir { busy },
         )
     };
+    let max = most(k, crate::sys::fs::volume_space(&base));
     let leased = match &own {
         // A slot free now, else whichever is free first: a slot or the run's own dir.
         Some(own) if held => Ok(
-            lease_or_own(&base, k, own, &state_dir, &notices).inspect(|l| {
+            lease_or_own(&base, max, own, &state_dir, &notices).inspect(|l| {
                 eprintln!(
                     "mmrc: another cargo is building {name}; this run builds in {} (units the \
                  cache has are restored, not rebuilt)",
@@ -1821,9 +1835,9 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
         ),
         _ => {
             let got = match &own {
-                None => lease(&base, k, &notices).map(Some),
-                Some(own) => lease_or_none(&base, k, grown(k), GROW_AFTER, None)
-                    .map(|l| l.or_else(|| lease_or_own(&base, k, own, &state_dir, &notices))),
+                None => lease(&base, k, max, &notices).map(Some),
+                Some(own) => lease_or_none(&base, k, max, GROW_AFTER, None)
+                    .map(|l| l.or_else(|| lease_or_own(&base, max, own, &state_dir, &notices))),
             };
             got.inspect(|l| {
                 if let Some(l) = l
@@ -1972,15 +1986,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().join("pool");
         // Slot 0 is held "for hours" (a dev server); slot 1 by a build that ends soon.
-        let long = lease(&base, 2, &quiet).unwrap();
-        let short = lease(&base, 2, &quiet).unwrap();
+        let long = lease(&base, 2, grown(2), &quiet).unwrap();
+        let short = lease(&base, 2, grown(2), &quiet).unwrap();
         assert_ne!(long.dir, short.dir);
         // Slot 1 looks recently used, slot 0 never: slot 0 is the "oldest".
         touch(&short.last_used);
         let b = base.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let l = lease(&b, 2, &quiet);
+            let l = lease(&b, 2, grown(2), &quiet);
             let _ = tx.send(l.map(|l| l.dir));
         });
         std::thread::sleep(Duration::from_millis(200));
@@ -2022,12 +2036,21 @@ mod tests {
         let got = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
         assert_eq!(got.index, 1, "the slot that freed");
         assert_eq!(
-            try_lease(&base, 1).map(|l| l.index),
+            try_lease(&base, 3).map(|l| l.index),
             Some(2),
             "busy runs grow too"
         );
         drop(first);
         assert_eq!(grown_slots(&base), 3);
+    }
+
+    /// A pool grows only while its drive has room; of a drive that can't be asked, as if it had.
+    #[test]
+    fn a_pool_on_a_low_drive_does_not_grow() {
+        assert_eq!(most(8, Some((1000, 99))), 8);
+        assert_eq!(most(8, Some((1000, 100))), grown(8));
+        assert_eq!(most(8, None), grown(8));
+        assert_eq!(most(0, Some((1000, 0))), 1);
     }
 
     /// Slot dirs made in `base`.
@@ -2232,11 +2255,11 @@ mod tests {
             locks: vec![d.path().join("own.lock")],
         };
         let slots: Vec<_> = (0..grown(1))
-            .map(|_| try_lease(&base, 1).unwrap())
+            .map(|_| try_lease(&base, grown(1)).unwrap())
             .collect();
         let lock = File::create(&own.locks[0]).unwrap();
         assert!(flock(&lock, crate::sys::LOCK_EX));
-        let wait = || lease_or_own(&base, 1, &own, &state, &quiet).map(|l| l.index);
+        let wait = || lease_or_own(&base, grown(1), &own, &state, &quiet).map(|l| l.index);
         std::thread::scope(|s| {
             let got = s.spawn(wait);
             std::thread::sleep(Duration::from_millis(100));
@@ -2278,7 +2301,7 @@ mod tests {
         let slots = all_slots(&d.path().join("pools")).unwrap();
         assert_eq!(slots.len(), 1);
         // A run leases the slot and lets it go (lease and release both touch it).
-        let l = lease(&base, 1, &quiet).unwrap();
+        let l = lease(&base, 1, grown(1), &quiet).unwrap();
         touch(&l.last_used);
         drop(l);
         remove_slot(&slots[0]);
@@ -2364,7 +2387,7 @@ mod tests {
     fn deleted_checkout_pool(pools: &Path, root: &Path) -> PathBuf {
         std::fs::create_dir_all(root).unwrap();
         let base = checkout_dir(pools, root);
-        let l = lease(&base, 1, &quiet).unwrap();
+        let l = lease(&base, 1, grown(1), &quiet).unwrap();
         record_root(&base, root);
         std::fs::create_dir_all(l.dir.join("debug")).unwrap();
         drop(l);
@@ -2402,7 +2425,7 @@ mod tests {
             let (b, tx) = (base.clone(), tx.clone());
             let (started_tx, started) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let l = lease(&b, 1, &quiet).unwrap();
+                let l = lease(&b, 1, grown(1), &quiet).unwrap();
                 let _ = started_tx.send(());
                 let _ = tx.send(l);
             });
@@ -2443,8 +2466,8 @@ mod tests {
         let pools = d.path().join("pools");
         let base = deleted_checkout_pool(&pools, &d.path().join("wt"));
         // A run still holds one slot (its cwd survived the checkout); the other is free.
-        let held = lease(&base, 2, &quiet).unwrap();
-        let free = lease(&base, 2, &quiet).unwrap();
+        let held = lease(&base, 2, grown(2), &quiet).unwrap();
+        let free = lease(&base, 2, grown(2), &quiet).unwrap();
         std::fs::create_dir_all(free.dir.join("debug")).unwrap();
         let free_lock = free.dir.with_extension("lock");
         let free_dir = free.dir.clone();
