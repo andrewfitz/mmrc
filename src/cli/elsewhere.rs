@@ -343,7 +343,7 @@ impl Job {
                     eprintln!("mmrc: lost {why}: building again");
                 }
                 // Only told of a command that asked for it.
-                RunEnd::Wrote(_) => return Some(0),
+                RunEnd::Wrote(_, code) => return Some(code),
                 RunEnd::Lost(why) => {
                     eprintln!("mmrc: lost {why}. The command did not finish. Run it again");
                     return Some(101);
@@ -549,7 +549,7 @@ impl Job {
         let (toolchain, p) = self.rustup_toolchain()?;
         let release = crate::toolchain::field(&p.vv, "release:")?;
         let named = (
-            crate::setup::want_for(&toolchain, &release),
+            crate::setup::want_there(&toolchain, &release, &p.sysroot),
             crate::setup::wanted_components(&p.sysroot),
         );
         let commit = crate::toolchain::field(&p.vv, "commit-hash:");
@@ -984,6 +984,8 @@ struct Project {
     manifests: Vec<PathBuf>,
     /// The directory cargo runs in.
     dir: PathBuf,
+    /// The build's lock file.
+    lock: PathBuf,
     target_dir: PathBuf,
     built: Built,
 }
@@ -1073,6 +1075,7 @@ impl Project {
             roots,
             manifests,
             dir: dir.to_path_buf(),
+            lock: real(workspace.join("Cargo.lock")),
             target_dir,
             built,
         })
@@ -1103,12 +1106,19 @@ impl Project {
                 }
             }
         }
-        // What cargo and rustup read above the checkouts, but not the user's own settings.
+        // Without the lock file cargo there would take other versions: git ignores that of a
+        // `fuzz` crate, a workspace of its own below the checkout's top.
+        if self.lock.is_file() {
+            (out.entry(self.lock.clone())).or_insert(What::File { executable: false });
+        }
+        // What cargo and rustup read above the checkouts and from the directory it runs in up,
+        // but not the user's own settings.
         let home = crate::fsutil::home_dir();
         let home = home.canonicalize().unwrap_or(home);
         let own = crate::fetch::real_cargo_home(&crate::fetch::env);
-        let above: BTreeSet<&Path> = (self.roots.iter().chain([&self.dir]))
+        let above: BTreeSet<&Path> = (self.roots.iter())
             .flat_map(|r| r.ancestors().skip(1))
+            .chain(self.dir.ancestors())
             .filter(|d| *d != home)
             .collect();
         for d in above {

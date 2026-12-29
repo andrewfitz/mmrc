@@ -328,6 +328,9 @@ const WRITES_FOR: u64 = 30 * DAY;
 /// How long those of a checkout stay here that can't go as it is.
 const UNFIT_FOR: u64 = 600;
 
+/// How long a command stays off a machine that did not start it: what kept it may be over.
+const NOT_STARTED_FOR: u64 = 600;
+
 /// A note says nothing any more once it is this old.
 const FORGET: u64 = 30 * DAY;
 
@@ -429,6 +432,9 @@ pub enum Outcome {
     Fine,
     /// It failed there and not here: it stays off that machine, not the others.
     OnlyThere,
+    /// That machine did not start it (not connected, its files changed as they went): it stays
+    /// off it for a while.
+    NotStarted,
     /// What did not compile there does not here either.
     SameError,
     /// It changes files of the checkout.
@@ -525,6 +531,10 @@ impl Notes {
             Outcome::Writes => note(&k.command, &|n| n.until = now + WRITES_FOR),
             Outcome::Stayed => note(&k.command, &|_| {}),
             Outcome::Unfit => note(&k.all, &|n| n.until = n.until.max(now + UNFIT_FOR)),
+            Outcome::NotStarted => note(&command, &|n| {
+                n.machine = there.machine.into();
+                n.until = n.until.max(now + NOT_STARTED_FOR);
+            }),
             Outcome::OnlyThere => {
                 note(&k.all, &|n| n.trusted = false);
                 note(&command, &|n| {
@@ -859,6 +869,25 @@ mod tests {
         let said = Notes::load(td.path()).shown(now());
         let line = "stays off m until ffmpeg is there: cargo test b in /r/d: it failed there\n";
         assert!(said.contains(line), "{said}");
+    }
+
+    /// A machine that did not start a command gets it again soon, and the others of its
+    /// repository at once.
+    #[test]
+    fn a_command_that_did_not_start_goes_there_again_soon() {
+        let mut n = Notes::default();
+        let (a, b) = (known("a"), known("b"));
+        for at in [100, 101] {
+            n.add(&a, Outcome::NotStarted, on("m", &[], false), at);
+        }
+        let off = |n: &Notes, k: &Known, at: u64| !n.kept_off(k, at).is_empty();
+        assert!(off(&n, &a, 100 + NOT_STARTED_FOR) && !off(&n, &b, 102));
+        assert!(!n.stays(&a, 102), "the other machines take it");
+        assert!(!off(&n, &a, 101 + NOT_STARTED_FOR));
+        // One that failed there stays off as long as it did.
+        n.add(&a, Outcome::OnlyThere, on("m", &[], false), 200);
+        n.add(&a, Outcome::NotStarted, on("m", &[], false), 201);
+        assert!(off(&n, &a, 200 + FAILED_FOR - 1));
     }
 
     #[test]

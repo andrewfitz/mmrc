@@ -392,8 +392,15 @@ const CLASS_NOTES_CAP: usize = 10_000;
 pub const CLASS_NOTES_FILE: &str = "class-notes";
 const CLASS_NOTES_KIND: crate::daemon::keep::Kind = crate::daemon::keep::Kind {
     tag: 11,
-    format: 6,
+    format: 7,
     max_age: Duration::from_secs(365 * 86_400),
+};
+
+/// The format before, of the same shape. Its classes that no peer compiles with this machine's
+/// own paths ([`ClassNotes::own_env_failed`]) include those that failed for want of a file.
+const CLASS_NOTES_BEFORE: crate::daemon::keep::Kind = crate::daemon::keep::Kind {
+    format: 6,
+    ..CLASS_NOTES_KIND
 };
 
 /// How long a class whose output on a peer named the peer's own paths stays here, and a
@@ -433,6 +440,8 @@ struct ClassNotesInner {
     /// Classes a peer could not compile with this machine's own paths in their variables
     /// ([`job_client::own_env`]), with when. Of a build script, its pre-key alone.
     own_env_failed: HashMap<(UnitClass, Option<crate::Digest>), SystemTime>,
+    /// Those that failed so once, for a reason that may be another one (not saved).
+    own_env_doubted: HashSet<(UnitClass, Option<crate::Digest>)>,
     /// Jobs whose errors on a peer were taken as the result (not saved).
     errors_taken: HashSet<crate::Digest>,
 }
@@ -499,8 +508,14 @@ fn note<V>(map: &mut HashMap<UnitClass, V>, c: &UnitClass, v: V) {
 impl ClassNotes {
     /// The notes saved at `path`; empty if there are none or they can't be read.
     pub fn open(path: &Path) -> ClassNotes {
-        let saved: (SavedNotes, SavedBound) =
-            crate::daemon::keep::load(path, CLASS_NOTES_KIND).unwrap_or_default();
+        let before = || {
+            let (notes, (here, _)): (SavedNotes, SavedBound) =
+                crate::daemon::keep::load(path, CLASS_NOTES_BEFORE)?;
+            Some((notes, (here, Vec::new())))
+        };
+        let saved: (SavedNotes, SavedBound) = crate::daemon::keep::load(path, CLASS_NOTES_KIND)
+            .or_else(before)
+            .unwrap_or_default();
         let ((manifests, unshipped, bound, prekeys, link_failed, bound_prekeys), saved) = saved;
         let (here, own_env_failed) = saved;
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
@@ -527,6 +542,7 @@ impl ClassNotes {
             own_env_failed: (own_env_failed.into_iter().take(CLASS_NOTES_CAP))
                 .map(|(c, s)| (c, at(s)))
                 .collect(),
+            own_env_doubted: Default::default(),
             errors_taken: Default::default(),
         };
         ClassNotes {
@@ -697,6 +713,22 @@ impl ClassNotes {
         let of = (c.clone(), (!one_package(c)).then_some(*k));
         note_key(&mut self.lock().own_env_failed, &of, now);
         self.changed();
+    }
+
+    /// [`ClassNotes::own_env_failed`] of a program, whose macros and includes see the peer's own
+    /// paths, once that is so twice in a row: a source edited between the compile there and the
+    /// one here fails there too, whatever its variables say.
+    pub fn own_env_doubted(&self, c: &UnitClass, k: &crate::Digest, now: SystemTime) {
+        let of = (c.clone(), (!one_package(c)).then_some(*k));
+        if !self.lock().own_env_doubted.insert(of) {
+            self.own_env_failed(c, k, now);
+        }
+    }
+
+    /// A peer compiled class `c`, pre-key `k`, with this machine's own paths in its variables.
+    pub fn own_env_fine(&self, c: &UnitClass, k: &crate::Digest) {
+        let of = (c.clone(), (!one_package(c)).then_some(*k));
+        self.lock().own_env_doubted.remove(&of);
     }
 
     /// Whether no peer failed at `now` to compile class `c`, pre-key `k`, with this machine's own
@@ -3149,6 +3181,9 @@ impl Handler<'_> {
         // The remote wait is over. Compiled there: its closing line has the final byte count;
         // else the wrapper's says it did not finish.
         if let RemoteResult::Success { .. } = &result {
+            if let Some(c) = self.admit.class.as_ref().filter(|_| sink.own_env) {
+                st.class_notes.own_env_fine(c, &unit.prekey);
+            }
             self.conn.close_wait(crate::notice::WaitState::Remote {
                 peer: peer.host().to_string(),
                 bytes_received: sink.received.load(Ordering::Relaxed),
@@ -3457,11 +3492,19 @@ impl Handler<'_> {
             },
         };
         let code = self.compile_here(unit, store, lease, slot, &published)?;
+        // Without its own manifest it may have lacked a file: that says nothing of its paths.
         if code == Some(0)
             && own_env_failed
+            && unshipped.is_none()
+            && !link_failed
             && let Some(c) = &self.admit.class
         {
-            (st.class_notes).own_env_failed(c, &unit.prekey, SystemTime::now());
+            let (notes, now) = (&st.class_notes, SystemTime::now());
+            match crate::remote::alias::takes(&unit.args) {
+                true => notes.own_env_doubted(c, &unit.prekey, now),
+                // A library may look for a file by them, and would each time.
+                false => notes.own_env_failed(c, &unit.prekey, now),
+            }
         } else if code == Some(0)
             && let (Some(had), Some(c)) = (unshipped, &self.admit.class)
         {
@@ -5262,6 +5305,50 @@ mod tests {
         assert!(!again.bound_to_roots(&[9; 32], later));
         std::fs::write(&path, b"\xff\xff").unwrap();
         assert_eq!(ClassNotes::open(&path).hint(&c), None);
+    }
+
+    /// One failure of a class with this machine's own paths says little, two in a row do.
+    #[test]
+    fn own_paths_are_given_up_after_two_failures_in_a_row() {
+        let (notes, c, k, now) = (
+            ClassNotes::default(),
+            class("xtask"),
+            [1; 32],
+            SystemTime::now(),
+        );
+        notes.own_env_doubted(&c, &k, now);
+        assert!(notes.takes_own_env(&c, &k, now));
+        notes.own_env_fine(&c, &k);
+        notes.own_env_doubted(&c, &k, now);
+        assert!(notes.takes_own_env(&c, &k, now));
+        notes.own_env_doubted(&c, &[2; 32], now);
+        assert!(!notes.takes_own_env(&c, &k, now));
+    }
+
+    /// Notes of the format before are taken, but for the classes no peer compiles with this
+    /// machine's own paths.
+    #[test]
+    fn class_notes_of_the_format_before_are_taken() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join(CLASS_NOTES_FILE);
+        let (c, d, now) = (class("core_lib"), class("xtask"), SystemTime::now());
+        let secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let notes: SavedNotes = (
+            vec![],
+            vec![],
+            vec![(c.clone(), secs)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let bound: SavedBound = (vec![(d.clone(), secs)], vec![((d.clone(), None), secs)]);
+        crate::daemon::keep::save(&path, CLASS_NOTES_BEFORE, &(notes, bound)).unwrap();
+        let got = ClassNotes::open(&path);
+        assert!(got.scratch_bound(&c, now) && got.bound_here(&d, now));
+        assert!(got.takes_own_env(&d, &[0; 32], now));
     }
 
     /// A class bound by a compile here goes again after one that isn't; a peer's note stays, as

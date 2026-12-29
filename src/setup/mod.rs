@@ -521,6 +521,37 @@ pub(crate) fn want_for(toolchain: &str, release: &str) -> String {
     }
 }
 
+/// [`want_for`] to install on another machine, for the toolchain at `sysroot` here: `nightly` and
+/// `beta` are another compiler each day, so they are named with the day this one is of
+/// (`nightly-2026-12-22`). Without one they stay as they are.
+pub(crate) fn want_there(toolchain: &str, release: &str, sysroot: &Path) -> String {
+    let want = want_for(toolchain, release);
+    match (want.as_str(), channel_date(sysroot)) {
+        ("beta" | "nightly", Some(date)) => format!("{want}-{date}"),
+        _ => want,
+    }
+}
+
+/// The day of the channel that rustup installed the toolchain at `sysroot` from, as the manifest
+/// it keeps there says before its first table.
+fn channel_date(sysroot: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let at = sysroot.join("lib/rustlib/multirust-channel-manifest.toml");
+    let lines = std::io::BufReader::new(std::fs::File::open(at).ok()?).lines();
+    let date = (lines.map_while(Result::ok))
+        .take_while(|l| !l.starts_with('['))
+        .find_map(|l| {
+            let value = l.strip_prefix("date")?.trim_start().strip_prefix('=')?;
+            Some(value.trim().trim_matches('"').to_string())
+        })?;
+    let day = date.len() == 10
+        && (date.bytes().enumerate()).all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    day.then_some(date)
+}
+
 /// Whether `f`'s default toolchain is a channel (`stable`) whose rustc is release `want`.
 fn default_is_release(f: &MachineFacts, want: &str) -> bool {
     f.default
@@ -5453,6 +5484,28 @@ mod tests {
             "nightly-2026-01-01"
         );
         assert_eq!(want_for(&full("nightly"), "1.94.0"), "nightly");
+    }
+
+    /// Another machine is asked for the nightly of the day this one's is of.
+    #[test]
+    fn a_nightly_is_wanted_there_by_its_day() {
+        let td = tempfile::tempdir().unwrap();
+        let of = |t: &str| want_there(t, "1.94.0", td.path());
+        assert_eq!(of("nightly-aarch64-apple-darwin"), "nightly", "no manifest");
+        let dir = td.path().join("lib/rustlib");
+        std::fs::create_dir_all(&dir).unwrap();
+        let says = |text: &str| {
+            std::fs::write(dir.join("multirust-channel-manifest.toml"), text).unwrap();
+        };
+        says("manifest-version = \"2\"\ndate = \"2026-12-22\"\n\n[pkg.cargo]\nversion = \"1\"\n");
+        assert_eq!(of("nightly-aarch64-apple-darwin"), "nightly-2026-12-22");
+        assert_eq!(of("beta"), "beta-2026-12-22");
+        assert_eq!(of("nightly-2026-01-01"), "nightly-2026-01-01");
+        assert_eq!(of("stable"), "1.94.0");
+        for none in ["[pkg]\ndate = \"2026-12-22\"\n", "date = \"--toolchain\"\n"] {
+            says(none);
+            assert_eq!(of("nightly"), "nightly", "{none}");
+        }
     }
 
     /// A command run for its output (the daemon runs `rustup toolchain install` for a member

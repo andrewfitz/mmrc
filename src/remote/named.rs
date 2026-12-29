@@ -25,43 +25,58 @@ struct Named {
 /// Sources remembered at most (beyond, the memory of them starts over).
 const KEPT: usize = 100_000;
 
-/// The files `source` names, and the dirs (true) it reads files of, each as rustc spells it
-/// (joined to the source's dir, or to the value `var` gives of a variable), whether or not they
-/// exist. The source is read once per content.
-pub fn named_by<'a>(
-    source: &Path,
-    var: &dyn Fn(&str) -> Option<&'a str>,
-    hc: &HashCache,
-) -> Vec<(PathBuf, bool)> {
-    type Seen = HashMap<Digest, Arc<[Named]>>;
-    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
-    let Ok(digest) = hc.hash_file(source) else {
-        return Vec::new();
-    };
+/// What a source says of what it reads.
+#[derive(Debug)]
+struct Said {
+    files: Vec<Named>,
+    /// The names in `mod name;`.
+    modules: Vec<String>,
+    /// The variables of `env!("X")` and `option_env!("X")`.
+    vars: Vec<String>,
+}
+
+/// What `source` says, read once per content.
+fn said(source: &Path, hc: &HashCache) -> Option<Arc<Said>> {
+    static SEEN: OnceLock<Mutex<HashMap<Digest, Arc<Said>>>> = OnceLock::new();
+    let digest = hc.hash_file(source).ok()?;
     let seen = || {
         let seen = SEEN.get_or_init(Mutex::default);
         seen.lock().unwrap_or_else(|p| p.into_inner())
     };
     let known = seen().get(&digest).cloned();
-    let named = match known {
-        Some(n) => n,
-        None => {
-            let Ok(text) = std::fs::read(source) else {
-                return Vec::new();
-            };
-            let named: Arc<[Named]> = names_in(&String::from_utf8_lossy(&text)).into();
-            // Of the content that was hashed: a source written since is looked at again.
-            if *blake3::hash(&text).as_bytes() == digest {
-                let mut seen = seen();
-                if seen.len() >= KEPT {
-                    seen.clear();
-                }
-                seen.insert(digest, named.clone());
-            }
-            named
+    if known.is_some() {
+        return known;
+    }
+    let bytes = std::fs::read(source).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let said = Arc::new(Said {
+        files: names_in(&text),
+        modules: modules_in(&text),
+        vars: vars_in(&text),
+    });
+    // Of the content that was hashed: a source written since is looked at again.
+    if *blake3::hash(&bytes).as_bytes() == digest {
+        let mut seen = seen();
+        if seen.len() >= KEPT {
+            seen.clear();
         }
+        seen.insert(digest, said.clone());
+    }
+    Some(said)
+}
+
+/// The files `source` names, and the dirs (true) it reads files of, each as rustc spells it
+/// (joined to the source's dir, or to the value `var` gives of a variable), whether or not they
+/// exist.
+pub fn named_by<'a>(
+    source: &Path,
+    var: &dyn Fn(&str) -> Option<&'a str>,
+    hc: &HashCache,
+) -> Vec<(PathBuf, bool)> {
+    let Some(said) = said(source, hc) else {
+        return Vec::new();
     };
-    (named.iter())
+    (said.files.iter())
         .filter_map(|n| {
             let beside = source.parent()?;
             let Some(name) = &n.var else {
@@ -71,6 +86,11 @@ pub fn named_by<'a>(
             Some((beside.join(format!("{value}{}", n.path)), n.dir))
         })
         .collect()
+}
+
+/// The variables `source` has rustc read (`env!("X")`, `option_env!("X")`).
+pub fn vars_of(source: &Path, hc: &HashCache) -> Vec<String> {
+    said(source, hc).map_or_else(Vec::new, |s| s.vars.clone())
 }
 
 /// What `text` names. Text alone is looked at: one in a comment or behind a `cfg` counts too.
@@ -102,9 +122,11 @@ fn names_in(text: &str) -> Vec<Named> {
             add(n);
         }
     }
+    let mut by_macro = false;
     for (at, word) in text.match_indices("path") {
         let whole_word = !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
         let value = text[at + word.len()..].trim_start().strip_prefix('=');
+        by_macro |= whole_word && value.is_some_and(|v| v.trim_start().starts_with('$'));
         if whole_word
             && let Some((path, _)) = value.and_then(literal)
             && path.ends_with(".rs")
@@ -114,6 +136,65 @@ fn names_in(text: &str) -> Vec<Named> {
                 dir: false,
                 path,
             });
+        }
+    }
+    // `#[path = $path] mod $name;`: the macro is given the files (`"../../a/tests/mod.rs"`).
+    if by_macro {
+        let quotes = text.match_indices('"').map(|(at, _)| at);
+        for (path, _) in quotes.filter_map(|at| literal(&text[at..])) {
+            if path.ends_with(".rs") && !path.contains(['\n', '"']) {
+                add(Named {
+                    var: None,
+                    dir: false,
+                    path,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The files the `mod name;` of `source` may be in, whether or not they exist: beside it where it
+/// is a `mod.rs`, a crate root or read by a `#[path]`, else in the dir of its own name.
+pub fn modules_of(source: &Path, hc: &HashCache) -> Vec<PathBuf> {
+    let Some(said) = said(source, hc) else {
+        return Vec::new();
+    };
+    let beside = source.parent().unwrap_or(Path::new(""));
+    let dirs = [beside.to_path_buf(), source.with_extension("")];
+    (said.modules.iter())
+        .flat_map(|name| {
+            (dirs.iter())
+                .flat_map(move |d| [d.join(format!("{name}.rs")), d.join(name).join("mod.rs")])
+        })
+        .collect()
+}
+
+/// The names `text` gives in `mod name;`. As text: one in a comment counts too.
+fn modules_in(text: &str) -> Vec<String> {
+    (text.match_indices("mod "))
+        .filter(|(at, _)| !text[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        .filter_map(|(at, word)| {
+            let (name, _) = text[at + word.len()..].split_once(';')?;
+            let name = name.trim();
+            let plain = name.strip_prefix("r#").unwrap_or(name);
+            let is = !plain.is_empty() && plain.chars().all(|c| c.is_alphanumeric() || c == '_');
+            is.then(|| plain.to_string())
+        })
+        .collect()
+}
+
+/// The variables `text` has rustc read. As text: one in a comment counts too.
+fn vars_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (at, word) in text.match_indices("env!") {
+        let Some(arg) = (text[at + word.len()..].trim_start()).strip_prefix(['(', '[', '{']) else {
+            continue;
+        };
+        if let Some((name, _)) = literal(arg)
+            && !out.contains(&name)
+        {
+            out.push(name);
         }
     }
     out
@@ -237,6 +318,49 @@ mod tests {
         ] {
             assert_eq!(of(none), [], "{none}");
         }
+    }
+
+    /// Where a macro takes the file of a module, the files it is given are found.
+    #[test]
+    fn a_macros_module_files_are_found() {
+        let rows = r#"macro_rules! rows { ($($n:ident: $p:literal;)*) => { $(#[path = $p] mod $n;)* } }
+rows! { dmx: "../../dmx/rows/mod.rs"; osc: "../../osc/rows/mod.rs"; }
+const T: &str = "a.txt";"#;
+        let beside = |f: &str| named("", false, f);
+        assert_eq!(
+            names_in(rows),
+            [
+                beside("../../dmx/rows/mod.rs"),
+                beside("../../osc/rows/mod.rs")
+            ]
+        );
+        assert_eq!(
+            names_in(r#"const T: &str = "../a.rs"; let path = "b";"#),
+            []
+        );
+    }
+
+    #[test]
+    fn modules_are_looked_for_beside_and_below() {
+        let text = "mod a;\npub(crate) mod r#b ;\nmod c { mod d; }\nmy_mod e;\nmod $f;\nmod";
+        assert_eq!(modules_in(text), ["a", "b", "d"]);
+        let (td, hc) = (tempfile::tempdir().unwrap(), HashCache::new());
+        let source = td.path().join("x.rs");
+        std::fs::write(&source, "mod r#b;").unwrap();
+        let at = |f: &str| td.path().join(f);
+        assert_eq!(
+            modules_of(&source, &hc),
+            [at("b.rs"), at("b/mod.rs"), at("x/b.rs"), at("x/b/mod.rs")]
+        );
+        assert!(modules_of(&at("none.rs"), &hc).is_empty());
+    }
+
+    #[test]
+    fn the_variables_a_source_reads_are_found() {
+        let text = r#"const A: &str = env!("A");
+const B: Option<&str> = option_env! { "B" }; const C: &str = env!("A", "why");
+std::env::var("NO"); env!($x); my_env("NO")"#;
+        assert_eq!(vars_in(text), ["A", "B"]);
     }
 
     /// Where a macro gives the file's name, its dir is known.

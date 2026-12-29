@@ -655,23 +655,32 @@ pub struct Roots {
     /// The compile's `CARGO_HOME` as (effective, real) ([`cargo_home`]); the wrapper
     /// remaps the first to the second on every compile ([`wrapper_remaps`]).
     pub cargo_home: Option<(PathBuf, PathBuf)>,
-    /// The dir of a package outside the workspace ([`outside_package`]), which has no `src`: the
-    /// wrapper remaps it to itself, so rustc records its paths as they are, and as a peer can
-    /// record them too.
+    /// The checkout of a package outside the workspace, or its dir ([`outside_package`]); such a
+    /// unit has no `src`. The wrapper remaps it to itself, so rustc records its paths as they
+    /// are, and as a peer can record them too.
     pub package: Option<PathBuf>,
 }
 
 /// The dir of a package cargo names by an absolute path that is no crate of a registry or git
 /// source under `home` (a `CARGO_HOME` as [`cargo_home`] gives it): a path dependency outside
 /// the workspace, such as the package a `fuzz` crate tests, or a vendored crate. It is rustc's
-/// cwd.
+/// cwd; in a git checkout it is the top of that, whose other files the package may read
+/// (`include_str!("../../../vectors/a.json")`), unless `home` lies in it.
 fn outside_package(args: &RustcArgs, home: Option<&(PathBuf, PathBuf)>) -> Option<PathBuf> {
     let dir = lexical(&args.cwd);
     dir.parent()?;
     dir.to_str()?;
     let input = args.input.as_deref()?;
     let at_home = home.is_some_and(|(e, r)| dir.starts_with(e) || dir.starts_with(r));
-    (!args.input_relative && !at_home && lexical(input).starts_with(&dir)).then_some(dir)
+    if args.input_relative || at_home || !lexical(input).starts_with(&dir) {
+        return None;
+    }
+    let top = (dir.ancestors())
+        .find(|d| d.join(".git").symlink_metadata().is_ok())
+        .filter(|d| d.parent().is_some())
+        .filter(|d| !home.is_some_and(|(e, r)| e.starts_with(d) || r.starts_with(d)))
+        .map(Path::to_path_buf);
+    Some(top.unwrap_or(dir))
 }
 
 /// The `CARGO_HOME` a compile with environment `env` runs under, as
@@ -4467,6 +4476,29 @@ mod tests {
         let (package, remaps) = of("/h/.cargo/registry/src/i/a-1.0.0");
         assert_eq!(package, None);
         assert_eq!(remaps.len(), 1);
+    }
+
+    /// In a git checkout it is all of that, but not one the `CARGO_HOME` is in (a home dir under
+    /// git), whose remap would come first.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_outside_the_workspace_has_its_checkout() {
+        let td = tempfile::tempdir().unwrap();
+        let top = td.path().canonicalize().unwrap();
+        let pkg = top.join("repo/crates/a");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        let of = |home: &Path| {
+            let input = OsString::from(pkg.join("src/lib.rs"));
+            let a = parse(&[input], &pkg).unwrap();
+            let env = [("CARGO_HOME".to_string(), home.display().to_string())];
+            Roots::of(&a, &env).package
+        };
+        let home = top.join("home");
+        assert_eq!(of(&home), Some(pkg.clone()));
+        // A worktree's `.git` is a file.
+        std::fs::write(top.join("repo/.git"), "gitdir: /x\n").unwrap();
+        assert_eq!(of(&home), Some(top.join("repo")));
+        assert_eq!(of(&top.join("repo/home")), Some(pkg.clone()));
     }
 
     #[cfg(unix)]

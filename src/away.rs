@@ -3,9 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What is at a path of a checkout.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -376,6 +377,76 @@ fn git_files(dir: &Path, which: &[&str]) -> io::Result<Option<Vec<String>>> {
         })
         .collect::<io::Result<Vec<_>>>()
         .map(Some)
+}
+
+/// Those of `paths` (in `root`) that git ignores and does not track. In a plain copy of a project
+/// its `.gitignore` files say so too. None where git can't tell.
+pub fn ignored_of(root: &Path, paths: &[String]) -> BTreeSet<String> {
+    ignored_paths(root, paths).unwrap_or_default()
+}
+
+/// A new empty folder, gone again with this.
+struct NoRepository(PathBuf);
+
+impl NoRepository {
+    fn new() -> io::Result<NoRepository> {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        let at = std::env::temp_dir().join(format!("mmrc-ignore-{}-{n}", std::process::id()));
+        std::fs::create_dir(&at)?;
+        Ok(NoRepository(at))
+    }
+}
+
+impl Drop for NoRepository {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ignored_paths(root: &Path, paths: &[String]) -> io::Result<BTreeSet<String>> {
+    // A repository of nothing, by which git reads the ignore files of a folder that is in none.
+    let none = (!in_checkout(root)).then(NoRepository::new).transpose()?;
+    let git = || {
+        let mut c = Command::new("git");
+        c.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .current_dir(root)
+            .stderr(Stdio::null());
+        c
+    };
+    let mut c = git();
+    if let Some(at) = &none {
+        let made = git().args(["init", "-q", "--bare"]).arg(&at.0).output()?;
+        if !made.status.success() {
+            return Ok(BTreeSet::new());
+        }
+        c.args(["-c", "core.bare=false", "--work-tree=."]);
+        c.arg("--git-dir").arg(&at.0);
+    }
+    c.args(["check-ignore", "-z", "--stdin"]);
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut to = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let out = std::thread::scope(|s| {
+        s.spawn(move || {
+            for p in paths {
+                if to
+                    .write_all(p.as_bytes())
+                    .and_then(|()| to.write_all(&[0]))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        child.wait_with_output()
+    })?;
+    // It ends with 1 where it ignores none of them.
+    Ok((out.stdout.split(|b| *b == 0))
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| Some(std::str::from_utf8(n).ok()?.to_string()))
+        .collect())
 }
 
 fn walk(

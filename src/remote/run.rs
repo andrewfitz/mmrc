@@ -1318,8 +1318,8 @@ pub enum RunEnd {
     NotStarted(String),
     /// It started, and the machine was lost: why.
     Lost(String),
-    /// It ran, and changed these files of the checkout there ([`Back::Changed`]).
-    Wrote(Vec<String>),
+    /// It ran, changed these files of the checkout there ([`Back::Changed`]), and exited so.
+    Wrote(Vec<String>, i32),
     /// It was not sent: the drive of the storage here hangs, and with it most likely what reads
     /// the checkout. How long it has not answered.
     Unread(String),
@@ -1513,7 +1513,7 @@ fn ask_there(
             }
         })();
         let end = match (exit, res) {
-            (Some(_), Ok(())) if !wrote.is_empty() => RunEnd::Wrote(wrote),
+            (Some(code), Ok(())) if !wrote.is_empty() => RunEnd::Wrote(wrote, code),
             (Some(code), Ok(())) => RunEnd::Exit(code),
             // It failed there: there is nothing to bring back.
             (Some(code), Err(_)) if code != 0 => RunEnd::Exit(code),

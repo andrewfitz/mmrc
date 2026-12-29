@@ -818,8 +818,8 @@ cargo hands out enough units at once to fill every machine.
 - a `--remap-path-prefix` of the user's
 - a codegen backend (Cranelift, for example) or an LLVM plugin
 - a macro that asks git (`git_version!`)
-- sources outside the checkout or package dir. A file that the code names by `../..` still goes
-  along.
+- sources outside the checkout. A package that the build takes by a path from another workspace
+  counts with the git checkout it is in. A file that the code names by `../..` goes along.
 - a unit for another target (`--target`) that loads a proc macro and has no peer of this platform
 
 `kept here` applies to a path in the output that a peer cannot write as it is here. Such paths are
@@ -869,16 +869,16 @@ runs them here. Commands for this machine's own platform move only while it is f
 
 **On the other machine** the command runs on a copy of the checkout, with that machine's own
 linker and mmrc. It uses the toolchain that you build with here. rustup installs that toolchain
-there if `accept_toolchain_installs` allows it. An undated `nightly` or `beta` of another day is
-refused there, and the command continues as if that machine did not exist. `cargo-nextest` is
+there if `accept_toolchain_installs` allows it. For an undated `nightly` or `beta` that is the one
+of the same day (`nightly-2026-12-22`), beside what is there. `cargo-nextest` is
 installed there too when a command needs it, unless `auto_install = false`.
 
 - **What goes:** the files that git tracks or would add, of the checkout and of path dependencies
   outside it. The cargo configs and toolchain files above them go too. After the first time only
   changes are sent, and cargo there rebuilds only those.
 - **What stays:** what cargo built, `.git`, and what git ignores. Cargo reads some ignored files,
-  so these go: the checkout's `Cargo.lock` and `.cargo/config.toml`, and a package of the build
-  that git ignores as a whole.
+  so these go: the workspace's `Cargo.lock`, each `.cargo/config.toml` from the folder of the
+  command up, and a package of the build that git ignores as a whole.
 - **Tokens:** cargo's `credentials.toml` stays here, and a token for crates.io written in a
   `.cargo/config.toml` is taken out of the copy. One for another registry in that file goes
   along: cargo there may need it to get your packages.
@@ -1420,7 +1420,10 @@ stays here.
   at first and up to a week. mmrc compares the build tools and libraries of both machines and names
   what is [missing there](#missing-on-another-machine). Once that is installed, the commands may go
   there at once.
-- A test that changes files of the checkout runs again here, and stays here for 30 days.
+- A test that changes files of the checkout runs again here, and stays here for 30 days. Files
+  that git ignores do not count: they stay on the other machine, and a line says so. A command that
+  only updates `Cargo.lock` runs again here once.
+- A machine that could not start a command gets no more of its kind for ten minutes.
 - If the other machine is lost, the command runs here. So it does while the drive with mmrc's
   storage hangs: the files to send could not be read.
 
@@ -1430,7 +1433,9 @@ outside the checkout (`--config-file /tmp/x.toml`). A build with a compiler that
 rustup's, a rustc wrapper of its own or a manifest that names a path of this machine. Sources of
 more than 1 GB or 50,000 files. Builds with a [placement rule](#compile-on), `MMRC_SEND_TO` or
 `MMRC_LOCAL_COMPILES`. Test runs with `UPDATE_EXPECT`, `TRYBUILD`, `INSTA_*` or coverage
-variables. And tests whose sources name a variable that is set here and is not sent.
+variables. And tests whose sources name a variable that is set here and is not sent. A variable
+that the checkout's `.cargo/config.toml` sets to the same value in `[env]` does not count. List
+others that may go in [`remote_env_allow`](configuration.md).
 
 Choose `tests` for a project whose tests need nothing of this machine: no database or server on
 `localhost`, no device, no files outside the checkout. A test that skips itself when such a thing

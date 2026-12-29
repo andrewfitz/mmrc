@@ -849,6 +849,109 @@ fn a_test_that_writes_into_the_checkout_runs_here() {
     assert!(!err.contains(&sent()), "{err}");
 }
 
+/// What tests write where git ignores it is no change of the checkout, in a plain folder too:
+/// they are not run again, and go there again.
+#[test]
+fn a_test_that_writes_where_git_ignores_it_stays_there() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    std::fs::write(ws.join(".gitignore"), "/target\n/big\n*.made\n").unwrap();
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    std::fs::write(\"a.made\", \"new\").unwrap();\n}\n",
+    )
+    .unwrap();
+    for plain in [false, true] {
+        if plain {
+            std::fs::rename(ws.join(".git"), ws.with_file_name("app.git")).unwrap();
+        }
+        let (code, out, err) = said(&mut two.cargo(&ws, &["test", "--test", "it"]));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(err.contains(&sent()), "{err}\n{}", two.why());
+        assert!(!err.contains("running it here"), "{err}");
+        assert!(!ws.join("a.made").exists(), "it ran here too: {err}");
+    }
+}
+
+/// A command that changes `Cargo.lock` runs here too, and the next one goes there again.
+#[test]
+fn a_command_that_updates_the_lock_file_keeps_no_other_here() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    let l = std::fs::read_to_string(\"Cargo.lock\").unwrap();\n    \
+         std::fs::write(\"Cargo.lock\", l + \"\\n\").unwrap();\n}\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let (code, out, err) = said(&mut two.cargo(&ws, &["test", "--test", "it"]));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(err.contains(&sent()), "{err}\n{}", two.why());
+        assert!(err.contains("it updates Cargo.lock"), "{err}");
+    }
+}
+
+/// A workspace below the checkout's top goes with its lock file and its cargo config, which git
+/// ignores: cargo there would else make another lock file.
+#[test]
+fn a_workspace_in_the_checkout_goes_with_its_ignored_lock_file() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    let fuzz = ws.join("fuzz");
+    std::fs::create_dir_all(fuzz.join("src")).unwrap();
+    std::fs::create_dir_all(fuzz.join(".cargo")).unwrap();
+    for (p, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fuzz\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [workspace]\n\n[dependencies]\napp = { path = \"..\" }\n",
+        ),
+        (".gitignore", "/target\n/Cargo.lock\n/.cargo\n"),
+        (".cargo/config.toml", "[env]\nOF = \"the config\"\n"),
+        (
+            "src/lib.rs",
+            "#[test]\nfn it() {\n    println!(\"{} of={}\", app::seven(), env!(\"OF\"));\n}\n",
+        ),
+    ] {
+        std::fs::write(fuzz.join(p), text).unwrap();
+    }
+    let args = ["test", "--lib", "--", "--nocapture"];
+    let (code, out, err) = said(&mut two.cargo(&fuzz, &args));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(out.contains("7 of=the config"), "{out}\n{err}");
+    assert!(err.contains(&sent()), "{err}\n{}", two.why());
+    assert!(!err.contains("running it here"), "{err}");
+    let there = two.files_there();
+    assert!(
+        there.iter().any(|f| f.ends_with("fuzz/Cargo.lock")),
+        "{there:#?}"
+    );
+    assert!(!err.contains("git ignores"), "it was made there: {err}");
+}
+
+/// Tests that read a variable of here go where the checkout's cargo config sets the same.
+#[test]
+fn a_variable_the_config_sets_too_keeps_no_test_here() {
+    let two = Two::alike("tests");
+    let ws = two.checkout("app");
+    std::fs::create_dir_all(ws.join(".cargo")).unwrap();
+    std::fs::write(ws.join(".cargo/config.toml"), "[env]\nAPP_DB = \"file\"\n").unwrap();
+    std::fs::write(
+        ws.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    println!(\"db={:?}\", std::env::var(\"APP_DB\"));\n}\n",
+    )
+    .unwrap();
+    let args = ["test", "--test", "it", "--", "--nocapture"];
+    for (value, goes) in [("file", true), ("other", false)] {
+        let mut c = two.cargo(&ws, &args);
+        let (code, out, err) = said(c.env("APP_DB", value));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(out.contains(&format!("db=Ok({value:?})")), "{out}\n{err}");
+        assert_eq!(err.contains(&sent()), goes, "{err}\n{}", two.why());
+    }
+}
+
 /// Tests that read a variable set only here stay here.
 #[test]
 fn a_test_that_reads_a_variable_of_here_stays() {

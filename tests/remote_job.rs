@@ -2047,15 +2047,27 @@ fn package_outside_the_workspace_equivalent_to_local() {
     package_equivalent_to_local("elsewhere");
 }
 
+/// One in a git checkout, whose paths are all kept.
+#[test]
+fn package_of_another_checkout_equivalent_to_local() {
+    package_equivalent_to_local("repo/crates/a");
+}
+
 /// The package under `at` in the test's root, `CARGO_HOME` being `cargo-home` there.
 fn package_equivalent_to_local(at: &str) {
     let r = Rig::new();
     let root = canon(r.pw.root.path());
     let home = root.join("cargo-home");
+    std::fs::create_dir_all(root.join("repo/.git")).unwrap();
     let pkg = registry_package(&root.join(at));
     let env = registry_env(&r, &pkg, &home);
     let args = registry_args(&r, &pkg, &env);
-    let kept = if at == "cargo-home" { &home } else { &pkg };
+    let repo = root.join("repo");
+    let kept = match at {
+        "cargo-home" => &home,
+        _ if at.starts_with("repo/") => &repo,
+        _ => &pkg,
+    };
     let elem = format!("--remap-path-prefix={}={}", s(kept), s(kept));
     assert!(args.contains(&elem), "its paths stay as they are: {args:?}");
     let parsed = parse(&args, &pkg);

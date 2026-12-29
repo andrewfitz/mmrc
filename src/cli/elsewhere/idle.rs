@@ -81,6 +81,40 @@ fn everywhere(name: &str) -> bool {
     NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+/// What the `[env]` of the cargo configs read in `dir` sets each variable to on another machine:
+/// `None` where that is another value there (a path relative to the config) or not known, as the
+/// config is none of those that go there (`goes`).
+fn config_env(
+    dir: &Path,
+    cargo_home: &Path,
+    goes: &dyn Fn(&Path) -> bool,
+) -> BTreeMap<String, Option<String>> {
+    let mut out = BTreeMap::new();
+    for file in crate::cargo_config::config_chain(dir, cargo_home) {
+        for (file, doc) in crate::cargo_config::with_includes(&file) {
+            let Some(env) = doc.get("env").and_then(|e| e.as_table_like()) else {
+                continue;
+            };
+            let goes = goes(&file);
+            for (name, value) in env.iter() {
+                // Cargo takes the first config that names it.
+                out.entry(name.to_string()).or_insert_with(|| {
+                    let relative = |t: &dyn toml_edit::TableLike| {
+                        (t.get("relative")).is_some_and(|r| r.as_bool() != Some(false))
+                    };
+                    let text = match value.as_table_like() {
+                        Some(t) if relative(t) => None,
+                        Some(t) => t.get("value").and_then(|v| v.as_str()),
+                        None => value.as_str(),
+                    };
+                    text.filter(|_| goes).map(str::to_string)
+                });
+            }
+        }
+    }
+    out
+}
+
 /// The one of `names` that `text` names in a string of its own (`"DATABASE_URL"`).
 fn names_one<'a>(text: &[u8], names: &'a BTreeSet<Vec<u8>>) -> Option<&'a Vec<u8>> {
     let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
@@ -492,7 +526,7 @@ impl Idle {
         let tests = self.kind == Kind::Tests;
         let (mut unsent, mut left) = (BTreeSet::new(), BTreeMap::new());
         if tests {
-            unsent = self.unsent(&r.spec.env);
+            unsent = self.unsent(&r);
             for root in &roots {
                 ignored(root, &r.target_dir, &mut left)?;
             }
@@ -558,13 +592,27 @@ impl Idle {
         Ok(r)
     }
 
-    /// The variables set here that neither go along nor are on every machine.
-    fn unsent(&self, sent: &[(String, String)]) -> BTreeSet<Vec<u8>> {
+    /// The variables set here that neither go along with `r` nor are on every machine, nor are
+    /// set there to the same by a cargo config that goes along.
+    fn unsent(&self, r: &RunRequest) -> BTreeSet<Vec<u8>> {
+        let home = crate::cargo_config::cargo_home(&|k| std::env::var_os(k));
+        let goes =
+            |file: &Path| mirrored(file).is_ok_and(|at| r.spec.files.iter().any(|f| f.path == at));
+        let set = config_env(&self.job.dir, &home, &goes);
         std::env::vars_os()
-            .filter_map(|(k, _)| k.into_string().ok())
-            .filter(|k| !everywhere(k) && !sent.iter().any(|(s, _)| s == k))
-            .map(String::into_bytes)
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v)))
+            .filter(|(k, v)| {
+                let same = (set.get(k)).is_some_and(|s| s.as_deref() == v.to_str());
+                !same && !everywhere(k) && !r.spec.env.iter().any(|(s, _)| s == k)
+            })
+            .map(|(k, _)| k.into_bytes())
             .collect()
+    }
+
+    /// Those of the changed `files` that are the project's: git does not ignore them.
+    fn of_checkout(&self, files: &[String]) -> Vec<String> {
+        let ignored = crate::away::ignored_of(&self.root, files);
+        (files.iter().filter(|f| !ignored.contains(*f)).cloned()).collect()
     }
 
     /// Run it there, and here too if it may do something else here.
@@ -578,6 +626,20 @@ impl Idle {
             ..There::default()
         };
         let note = |what, why: &str| Notes::note(&self.state, &self.known, what, there, why);
+        let end = match end {
+            RunEnd::Wrote(files, code) => match self.of_checkout(&files) {
+                // Nothing of the project's: what tests make for themselves.
+                none if none.is_empty() => {
+                    eprintln!(
+                        "mmrc: the files that git ignores and it wrote stay on {to} ({})",
+                        some_of(&files)
+                    );
+                    RunEnd::Exit(code)
+                }
+                files => RunEnd::Wrote(files, code),
+            },
+            end => end,
+        };
         match end {
             RunEnd::Exit(0) => {
                 note(Outcome::Fine, "");
@@ -601,29 +663,33 @@ impl Idle {
                         lacks: &missing.what,
                         sure: missing.sure,
                     };
-                    let why = format!("it failed on {to} and not here");
+                    let error = said.error().map_or(String::new(), |e| format!(": {e}"));
+                    let why = format!("it failed on {to} and not here{error}");
                     Notes::note(&self.state, &self.known, Outcome::OnlyThere, there, &why);
                 } else if no_compile {
                     note(Outcome::SameError, "");
                 }
                 Some(here)
             }
-            RunEnd::Wrote(files) => {
-                let first = files.first().map_or("", |f| f);
-                let more = match files.len() {
-                    0 | 1 => String::new(),
-                    n => format!(" and {} more", n - 1),
-                };
+            // Cargo brings it up to date once, after a manifest changed.
+            RunEnd::Wrote(files, _) if files.iter().all(|f| is_lock(f)) => {
+                let some = some_of(&files);
+                eprintln!("mmrc: it updates {some}: running it here");
+                note(Outcome::Stayed, &format!("it updates {some}"));
+                Some(self.job.run_here())
+            }
+            RunEnd::Wrote(files, _) => {
+                let some = some_of(&files);
                 eprintln!(
-                    "mmrc: it changes files of the checkout ({first}{more}): running it here, \
-                     as from now on"
+                    "mmrc: it changes files of the checkout ({some}): running it here, as from \
+                     now on"
                 );
-                note(Outcome::Writes, &format!("it changes {first}{more}"));
+                note(Outcome::Writes, &format!("it changes {some}"));
                 Some(self.job.run_here())
             }
             RunEnd::NotStarted(why) => {
                 eprintln!("mmrc: not there ({why}): running it here");
-                note(Outcome::OnlyThere, &format!("{to}: {why}"));
+                note(Outcome::NotStarted, &format!("{to}: {why}"));
                 None
             }
             // It says nothing about the command.
@@ -637,6 +703,34 @@ impl Idle {
             }
         }
     }
+}
+
+/// `text` without the sequences that color it.
+fn without_colors(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        out.push_str(
+            p.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+                .get(1..)
+                .unwrap_or(""),
+        );
+    }
+    out
+}
+
+/// The first of `files`, and how many more.
+fn some_of(files: &[String]) -> String {
+    let first = files.first().map_or("", |f| f);
+    match files.len() {
+        0 | 1 => first.to_string(),
+        n => format!("{first} and {} more", n - 1),
+    }
+}
+
+/// Whether `file` is a lock file of cargo's.
+fn is_lock(file: &str) -> bool {
+    file.rsplit('/').next() == Some("Cargo.lock")
 }
 
 /// What the machine a command failed on lacks of the tools and libraries builds need.
@@ -732,6 +826,17 @@ impl Said {
         self.tail.drain(..keep);
     }
 
+    /// The first error it told, in short: a compiler's, else a failed test's.
+    fn error(&self) -> Option<String> {
+        let said = without_colors(&self.end());
+        let line = |is: &dyn Fn(&str) -> bool| said.lines().map(str::trim).find(|l| is(l));
+        let told = line(&|l| l.starts_with("error"))
+            .filter(|l| !l.contains("test failed") && !l.contains("test run failed"))
+            .or_else(|| line(&|l| l.contains("panicked at")))
+            .or_else(|| line(&|l| l.starts_with("error")))?;
+        Some(told.chars().take(160).collect())
+    }
+
     /// The end of what it said.
     fn end(&self) -> String {
         let of = |all: &Vec<u8>| {
@@ -783,6 +888,36 @@ mod tests {
         for no in ["", "DB_URL", r#""DB_URL_2""#, r#""no DB_URL""#, r#"""#] {
             assert!(!has(no), "{no}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_goes_along_sets_its_variables_there() {
+        let td = tempfile::tempdir().unwrap();
+        let top = td.path().canonicalize().unwrap();
+        let (home, dir) = (top.join("home"), top.join("co/a"));
+        for d in [home.clone(), top.join("co/.cargo"), dir.join(".cargo")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let own = dir.join(".cargo/config.toml");
+        std::fs::write(
+            &own,
+            "[env]\nSTORE = \"file\"\nFORCED = { value = \"1\", force = true }\n\
+             AT = { value = \"x\", relative = true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            top.join("co/.cargo/config.toml"),
+            "[env]\nSTORE = \"other\"\nAT = \"y\"\nUP = \"up\"\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("config.toml"), "[env]\nMINE = \"m\"\n").unwrap();
+        let of = |goes: &dyn Fn(&Path) -> bool| config_env(&dir, &home, goes);
+        let set = of(&|f| !f.starts_with(&home));
+        let is = |k: &str| set[k].as_deref();
+        assert_eq!((is("STORE"), is("FORCED")), (Some("file"), Some("1")));
+        assert_eq!((is("AT"), is("UP"), is("MINE")), (None, Some("up"), None));
+        assert_eq!(of(&|f| f != own)["STORE"], None, "the first one counts");
     }
 
     #[test]
@@ -937,6 +1072,38 @@ mod tests {
         }
         s.look(b"the end", false);
         assert!(s.end().len() == SAID_MOST + 1 && s.end().trim_end().ends_with("the end"));
+    }
+
+    #[test]
+    fn the_first_error_is_told() {
+        let of = |out: &str, err: &str| {
+            let mut s = Said::default();
+            s.look(out.as_bytes(), false);
+            s.look(err.as_bytes(), true);
+            s.error()
+        };
+        let e = of(
+            "",
+            "warning: x\n\u{1b}[1merror[E0432]\u{1b}[0m: no `a`\nerror: two\n",
+        );
+        assert_eq!(e.as_deref(), Some("error[E0432]: no `a`"));
+        let e = of(
+            "thread 'a' panicked at a.rs:1:2:\n",
+            "error: test failed, to rerun\n",
+        );
+        assert_eq!(e.as_deref(), Some("thread 'a' panicked at a.rs:1:2:"));
+        assert_eq!(
+            of("", "error: test failed\n").as_deref(),
+            Some("error: test failed")
+        );
+        assert_eq!(of("ok", ""), None);
+        assert_eq!(
+            of("", &format!("error: {}", "é".repeat(400)))
+                .unwrap()
+                .chars()
+                .count(),
+            160
+        );
     }
 
     #[test]

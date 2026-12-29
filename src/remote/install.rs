@@ -55,7 +55,7 @@ fn rustup_want(local: &Toolchain) -> Result<(String, Option<Vec<String>>), SyncF
     let origin = crate::toolchain::origin(local);
     if let ToolchainOrigin::Rustup { toolchain } = &origin {
         return Ok((
-            crate::setup::want_for(toolchain, &local.release),
+            crate::setup::want_there(toolchain, &local.release, &local.sysroot),
             crate::setup::wanted_components(&local.sysroot),
         ));
     }

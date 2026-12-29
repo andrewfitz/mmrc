@@ -1128,7 +1128,6 @@ pub fn prepare_with_hint(
     if (env_deps.iter()).any(|k| peer_sets(k) && !set_by_script(k, &by_script)) {
         return Err(PEER_SETS_ENV);
     }
-    let env = env_for_peer(&unit.env, &env_deps, env_allow, &by_script);
 
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     files.extend(a.input.clone());
@@ -1202,8 +1201,18 @@ pub fn prepare_with_hint(
         .chain(homes)
         .filter_map(|d| collapse(d))
         .collect();
+    let package = manifest_dir.as_deref().and_then(collapse);
+    let in_package = |p: &Path| {
+        (package.as_ref()).is_some_and(|d| collapse(p).is_some_and(|p| p.starts_with(d)))
+    };
     let mut to_read: Vec<PathBuf> = files.iter().filter(|p| is_source(p)).cloned().collect();
     while let Some(source) = to_read.pop() {
+        // One this machine sets would read as unset there.
+        for k in named::vars_of(&source, hc) {
+            if !peer_sets(&k) && !env_deps.contains(&k) && var(&k).is_some() {
+                env_deps.push(k);
+            }
+        }
         let mut read: Vec<PathBuf> = Vec::new();
         for (p, dir) in named::named_by(&source, &var, hc) {
             if !dir {
@@ -1220,6 +1229,11 @@ pub fn prepare_with_hint(
                 continue;
             }
             read.extend(all);
+        }
+        // The package's own go anyway; of a source outside it nothing else tells its modules.
+        if !in_package(&source) {
+            let modules = named::modules_of(&source, hc).into_iter();
+            read.extend(modules.filter(|p| p.is_file()));
         }
         for p in read {
             if files.contains(&p) || collapse(&p).is_some_and(|c| files.contains(&c)) {
@@ -1355,6 +1369,7 @@ pub fn prepare_with_hint(
             .filter_map(|o| o.parent().map(Path::to_path_buf)),
     );
     let dirs = strings(dirs.into_iter())?;
+    let env = env_for_peer(&unit.env, &env_deps, env_allow, &by_script);
 
     let spec = JobSpec {
         toolchain: tc.fingerprint,
@@ -3890,7 +3905,13 @@ mod tests {
         let plain = crate::sys::fs::simplified;
         let (w, t) = (plain(&w), plain(&t));
         let p = w.join("p");
-        for d in ["p/src", "shared/far", "vectors/in", "data/dict"] {
+        for d in [
+            "p/src",
+            "shared/far",
+            "shared/rows",
+            "vectors/in",
+            "data/dict",
+        ] {
             std::fs::create_dir_all(w.join(d)).unwrap();
         }
         let away = w.parent().unwrap().join("away.txt");
@@ -3898,6 +3919,8 @@ mod tests {
         let lib = format!(
             r#"const A: &str = include_str!("../../shared/a.txt");
 #[path = "../../shared/m.rs"] mod m;
+macro_rules! t {{ ($n:ident, $p:literal) => {{ #[path = $p] mod $n; }} }}
+t!(rows, "../../shared/rows/mod.rs");
 const G: &str = include_str!("../../shared/gone.txt");
 macro_rules! v {{ ($f:expr) => {{ include_str!(concat!("../../vectors/in/", $f)) }} }}
 macro_rules! w {{ ($f:expr) => {{ include_str!(concat!("../../", $f)) }} }}
@@ -3915,6 +3938,13 @@ const E: &str = include_str!(concat!(
             ("shared/a.txt", "a"),
             ("shared/m.rs", r#"const B: &str = include_str!("b.txt");"#),
             ("shared/b.txt", "b"),
+            ("shared/rows/mod.rs", "mod device;"),
+            (
+                "shared/rows/device.rs",
+                "const R: &str = include_str!(\"r.txt\"); const S: &str = env!(\"SITE\");",
+            ),
+            ("shared/rows/r.txt", "r"),
+            ("shared/rows/other.rs", "nobody names it"),
             ("shared/c.txt", "nobody names it"),
             ("vectors/in/d.json", "a macro may"),
             ("vectors/e.json", "nobody names it"),
@@ -3931,6 +3961,8 @@ const E: &str = include_str!(concat!(
                 ("CARGO_MANIFEST_DIR", p.to_str().unwrap()),
                 ("DATA_DIR", data.to_str().unwrap()),
                 ("ABOVE", w.to_str().unwrap()),
+                ("SITE", "of the module"),
+                ("UNREAD", "no source names it"),
             ];
             let mut unit = unit_raw(&w, argv, &env);
             unit.roots.src = Some(w.clone());
@@ -3961,11 +3993,16 @@ const E: &str = include_str!(concat!(
             "shared/b.txt",
             "shared/far/e.txt",
             "shared/m.rs",
+            "shared/rows/device.rs",
+            "shared/rows/mod.rs",
+            "shared/rows/r.txt",
             "vectors/in/d.json",
         ];
         assert_eq!(sent, want.map(PathBuf::from));
         assert!(!job.spec.inputs.iter().any(|i| i.path.ends_with("away.txt")));
         assert!(job.hint_left_out);
+        let var = |k: &str| lookup(&job.spec.env, k);
+        assert_eq!((var("SITE"), var("UNREAD")), (Some("of the module"), None));
     }
 
     /// A cargo-1.100-shaped target dir `t` and checkout `w` in a temp dir.
