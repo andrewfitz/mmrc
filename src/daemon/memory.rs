@@ -1051,6 +1051,24 @@ fn p95(samples: &VecDeque<u64>) -> Option<u64> {
     s.get(rank - 1).copied()
 }
 
+/// Samples a class needs before one of them can be an outlier ([`likely_peak`]).
+const OUTLIER_SAMPLES: usize = 5;
+
+/// The [`p95`] of `samples`, less one outlier: of [`OUTLIER_SAMPLES`] or more, the largest does
+/// not count when it is over twice the next. Of fewer than 20 samples the p95 is the largest,
+/// so one odd peak would be kept free for every such compile. (Seen: one of 16.5 GiB among 13
+/// of up to 6.5, and 106 compiles waiting for memory with 11 GiB to have.) Two high ones count.
+fn likely_peak(samples: &VecDeque<u64>) -> Option<u64> {
+    let p = p95(samples)?;
+    if samples.len() < OUTLIER_SAMPLES {
+        return Some(p);
+    }
+    let mut s: Vec<u64> = samples.iter().copied().collect();
+    s.sort_unstable();
+    let (next, most) = (s[s.len() - 2], s[s.len() - 1]);
+    Some(if most / 2 > next { p.min(next) } else { p })
+}
+
 /// The peak RSS of recent compiles per [`UnitClass`], kept in `<dir>/rss-history` (postcard)
 /// and saved with the counters.
 #[derive(Debug)]
@@ -1129,11 +1147,11 @@ impl RssHistory {
     }
 
     /// The memory a compile of class `c` is predicted to need: the p95 (nearest rank) of its
-    /// samples; without any, the largest p95 of the same crate in another version, profile or
+    /// samples, less one outlier ([`likely_peak`]); without any, the largest of the same crate in another version, profile or
     /// set of features; without those, 1.5 GiB if it links (`linking`), else 1 GiB.
     pub fn predict(&self, c: &UnitClass, linking: bool) -> u64 {
         let g = self.lock();
-        if let Some(p) = g.by_class.get(c).and_then(|(v, _)| p95(v)) {
+        if let Some(p) = g.by_class.get(c).and_then(|(v, _)| likely_peak(v)) {
             return p;
         }
         let test = c.package.ends_with(" test");
@@ -1141,7 +1159,7 @@ impl RssHistory {
             .iter()
             .filter(|(k, _)| k.krate == c.krate && k.crate_types == c.crate_types)
             .filter(|(k, _)| k.package.ends_with(" test") == test)
-            .filter_map(|(_, (v, _))| p95(v))
+            .filter_map(|(_, (v, _))| likely_peak(v))
             .max()
             .unwrap_or(if linking {
                 DEFAULT_LINKING
@@ -1706,6 +1724,24 @@ pub(crate) mod tests {
             pressure_of_level(psi_level(&psi(40.0, 10.0))),
             Pressure::Critical
         );
+    }
+
+    /// One odd peak among samples that agree does not count; a second one like it does, and so
+    /// does the only high one of a few samples or one not far above the rest.
+    #[test]
+    fn one_outlier_is_not_predicted() {
+        let of = |v: &[u64]| likely_peak(&v.iter().copied().collect());
+        // The peaks of one crate's optimized build, in MiB.
+        let mut seen = vec![
+            6459, 4534, 16547, 5877, 6001, 4537, 6402, 4458, 6443, 4635, 5906, 6495, 5821, 4848,
+        ];
+        assert_eq!(of(&seen), Some(6495));
+        seen.push(15000);
+        assert_eq!(of(&seen), Some(16547));
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[100, 100, 100, 900]), Some(900), "too few to tell");
+        assert_eq!(of(&[100, 100, 100, 100, 200]), Some(200), "not over twice");
+        assert_eq!(of(&[100, 100, 100, 100, 202]), Some(100));
     }
 
     #[test]
