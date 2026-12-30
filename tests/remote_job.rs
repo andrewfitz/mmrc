@@ -496,12 +496,17 @@ fn an_rmeta_of_other_std_sources_comes_with_the_rest() {
     let r = Rig::new();
     let args = r.lib_args();
     let mut p = r.prepare(&args, None);
+    // They differ in rustc's own sources, not in std's: the peer looks for a toolchain that has
+    // what the client's has, and a machine may hold one release both with and without std's.
     let rust_src = r.tc.sysroot.join("lib/rustlib/src/rust");
-    if rust_src.is_dir() {
-        p.spec.args.remove(0);
+    let rustc_src = r.tc.sysroot.join("lib/rustlib/rustc-src/rust");
+    let at = usize::from(rust_src.is_dir());
+    if rustc_src.is_dir() {
+        p.spec.args.remove(at);
     } else {
-        let to = format!("--remap-path-prefix={}=/rustc/abc123", s(&rust_src));
-        p.spec.args.insert(0, to);
+        let hash = "a".repeat(40);
+        let remap = format!("--remap-path-prefix={}=/rustc-dev/{hash}", s(&rustc_src));
+        p.spec.args.insert(at, remap);
     }
     let mut sink = Sink::default();
     r.restore(&outputs(r.run(&p, &mut sink)));
@@ -2059,7 +2064,8 @@ fn package_equivalent_to_local(at: &str) {
     let root = canon(r.pw.root.path());
     let home = root.join("cargo-home");
     std::fs::create_dir_all(root.join("repo/.git")).unwrap();
-    let pkg = registry_package(&root.join(at));
+    // Part by part, as in [`registry_package`].
+    let pkg = registry_package(&at.split('/').fold(root.clone(), |p, part| p.join(part)));
     let env = registry_env(&r, &pkg, &home);
     let args = registry_args(&r, &pkg, &env);
     let repo = root.join("repo");

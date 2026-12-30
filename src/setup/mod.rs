@@ -5498,14 +5498,15 @@ mod tests {
     fn a_nightly_is_wanted_there_by_its_day() {
         let td = tempfile::tempdir().unwrap();
         let of = |t: &str| want_there(t, "1.94.0", td.path());
-        assert_eq!(of("nightly-aarch64-apple-darwin"), "nightly", "no manifest");
+        let here = format!("nightly-{}", crate::remote::server::host_triple());
+        assert_eq!(of(&here), "nightly", "no manifest");
         let dir = td.path().join("lib/rustlib");
         std::fs::create_dir_all(&dir).unwrap();
         let says = |text: &str| {
             std::fs::write(dir.join("multirust-channel-manifest.toml"), text).unwrap();
         };
         says("manifest-version = \"2\"\ndate = \"2026-12-22\"\n\n[pkg.cargo]\nversion = \"1\"\n");
-        assert_eq!(of("nightly-aarch64-apple-darwin"), "nightly-2026-12-22");
+        assert_eq!(of(&here), "nightly-2026-12-22");
         assert_eq!(of("beta"), "beta-2026-12-22");
         assert_eq!(of("nightly-2026-01-01"), "nightly-2026-01-01");
         assert_eq!(of("stable"), "1.94.0");
