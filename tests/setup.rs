@@ -3398,7 +3398,7 @@ fn setup_offers_agent_pointer_once() {
     let after = std::fs::read_to_string(&md).unwrap();
     assert!(after.starts_with(mine), "{after}");
     assert_eq!(pointer(&after), 1, "{after}");
-    assert_eq!(after.lines().count(), mine.lines().count() + 7, "{after}");
+    assert_eq!(after.lines().count(), mine.lines().count() + 8, "{after}");
     let o = w.setup(&["--yes"], "");
     assert_eq!(std::fs::read_to_string(&md).unwrap(), after);
     assert!(

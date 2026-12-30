@@ -23,6 +23,7 @@ pub mod dev;
 pub mod envutil;
 pub mod extras;
 pub mod farm;
+pub mod features;
 pub mod fetch;
 pub mod firewall;
 pub mod fsutil;

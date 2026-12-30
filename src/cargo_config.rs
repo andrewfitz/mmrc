@@ -1237,6 +1237,26 @@ pub fn sets_build_place(
         .any(|(_, d)| get(d, "build.target-dir").is_some() || get(d, "build.build-dir").is_some())
 }
 
+/// Whether a config of `cargo <args>` run in `cwd` says whose features count
+/// (`resolver.feature-unification`) or for what platform it builds (`build.target`), or has
+/// `[unstable]` settings, which a stable cargo ignores until it is told it is a nightly one.
+pub fn keeps_its_features(
+    args: &[std::ffi::OsString],
+    cwd: &Path,
+    getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    let has = |d: &toml_edit::DocumentMut, table: &str, key: &str| {
+        (d.get(table).and_then(toml_edit::Item::as_table_like)).is_some_and(|t| t.contains_key(key))
+    };
+    docs_of(args, cwd, &cargo_home(getenv))
+        .iter()
+        .any(|(_, d)| {
+            has(d, "resolver", "feature-unification")
+                || has(d, "build", "target")
+                || d.contains_key("unstable")
+        })
+}
+
 /// The targets a config of `cargo <args>` run in `cwd` builds for (`build.target`), if one says.
 pub fn build_targets(
     args: &[std::ffi::OsString],

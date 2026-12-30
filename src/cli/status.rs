@@ -826,8 +826,7 @@ fn here_report(h: &Here, now_ms: u64) -> String {
         }
         if !b.queued.is_empty() {
             r.push_str(&format!(
-                "  queued   {} (longest wait {} s): nothing to do. They will proceed. Avoid \
-                 starting more builds in parallel\n",
+                "  queued   {} (longest wait {} s): nothing to do. They will proceed. mmrc does the throttling\n",
                 b.queued.join(", "),
                 b.oldest_wait_secs
             ));
@@ -1221,8 +1220,7 @@ mod tests {
         let want = [
             "build      /w/ws (target /w/ws/target)",
             "  running  app: nothing to do",
-            "  queued   core_lib, gen (longest wait 42 s): nothing to do. They will proceed. Avoid \
-             starting more builds in parallel",
+            "  queued   core_lib, gen (longest wait 42 s): nothing to do. They will proceed. mmrc does the throttling",
             "  follows  macros: an identical compile led by /w/other. Nothing to do. Do not cancel it",
             "  waiting  big_dep for office-mac only, as placement says: nothing to do. `mmrc send \
              release` compiles waiting units here",

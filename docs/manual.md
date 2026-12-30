@@ -288,7 +288,7 @@ The builds of the checkout you are in, unit by unit, with what to do:
 $ mmrc status --here
 build      ~/src/app (target ~/src/app/target)
   running  app: nothing to do
-  queued   core_lib, gen (longest wait 42 s): nothing to do. They will proceed. Avoid starting more builds in parallel
+  queued   core_lib, gen (longest wait 42 s): nothing to do. They will proceed. mmrc does the throttling
   follows  macros: an identical compile led by ~/src/app-2. Nothing to do. Do not cancel it
   waiting  big_dep for office-mac only, as placement says: nothing to do. `mmrc send release` compiles waiting units here
   remote   baker compiling on desktop: nothing to do
@@ -311,6 +311,8 @@ one of `pool_size` (8) and holds it until cargo exits. So parallel runs in one c
 wait on cargo's target-dir lock, and they usually find a warm dir. When all of them are held for
 3 s, it takes one more, up to twice `pool_size`. It waits when those are held too. While less than
 10% of the drive is free, the pool does not grow, and the run waits for one of the first `pool_size`.
+All checkouts together are limited then too: a new run waits while they hold twice `pool_size` slots,
+or `pool_size` with less than 5% free. After 10 minutes it builds all the same.
 Outputs are in the leased dir, not in `./target`. Use `mmrc cargo run`, `mmrc cargo test` or the
 paths in `--message-format=json`.
 
@@ -1291,10 +1293,10 @@ default: as cargo asks) or `fast`.
 
 ```
 $ mmrc dev fast
-fast for this machine's builds: development builds have front-end threads on free cores, workspace crates at opt-level 0 or, where tests run long, 1, debug info for backtraces only. Release builds are untouched.
+fast for this machine's builds: development builds have front-end threads on free cores, workspace crates at opt-level 0 or, where tests run long, 1, debug info for backtraces only, one feature set for the whole workspace. Release builds are untouched.
 
 $ mmrc dev fast opt-level=1 opt-level.codec=3 --dir ~/src/app
-fast opt-level=1 opt-level.codec=3 for builds under ~/src/app: development builds have front-end threads on free cores, workspace crates at opt-level 1, debug info for backtraces only, codec at opt-level 3. Release builds are untouched.
+fast opt-level=1 opt-level.codec=3 for builds under ~/src/app: development builds have front-end threads on free cores, workspace crates at opt-level 1, debug info for backtraces only, one feature set for the whole workspace, codec at opt-level 3. Release builds are untouched.
 
 $ mmrc dev default --dir ~/src/app
 removed the choice for ~/src/app
@@ -1306,6 +1308,7 @@ removed the choice for ~/src/app
 | `opt-level.<crate>=<the same>` | | one crate, whatever it belongs to |
 | `debug=<0\|line-tables-only\|limited\|full\|keep>` | at most `line-tables-only` | the debug info of every crate |
 | `threads=<on\|off>` | `on` | rustc's front end on several threads |
+| `features=<workspace\|keep>` | `workspace` | one feature set for all builds of a workspace |
 
 A crate named in the project's `[profile.dev.package.<crate>]` keeps the `opt-level` and `debug`
 given there: only `opt-level.<crate>` changes it. `keep` leaves what the project's profile says. `CARGO_PROFILE_DEV_OPT_LEVEL` and
@@ -1327,6 +1330,21 @@ mmrc uses `MMRC_DEV` first, for one build (`MMRC_DEV="fast opt-level=1"`). Then 
 folder choice, then this machine's choice. mmrc adds its options after cargo's, where rustc lets them
 win. Cargo's own record of a unit does not change. So after a switch, a crate is compiled with the new
 options when cargo next compiles it, not at once.
+
+**One feature set.** Cargo picks a dependency's features from the packages a command names. So
+`cargo check -p a` and `cargo check -p b` can build the same crate twice, and every crate above it.
+In fast mode all packages of the workspace pick them, whatever the command names. Every command then
+uses the builds of `cargo build --workspace`. One command can build more crates than before. All
+commands together build fewer.
+
+This holds for `build`, `check`, `clippy`, `test`, `run`, `doc` and `nextest run` through
+`mmrc cargo` or the `cargo` shim, with cargo 1.88 or newer. These builds keep cargo's own choice:
+release builds and other profiles, `--no-default-features`, builds for a named target, and projects
+whose cargo config sets `resolver.feature-unification`, `build.target` or `[unstable]`.
+
+A package can compile here only because another one turns on a feature that it needs. Check that with
+`MMRC_DEV="fast features=keep" cargo check -p <package>`. Use `features=keep` for a workspace whose
+packages need features that exclude each other.
 
 **Threads.** When a compile starts, it gets as many front-end threads as the machine has free cores, up
 to eight. Each thread takes its core from the same jobserver as rustc's code generation. The unit's key
@@ -1777,7 +1795,7 @@ While a compile waits more than 5 s, the wrapper prints a line on cargo's stderr
 line when the wait ends:
 
 ```
-mmrc: serde and 6 more: queued 12 s for a compile slot, 3 of 9, ~40 s. 8 of 8 slots busy, 4 builds. Nothing to do. This build will proceed. Avoid starting more builds in parallel
+mmrc: serde and 6 more: queued 12 s for a compile slot, 3 of 9, ~40 s. 8 of 8 slots busy, 4 builds. Nothing to do. This build will proceed. mmrc does the throttling
 mmrc: serde: got a compile slot after 40 s (was 3 of 9, ~40 s)
 ```
 

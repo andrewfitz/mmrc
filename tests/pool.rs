@@ -67,7 +67,8 @@ fn slots(home: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(home.join("pools")) else {
         return v;
     };
-    for ck in rd.flatten() {
+    // Beside the pools lie mmrc's own lock files.
+    for ck in rd.flatten().filter(|e| e.path().is_dir()) {
         for s in std::fs::read_dir(ck.path()).unwrap().flatten() {
             let n = s.file_name().to_string_lossy().into_owned();
             if n.starts_with("slot-") && !n.contains('.') && s.path().join("debug").exists() {

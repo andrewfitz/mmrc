@@ -7,6 +7,21 @@ The build continues when the daemon cannot answer.
 If `mmrc` is not on `PATH`, run `~/.mmrc/bin/mmrc` or the absolute path in
 `$CARGO_HOME/config.toml`. On Windows, use `mmrc.exe` when the path requires it.
 
+## Let mmrc manage the builds
+
+mmrc does all throttling and distribution. It limits compiles by slots and memory, queues the
+rest, and spreads them over every machine in the farm. Run the cargo command you need, when you
+need it, and let mmrc do the rest. This holds with many agents building at once.
+
+- Do not write scripts, wrappers, queues, locks or watchers to manage builds or machines.
+- Do not set `-j`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` or `--test-threads` to throttle, and
+  do not use `nice`. Set test threads only when a test is wrong in parallel.
+- Do not keep builds on this machine. `mmrc send here`, `MMRC_LOCAL_COMPILES` and
+  `MMRC_OFFLOAD=off` are the user's to choose.
+- Do not pick a machine, or copy sources to one over `ssh`, to spread the load.
+- Do not check load, memory or slots first, take turns with other agents, or stop their builds.
+- If mmrc seems to place work badly, tell the user what `mmrc status` shows. Do not work around it.
+
 ## Is it set up?
 
 A repository needs no mmrc files. `mmrc setup` points cargo at mmrc in
@@ -28,9 +43,7 @@ A project or environment can bypass mmrc.
 - `MMRC_DISABLE=1` is the one way to bypass mmrc on purpose.
 - The machine may need `mmrc setup`.
 
-Run `mmrc doctor`. Tell the user what it reports. Do not change these settings.
-
-Plain `cargo` works best with `~/.mmrc/bin/cargo` first on `PATH`. Another cargo still uses
+Run `mmrc doctor`. Tell the user what it reports. Do not change these settings. Plain `cargo` works best with `~/.mmrc/bin/cargo` first on `PATH`. Another cargo still uses
 mmrc for compiles. Test binaries, rustdoc and commands for other platforms need the shim.
 
 ## Building
@@ -44,9 +57,7 @@ Use the normal commands.
     cargo doc
 
 Use any number of checkouts and worktrees. Cargo writes final outputs to `target/` or
-`CARGO_TARGET_DIR`.
-
-After `mmrc setup --build-dir`, intermediate `deps/` and `build/` files use the storage
+`CARGO_TARGET_DIR`. After `mmrc setup --build-dir`, intermediate `deps/` and `build/` files use the storage
 folder. Final outputs stay in `target/<profile>/`. Use `--message-format=json` to read
 artifact paths.
 
@@ -69,7 +80,6 @@ set it or pass `--test-threads`. A project runner remains in force. Build script
 `NUM_JOBS` and a bounded jobserver.
 
 `mmrc offload tests` can run tests on an idle machine. A failed remote run runs here again.
-Use `MMRC_OFFLOAD=off` to keep the command here.
 
 Name another target with `cargo test --target <triple>`. mmrc sends supported commands to a
 machine for that platform. Without one, mmrc cross-compiles when the local tools support it.
@@ -93,9 +103,8 @@ Keep `RUSTFLAGS`, features, profile, target and toolchain consistent. `check`, `
 Use `cargo test --workspace` for the whole graph. Use `-p` for one crate. Parallel builds
 share identical compiles. The second build waits for the first result.
 
-Run `mmrc status --json` before you start another build. Read `slots_total`, `slots_in_use`,
-`waiting`, `builds` and `peers`. Run `mmrc send [--json]` to inspect placement rules. Placement choices
-belong to the user. Report a build that waits for a selected machine. Do not override it.
+Placement choices belong to the user (`mmrc send --json` shows them). Report a build that waits
+for a selected machine. Do not override it.
 
 ## Notices
 
@@ -107,9 +116,9 @@ and the action. In most cases you do nothing.
 |---|---|---|
 | `waiting N s for an identical compile led by DIR` | Another build compiles the same unit. | None. Do not cancel the build. |
 | `Leader made no progress for N s` | That build seems stuck. | None. A waiting build takes the compile over. |
-| `queued N s for a compile slot, K of M` or `waiting for memory` | The machine is busy. | None. Do not start more builds in parallel. |
+| `queued N s for a compile slot, K of M` or `waiting for memory` | The machine is busy. | None. mmrc runs it when there is room. |
 | `waiting N s on STEP` | Cargo downloads dependencies. | None. |
-| `waiting N s for a free target dir` | Other `mmrc cargo` runs use every pooled directory. | None. Do not start more in parallel. |
+| `waiting N s for a free target dir` | Other `mmrc cargo` runs use every pooled directory. | None. It starts when one is free. |
 | `compiling on PEER` | Another machine compiles this unit. | None. |
 | `waiting N s for PEER to take it` | `MMRC_LOCAL_COMPILES` keeps the unit off this machine. | None. |
 | `compiles wait for MACHINE, ..., as a placement rule says` | A rule of the user selects a machine that cannot take the unit. | Tell the user. Do not override the rule. The line names the commands that end it. |
@@ -118,7 +127,7 @@ and the action. In most cases you do nothing.
 | `the daemon is restarting` | mmrc restarts or upgrades. | None. |
 | `unmanaged mode (...)` | rustc runs without the cache. | None. If it repeats, run `mmrc doctor`. |
 | `no TARGET machine in the farm` | No connected machine has that platform. | Tell the user what the line says to install. |
-| `disk low` or `waiting N s for disk space` | The drive is almost full. mmrc frees space. | None. Do not start more builds. |
+| `disk low` or `waiting N s for disk space` | The drive is almost full. mmrc frees space. | None. |
 | `the storage folder DIR is missing` or `has not answered for N s` | The storage drive is unplugged or does not answer. | Tell the user. Only the user can answer a system dialog. |
 | `cargo's rustc-wrapper is ...` or `copied between drives` | The setup changed, or can be faster. | Tell the user. |
 | any other `mmrc:` line | mmrc reports a step or a fallback. | None. If the build fails, see [Troubleshooting](#troubleshooting). |
@@ -132,7 +141,6 @@ finishes.
 
 Do not run `cargo clean`, delete `target/`, or change `CARGO_TARGET_DIR` to work around mmrc.
 The cache is outside `target/`.
-
 Do not clear `RUSTC_WRAPPER`, set `RUSTC`, or set `MMRC_DISABLE` unless the user requests it.
 Do not edit mmrc settings or the keys that setup writes to cargo's config.
 
@@ -152,15 +160,11 @@ and reclaimed target directories. Use `--json` for the structured fields.
 ## Troubleshooting
 
 Run `mmrc doctor` when a build bypasses mmrc, a daemon is unreachable or a result looks stale.
-Show the output to the user.
-
-Run `mmrc status --here` when a build waits. It names the unit and the reason.
+Show the output to the user. When a build waits, `mmrc status --here` names the unit and why.
 
 Use `mmrc cargo` when cargo reports `Blocking waiting for file lock on build directory`.
-Wait when cargo reports a package-cache lock.
-
-Keep commands consistent when every build recompiles. Check `RUSTFLAGS`, features, profile,
-target and toolchain.
+Wait when cargo reports a package-cache lock. When every build recompiles, check that
+`RUSTFLAGS`, features, profile, target and toolchain stay the same.
 
 mmrc can reclaim target directories after idle time. Build again. The cache restores units
 that still match.
@@ -175,6 +179,7 @@ Set these variables only when the user requests them.
     MMRC_DISABLE=1                 plain rustc with no cache or limit
     MMRC_NOTICES=0                 hide `mmrc:` notices for one command
     MMRC_SEND_TO=<names>           send this build only to named machines
+    MMRC_OFFLOAD=off               run tests only here
     MMRC_LOCAL_COMPILES=<N|all>    keep at most N compiles here
     MMRC_INCREMENTAL=<mode>        use cache-first or off for workspace crates
     MMRC_DIR, MMRC_CONFIG, MMRC_SOCKET   choose another state dir, config or socket

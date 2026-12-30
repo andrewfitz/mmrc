@@ -195,7 +195,9 @@ How workspace crates build (the user's call):
                                  crates at opt-level 0 (or 1, where that is measured to be
                                  faster with their tests), debug info for backtraces. Settings:
                                  opt-level=<0-3|s|z|keep>, opt-level.<crate>=<the same>,
-                                 debug=<0|line-tables-only|limited|full|keep>, threads=on|off.
+                                 debug=<0|line-tables-only|limited|full|keep>, threads=on|off,
+                                 features=workspace|keep (one feature set for all of a
+                                 workspace's builds, or as each command picks them).
                                  Release builds are never touched
   mmrc dev off [--dir <path>]  as cargo asks (the default)
   mmrc dev default [--dir <path>|--all]  remove the choice

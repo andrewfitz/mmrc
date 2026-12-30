@@ -7,7 +7,8 @@
 //!   run for so long that a level up is faster in all ([`Raised`]). Dependencies keep their level: they
 //!   are compiled once and run often. So does a crate the project gives a level of its own
 //!   (`[profile.dev.package.<crate>]`): it has a reason ([`Project`]);
-//! - debug info holds the lines backtraces need, not every variable and type.
+//! - debug info holds the lines backtraces need, not every variable and type;
+//! - every command of a workspace builds its crates with one feature set ([`crate::features`]).
 //!
 //! Every part can be set or kept as the project has it, for the machine, a directory, a build
 //! or a crate ([`Mode::parse`]). Release builds, and every profile with a dir of its own, are
@@ -69,6 +70,8 @@ pub struct Settings {
     debug: Option<Level>,
     /// `threads`.
     threads: Option<bool>,
+    /// `features`: `workspace` (true), or `keep`.
+    features: Option<bool>,
 }
 
 /// A value of a profile's setting.
@@ -134,7 +137,9 @@ impl Choice for Mode {
     /// - `opt-level=<0|1|2|3|s|z|keep>`: the workspace's own crates (0);
     /// - `opt-level.<crate>=<the same>`: one crate, whatever it belongs to;
     /// - `debug=<0|line-tables-only|limited|full|keep>`: debug info (at most line-tables-only);
-    /// - `threads=<on|off>`: the front end's threads (on).
+    /// - `threads=<on|off>`: the front end's threads (on);
+    /// - `features=<workspace|keep>`: one feature set for the workspace ([`crate::features`]), or
+    ///   those of the packages a command names (workspace).
     fn parse(s: &str) -> Result<Mode, String> {
         let mut words = s.split([' ', ',']).filter(|w| !w.is_empty());
         match words.next() {
@@ -161,6 +166,13 @@ impl Choice for Mode {
                         _ => return Err(format!("{w}: give on or off")),
                     })
                 }
+                "features" => {
+                    set.features = Some(match value {
+                        "workspace" => true,
+                        "keep" => false,
+                        _ => return Err(format!("{w}: give workspace or keep")),
+                    })
+                }
                 _ => match name.strip_prefix("opt-level.") {
                     Some(krate)
                         if !krate.is_empty()
@@ -172,8 +184,8 @@ impl Choice for Mode {
                     }
                     _ => {
                         return Err(format!(
-                            "{name}: the settings are opt-level, opt-level.<crate>, debug and \
-                             threads"
+                            "{name}: the settings are opt-level, opt-level.<crate>, debug, \
+                             threads and features"
                         ));
                     }
                 },
@@ -201,7 +213,11 @@ impl Choice for Mode {
             Some(Level::To(l)) if l == "0" => "no debug info".into(),
             Some(l) => format!("debug info: {l}"),
         };
-        let mut s = format!("development builds have {threads}, {opt}, {debug}");
+        let features = match set.features {
+            Some(false) => "features as each command picks them",
+            _ => "one feature set for the whole workspace",
+        };
+        let mut s = format!("development builds have {threads}, {opt}, {debug}, {features}");
         for (krate, l) in &set.crates {
             s.push_str(&match l {
                 Level::Keep => format!(", {krate} at its own opt-level"),
@@ -232,7 +248,17 @@ impl fmt::Display for Mode {
         if let Some(on) = set.threads {
             write!(f, " threads={}", if on { "on" } else { "off" })?;
         }
+        if let Some(on) = set.features {
+            write!(f, " features={}", if on { "workspace" } else { "keep" })?;
+        }
         Ok(())
+    }
+}
+
+impl Mode {
+    /// Whether a workspace's builds all have its one feature set ([`crate::features`]).
+    pub(crate) fn one_feature_set(&self) -> bool {
+        matches!(self, Mode::Fast(set) if set.features != Some(false))
     }
 }
 

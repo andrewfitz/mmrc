@@ -52,6 +52,79 @@ fn most(k: usize, space: Option<(u64, u64)>) -> usize {
     }
 }
 
+/// A drive with less than this share (percent) free is nearly full.
+const NEARLY_FULL_PERCENT: u64 = 5;
+
+/// The longest a run waits for its turn on a low drive: programs that never end (`cargo run` of
+/// a server) may hold every slot that counts.
+const TURN_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// The most slots all checkouts together may hold for another run to start, on a drive of
+/// `space`, with pools of `k`: no slot goes while it is held, nor what the cache shares with it,
+/// so on a low drive the held ones are what fills it. `None`: any number.
+fn most_held(k: usize, space: Option<(u64, u64)>) -> Option<usize> {
+    let (total, free) = space?;
+    let below = |percent| free < total / 100 * percent;
+    if below(NEARLY_FULL_PERCENT) {
+        Some(k.max(1))
+    } else if below(GROW_FREE_PERCENT) {
+        Some(grown(k))
+    } else {
+        None
+    }
+}
+
+/// The slots runs hold now, of every pool under `pool_root`.
+fn slots_held(pool_root: &Path) -> usize {
+    (std::fs::read_dir(pool_root).into_iter().flatten().flatten())
+        .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
+        .map(|e| {
+            let base = e.path();
+            (slot_numbers(&base).into_iter())
+                .filter(|i| base.join(format!("slot-{i}")).is_dir())
+                .filter(|i| held(&base.join(format!("slot-{i}.lock"))))
+                .count()
+        })
+        .sum()
+}
+
+/// Wait, at most `most_wait`, until fewer slots are held under `pool_root` than its drive has
+/// room for ([`most_held`] of `space()`). One run at a time goes on, so those that wait don't
+/// all take the one slot let go: the turn is kept until what this returns is dropped.
+fn wait_turn(
+    pool_root: &Path,
+    k: usize,
+    most_wait: Duration,
+    space: &dyn Fn() -> Option<(u64, u64)>,
+    notices: &dyn Fn(u64, u32) -> crate::notice::Waiting,
+) -> Option<File> {
+    most_held(k, space())?;
+    let started = Instant::now();
+    let turn = open_lock(&pool_root.join(".turn.lock")).ok()?;
+    let mut mine = false;
+    let mut waiting = None;
+    let mut pause = Duration::from_millis(50);
+    loop {
+        let now = space();
+        let most = most_held(k, now)?;
+        mine = mine || flock(&turn, crate::sys::LOCK_EX | crate::sys::LOCK_NB);
+        if mine && slots_held(pool_root) < most {
+            return Some(turn);
+        }
+        if started.elapsed() >= most_wait {
+            return None;
+        }
+        waiting.get_or_insert_with(|| {
+            notices(
+                now.map_or(0, |(_, free)| free),
+                u32::try_from(most).unwrap_or(u32::MAX),
+            )
+        });
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(RESCAN_MAX);
+    }
+}
+
 pub(crate) fn flock(f: &File, op: libc::c_int) -> bool {
     loop {
         match crate::sys::flock(f, op) {
@@ -792,6 +865,14 @@ fn run_cargo(
     // project with a rustc wrapper of its own gets cargo untouched.
     match inv.unwrap_or_else(|| crate::cli::cargo::invocation_args(args)) {
         Some((extra, named)) => {
+            let cwd = run_dir(args);
+            let spelled = crate::cargo_config::without_alias(&run_args, &cwd, &crate::fetch::env);
+            let run_args = if crate::features::wanted(&spelled, &cwd, &crate::config::paths().dir) {
+                c.envs(crate::features::ENV);
+                crate::features::with_args(&spelled)
+            } else {
+                run_args
+            };
             c.args(crate::cargo_config::with_config_args(&run_args, &extra));
             // The mmrc program, not the `cargo` link this runs as
             // ([`crate::service::mmrc_program`]). Not when something names mmrc already.
@@ -899,6 +980,11 @@ fn with_slot(args: &[OsString], t: &Path, keys: &[&str]) -> Vec<OsString> {
         .iter()
         .flat_map(|k| ["--config".into(), format!("{k}={}", v.trim()).into()])
         .collect();
+    with_configs(args, &cfg)
+}
+
+/// `args` with the `--config`s `cfg` where the cargo that builds reads them (see [`with_slot`]).
+pub(crate) fn with_configs(args: &[OsString], cfg: &[OsString]) -> Vec<OsString> {
     let after = match crate::fetch::subcommand(args) {
         Some((i, "clippy")) => Some(i),
         _ => nextest_run(args),
@@ -906,10 +992,10 @@ fn with_slot(args: &[OsString], t: &Path, keys: &[&str]) -> Vec<OsString> {
     match after {
         Some(i) => {
             let mut out = args.to_vec();
-            out.splice(i + 1..i + 1, cfg);
+            out.splice(i + 1..i + 1, cfg.iter().cloned());
             out
         }
-        None => crate::cargo_config::with_config_args(args, &cfg),
+        None => crate::cargo_config::with_config_args(args, cfg),
     }
 }
 
@@ -1814,14 +1900,27 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
         || root.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
+    // This run's turn on a low drive ([`wait_turn`]), until it has its slot, or has to wait for
+    // one of its own checkout's: the others go on meanwhile.
+    let turn = std::cell::RefCell::new(None);
     let notices = |busy: u32| {
+        drop(turn.take());
         crate::notice::Waiting::start(
             &state_dir,
             &name,
             crate::notice::WaitState::TargetDir { busy },
         )
     };
-    let max = most(k, crate::sys::fs::volume_space(&base));
+    // Not a run of a run in a slot (a test that builds): that one waits for this.
+    let space = || crate::sys::fs::volume_space(&pool_root);
+    if std::env::var_os(SLOT_ENV).is_none() {
+        let said = |free, most| {
+            let state = crate::daemon::slots::drive_state(free, most);
+            crate::notice::Waiting::start(&state_dir, &name, state)
+        };
+        turn.replace(wait_turn(&pool_root, k, TURN_WAIT, &space, &said));
+    }
+    let max = most(k, space());
     let leased = match &own {
         // A slot free now, else whichever is free first: a slot or the run's own dir.
         Some(own) if held => Ok(
@@ -1852,6 +1951,7 @@ fn pooled(args: &[OsString], inv: Option<Inv>, busy: Option<OwnDir>) -> i32 {
             })
         }
     };
+    drop(turn.take());
     let lease = match leased {
         Ok(Some(l)) => l,
         // Its own dir, free first.
@@ -2051,6 +2151,67 @@ mod tests {
         assert_eq!(most(8, Some((1000, 100))), grown(8));
         assert_eq!(most(8, None), grown(8));
         assert_eq!(most(0, Some((1000, 0))), 1);
+    }
+
+    #[test]
+    fn a_low_drive_takes_fewer_builds() {
+        assert_eq!(most_held(8, Some((1000, 100))), None);
+        assert_eq!(most_held(8, Some((1000, 99))), Some(grown(8)));
+        assert_eq!(most_held(8, Some((1000, 49))), Some(8));
+        assert_eq!(most_held(0, Some((1000, 0))), Some(1));
+        assert_eq!(most_held(8, None), None);
+    }
+
+    /// On a low drive a run waits while other checkouts hold the slots there is room for, goes
+    /// on once one is let go or the drive has room, and never waits for ever.
+    #[test]
+    fn a_run_waits_its_turn_on_a_low_drive() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("pools");
+        let quiet = |_: u64, _: u32| {
+            crate::notice::Waiting::start(
+                Path::new("/nonexistent"),
+                "x",
+                crate::daemon::slots::drive_state(0, 0),
+            )
+        };
+        let turn = |wait: u64, space: &dyn Fn() -> Option<(u64, u64)>| {
+            let t = Instant::now();
+            let got = wait_turn(&root, 1, Duration::from_millis(wait), space, &quiet);
+            (got, t.elapsed())
+        };
+        let low = || Some((1000, 1));
+        std::fs::create_dir(&root).unwrap();
+        assert!(turn(5000, &low).0.is_some(), "nothing is held");
+        let other = try_lease(&root.join("other"), 1).unwrap();
+        assert_eq!(slots_held(&root), 1);
+        let (got, took) = turn(300, &low);
+        assert!(got.is_none() && took >= Duration::from_millis(300));
+        // Room made meanwhile.
+        let since = Instant::now();
+        let freed = || {
+            Some((
+                1000,
+                if since.elapsed().as_millis() < 200 {
+                    1
+                } else {
+                    900
+                },
+            ))
+        };
+        let (got, took) = turn(20_000, &freed);
+        assert!(got.is_none() && took < Duration::from_secs(10));
+        // The other build ends; then one waiting run at a time.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(other);
+        });
+        let (got, _) = turn(20_000, &low);
+        assert!(got.is_some());
+        end.join().unwrap();
+        assert!(turn(200, &low).0.is_none(), "the turn is taken");
+        drop(got);
+        assert!(turn(5000, &low).0.is_some());
     }
 
     /// Slot dirs made in `base`.

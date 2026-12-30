@@ -47,6 +47,8 @@ pub fn main(args: &[OsString]) -> i32 {
         eprintln!("usage: mmrc run <binary> [args...]  (cargo's target runner)");
         return 2;
     };
+    // SAFETY: nothing else runs yet (dispatched before any thread starts).
+    unsafe { crate::features::forget() };
     let path = Path::new(bin);
     // Cargo names a program below its own dir from there.
     let full = std::env::current_dir().map_or_else(|_| path.to_path_buf(), |d| d.join(path));

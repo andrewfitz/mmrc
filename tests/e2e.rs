@@ -861,7 +861,8 @@ fn stderr_tee(dir: &Path, logs: &Path) -> PathBuf {
 fn pool_slots(dir: &Path) -> Vec<PathBuf> {
     let mut v = vec![];
     for ck in std::fs::read_dir(dir.join("pools")).unwrap().flatten() {
-        for s in std::fs::read_dir(ck.path()).unwrap().flatten() {
+        // The pools' own lock lies beside them.
+        for s in std::fs::read_dir(ck.path()).into_iter().flatten().flatten() {
             let name = s.file_name().to_string_lossy().into_owned();
             if name.starts_with("slot-") && !name.contains('.') && s.path().join("debug").exists() {
                 v.push(s.path());

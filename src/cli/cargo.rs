@@ -179,6 +179,9 @@ pub fn shim(args: &[OsString]) -> i32 {
     // Under a pooled run's `CARGO_HOME` overlay (a build script or test running `cargo`): the
     // real `CARGO_HOME` back, for every cargo this runs, straight or pooled.
     crate::pool::restore_real_cargo_home();
+    // Nor under a build with one feature set: this one's features are worked out below.
+    // SAFETY: nothing else runs yet (the shim is dispatched before any thread starts).
+    unsafe { crate::features::forget() };
     let me = std::env::current_exe().ok().and_then(|e| identity(&e));
     #[cfg(feature = "test-hooks")]
     let me = me.filter(|_| std::env::var_os("MMRC_TEST_NO_CURRENT_EXE").is_none());
@@ -271,10 +274,20 @@ pub fn shim(args: &[OsString]) -> i32 {
         crate::log::init_cli();
         return crate::pool::main_with(args.to_vec(), Some(Some(inv)), Some(own));
     }
+    let one_set = crate::features::wanted(&spelled, &crate::pool::run_dir(args), &paths.dir);
+    let args = if one_set {
+        for (k, v) in crate::features::ENV {
+            // SAFETY: as above.
+            unsafe { std::env::set_var(k, v) };
+        }
+        crate::features::with_args(&spelled)
+    } else {
+        args.to_vec()
+    };
     if !routed {
-        return exec_real(&real, args);
+        return exec_real(&real, &args);
     }
-    exec_real(&real, &crate::cargo_config::with_config_args(args, &inv.0))
+    exec_real(&real, &crate::cargo_config::with_config_args(&args, &inv.0))
 }
 
 /// The `--config` arguments mmrc adds to `cargo <args>` here (the runner `mmrc run`,
@@ -318,27 +331,32 @@ fn parse_version(line: &str) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
-/// Whether the cargo that `cargo <args>` in `cwd` runs takes `--config KEY=VALUE`
-/// ([`cargo_version`]; a yes is remembered, [`Known`]). Unknown: no.
+/// Whether the cargo that `cargo <args>` in `cwd` runs takes `--config KEY=VALUE`.
 fn takes_config_args(args: &[OsString], cwd: &Path) -> bool {
-    let known = Known::of(args, cwd);
+    at_least(args, cwd, CONFIG_ARGS_SINCE)
+}
+
+/// Whether the cargo that `cargo <args>` in `cwd` runs is version `since` or newer
+/// ([`cargo_version`]; a yes is remembered, [`Known`]). Unknown: no.
+pub(crate) fn at_least(args: &[OsString], cwd: &Path, since: (u64, u64)) -> bool {
+    let known = Known::of(args, cwd, since);
     if known.as_ref().is_some_and(Known::fresh) {
         return true;
     }
-    let takes = cargo_version(args, cwd).is_some_and(|v| v >= CONFIG_ARGS_SINCE);
+    let takes = cargo_version(args, cwd).is_some_and(|v| v >= since);
     if takes && let Some(k) = known {
         k.write();
     }
     takes
 }
 
-/// The state dir's dir of cargos known to take `--config KEY=VALUE`.
+/// The state dir's dir of cargos known to be new enough ([`at_least`]).
 pub(crate) const KNOWN_DIR: &str = "cargo-config-args";
 
 /// How long [`Known`] counts.
 const KNOWN_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-/// `<state dir>/`[`KNOWN_DIR`]`/<hash>`: the cargo of one place takes `--config KEY=VALUE`, so
+/// `<state dir>/`[`KNOWN_DIR`]`/<hash>`: the cargo of one place is new enough, so
 /// not every plain cargo command starts one just for its version. Named by all that picks the
 /// cargo: the program, and what rustup goes by (`+toolchain`, `RUSTUP_TOOLCHAIN`, its settings,
 /// the toolchain files above the dir, the dir). It tells no more than that: what a newer cargo
@@ -348,7 +366,7 @@ struct Known(PathBuf);
 impl Known {
     /// `None` for a cargo that may pick another one by rules of its own (a script, a version
     /// manager's shim).
-    fn of(args: &[OsString], cwd: &Path) -> Option<Known> {
+    fn of(args: &[OsString], cwd: &Path, since: (u64, u64)) -> Option<Known> {
         let cargo = PathBuf::from(crate::pool::cargo_bin());
         let real = cargo.canonicalize().ok()?;
         let rustups = crate::rustc_entry::is_proxy(&cargo);
@@ -367,6 +385,7 @@ impl Known {
             h.update(&(b.len() as u64).to_le_bytes());
             h.update(b);
         };
+        part(format!("{since:?}").as_bytes());
         let m = real.metadata().ok()?;
         part(real.as_os_str().as_encoded_bytes());
         part(format!("{} {:?}", m.len(), m.modified().ok()?).as_bytes());

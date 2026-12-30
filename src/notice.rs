@@ -512,8 +512,7 @@ pub fn render(n: &Notice) -> String {
             } else {
                 format!(
                     "queued {w} s for a compile slot, {place}. {busy} of {total} slots busy, \
-                     {}. Nothing to do. This build will proceed. Avoid starting more builds in \
-                     parallel",
+                     {}. Nothing to do. This build will proceed. mmrc does the throttling",
                     builds(*running)
                 )
             }
@@ -531,21 +530,21 @@ pub fn render(n: &Notice) -> String {
             } else {
                 format!(
                     "waiting for memory {w} s: {fact}. Nothing to do. This build will proceed when \
-                     memory frees up. Avoid starting more builds in parallel"
+                     memory frees up. mmrc does the throttling"
                 )
             }
         }
         (WaitState::DriveFull { free_mb, running }, false) => format!(
             "waiting {w} s for disk space: its drive has {free_mb} MB free, so only {} at once \
              there while mmrc frees space. Nothing to do. This build will proceed. Delete what \
-             you do not need on that drive, and avoid starting more builds",
+             you do not need on that drive",
             match running {
-                1 => "1 compile runs".to_string(),
-                n => format!("{n} compiles run"),
+                1 => "1 runs".to_string(),
+                n => format!("{n} run"),
             }
         ),
         (WaitState::DriveFull { free_mb, .. }, true) => {
-            format!("got a compile slot after {w} s (its drive had {free_mb} MB free)")
+            format!("went on after {w} s (its drive had {free_mb} MB free)")
         }
         (WaitState::Fetching { step }, false) => format!(
             "waiting {w} s on {step}. Nothing to do. Dependencies are fetched once for all builds"
@@ -627,8 +626,7 @@ pub fn render(n: &Notice) -> String {
         }
         (WaitState::TargetDir { busy }, false) => format!(
             "waiting {w} s for a free target dir, {busy} of {busy} busy. Nothing to do. This run \
-             starts when another `mmrc cargo` run of this checkout ends. Avoid starting \
-             more in parallel"
+             starts when another `mmrc cargo` run of this checkout ends. mmrc does the throttling"
         ),
         (WaitState::TargetDir { busy }, true) => {
             format!("got a free target dir after {w} s ({busy} were busy)")
@@ -1232,8 +1230,7 @@ mod tests {
         assert_eq!(
             open(queued.clone()),
             "mmrc: core_lib: queued 35 s for a compile slot, 3 of 9, ~30 s. 8 of 8 slots \
-             busy, 3 builds. Nothing to do. This build will proceed. Avoid starting more builds in \
-             parallel"
+             busy, 3 builds. Nothing to do. This build will proceed. mmrc does the throttling"
         );
         assert_eq!(
             closing(queued),
@@ -1250,7 +1247,7 @@ mod tests {
         assert_eq!(
             open(no_eta),
             "mmrc: core_lib: queued 35 s for a compile slot, 1 of 2. 4 of 4 slots busy, \
-             1 build. Nothing to do. This build will proceed. Avoid starting more builds in parallel"
+             1 build. Nothing to do. This build will proceed. mmrc does the throttling"
         );
         let memory = WaitState::Memory {
             need_mb: 1536,
@@ -1259,8 +1256,7 @@ mod tests {
         assert_eq!(
             open(memory.clone()),
             "mmrc: core_lib: waiting for memory 35 s: needs 1536 MB, 900 MB to spare. \
-             Nothing to do. This build will proceed when memory frees up. Avoid starting more \
-             builds in parallel"
+             Nothing to do. This build will proceed when memory frees up. mmrc does the throttling"
         );
         assert_eq!(
             closing(memory),
@@ -1273,13 +1269,13 @@ mod tests {
         assert_eq!(
             open(drive(3)),
             "mmrc: core_lib: waiting 35 s for disk space: its drive has 5120 MB free, so only 3 \
-             compiles run at once there while mmrc frees space. Nothing to do. This build will \
-             proceed. Delete what you do not need on that drive, and avoid starting more builds"
+             run at once there while mmrc frees space. Nothing to do. This build will \
+             proceed. Delete what you do not need on that drive"
         );
-        assert!(open(drive(1)).contains("only 1 compile runs at once"));
+        assert!(open(drive(1)).contains("only 1 runs at once"));
         assert_eq!(
             closing(drive(1)),
-            "mmrc: core_lib: got a compile slot after 47 s (its drive had 5120 MB free)"
+            "mmrc: core_lib: went on after 47 s (its drive had 5120 MB free)"
         );
         let fetching = WaitState::Fetching {
             step: "another build's dependency fetch".into(),
@@ -1421,8 +1417,7 @@ mod tests {
         assert_eq!(
             open(pool.clone()),
             "mmrc: core_lib: waiting 35 s for a free target dir, 4 of 4 busy. Nothing to do. \
-             This run starts when another `mmrc cargo` run of this checkout ends. Avoid \
-             starting more in parallel"
+             This run starts when another `mmrc cargo` run of this checkout ends. mmrc does the throttling"
         );
         assert_eq!(
             closing(pool),

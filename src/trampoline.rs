@@ -651,6 +651,8 @@ const ASK_LAST: Duration = Duration::from_secs(1);
 /// Returns only if `real` can't be executed, or once a run looked up or stored is done.
 pub fn run_build_script(real: &Path, args: &[OsString]) -> i32 {
     let program = real.as_os_str();
+    // SAFETY: reached from `main`, before this process starts any thread.
+    unsafe { crate::features::forget() };
     for (var, asked) in crate::pool::target_dir_asked(|k| std::env::var_os(k)) {
         // SAFETY: reached from `main`, before this process starts any thread.
         unsafe {

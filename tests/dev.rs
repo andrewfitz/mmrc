@@ -172,3 +172,67 @@ fn a_package_with_slow_tests_is_raised_by_itself() {
     let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
     assert!(shown.contains("slow is compiled a level up"), "{shown}");
 }
+
+/// Commands that name different packages build a shared crate once, with the features of all;
+/// with `features=keep`, once for each. What a build runs does not see how cargo was asked.
+#[test]
+fn a_workspace_has_one_feature_set() {
+    let w = World::new();
+    let d = start_daemon(&w.rf_dir("rf"));
+    let ws = w.root.join("features");
+    let write = |p: &str, text: &str| {
+        let p = ws.join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    let head =
+        |n: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n",
+    );
+    write(
+        "c/Cargo.toml",
+        &format!("{}[features]\nx = []\ny = []\n", head("c")),
+    );
+    write(
+        "c/src/lib.rs",
+        "pub fn f() -> [bool; 2] { [cfg!(feature = \"x\"), cfg!(feature = \"y\")] }\n",
+    );
+    let seen = "std::env::vars().any(|(k, _)| k.starts_with(\"__CARGO_TEST\"))";
+    for (n, f) in [("a", "x"), ("b", "y")] {
+        let dep = format!("[dependencies]\nc = {{ path = \"../c\", features = [\"{f}\"] }}\n");
+        write(&format!("{n}/Cargo.toml"), &format!("{}{dep}", head(n)));
+        write(
+            &format!("{n}/build.rs"),
+            &format!("fn main() {{ assert!(!{seen}); }}\n"),
+        );
+        write(
+            &format!("{n}/src/main.rs"),
+            &format!("fn main() {{ assert!(!{seen}); println!(\"{{:?}}\", c::f()); }}\n"),
+        );
+    }
+    let run = |mode: &str, args: &[&str]| {
+        let mut c = rf(&d.dir, &["cargo"]);
+        c.args(args).current_dir(&ws).env("MMRC_DEV", mode);
+        let o = ok(&mut c, mode);
+        (
+            String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (out, err) = run("fast", &["run", "-v", "-p", "a"]);
+    assert_eq!(out, "[true, true]", "{err}");
+    let (out, err) = run("fast", &["run", "-v", "-p", "b"]);
+    assert_eq!(out, "[true, true]", "{err}");
+    assert!(err.contains("Fresh c "), "{err}");
+    assert_eq!(
+        run("fast features=keep", &["run", "-p", "a"]).0,
+        "[true, false]"
+    );
+    assert_eq!(run("off", &["run", "-p", "b"]).0, "[false, true]");
+    assert_eq!(
+        run("fast", &["run", "--release", "-p", "a"]).0,
+        "[true, false]"
+    );
+}

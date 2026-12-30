@@ -182,6 +182,7 @@ pub const AGENT_POINTER: &str = "\
 ## mmrc
 Rust builds on this machine go through mmrc, a shared compile cache; `mmrc:` lines in cargo's output say what a build waits on and what to do (usually nothing).
 Before building, run `mmrc agents` once per session: the guide to checking setup, building, where outputs go, planning builds, the rules (don't cancel waiting builds, don't `cargo clean` around it) and troubleshooting. `mmrc status --here` checks a build.
+mmrc does all throttling and distribution: it limits compiles by slots and memory, queues them, and spreads them over every machine in the farm. Just run cargo and let it. Do not write scripts, wrappers, queues, locks, watchers or schedulers to manage builds, machines or resources. Do not set `-j`, `CARGO_BUILD_JOBS` or thread counts to throttle, take turns with other agents, check load or memory before building, or keep builds on this machine only (`mmrc send here`, `MMRC_LOCAL_COMPILES`, `MMRC_OFFLOAD=off`).
 Never clear `RUSTC_WRAPPER` or set `RUSTC` for cargo: that runs rustc outside mmrc, unlimited and uncached. To bypass mmrc on purpose, set `MMRC_DISABLE=1`, the one way to do it.
 Debug builds, checks and tests compile in mmrc's fast mode (`mmrc dev` shows it): set no `opt-level`, threads or nightly for speed in a project; a crate too slow in tests gets its level in `[profile.dev.package.<crate>]`. Release builds are as the project has them.
 If `mmrc` is not on PATH, run the path `build.rustc-wrapper` names in `~/.cargo/config.toml` (`~/.mmrc/bin/mmrc` on macOS and Linux).
@@ -189,13 +190,14 @@ If `mmrc` is not on PATH, run the path `build.rustc-wrapper` names in `~/.cargo/
 
 /// The first 16 digits of the BLAKE3 of each pointer earlier versions wrote ([`pointer_digest`]):
 /// lines that are exactly one of them are setup's to bring up to date, any others the user's.
-const EARLIER_POINTERS: [&str; 6] = [
+const EARLIER_POINTERS: [&str; 7] = [
     "a136a0294d69f08e",
     "0a9cb266dd1a9f21",
     "aaeea9a94048960b",
     "bb0151375347fb2d",
     "ed05167459d39041",
     "e4e31c36f193a868",
+    "0fd5f68d53a73944",
 ];
 
 fn pointer_digest(lines: &str) -> String {
@@ -5177,6 +5179,10 @@ mod tests {
             `build.rustc-wrapper` names in `~/.cargo/config.toml`.\n";
         const PATH2: &str = "If `mmrc` is not on PATH, run the path `build.rustc-wrapper` \
             names in `~/.cargo/config.toml` (`~/.mmrc/bin/mmrc` on macOS and Linux).\n";
+        const DEV: &str = "Debug builds, checks and tests compile in mmrc's fast mode (`mmrc dev` \
+            shows it): set no `opt-level`, threads or \
+            nightly for speed in a project; a crate too slow in tests gets its level \
+            in `[profile.dev.package.<crate>]`. Release builds are as the project has them.\n";
         let texts = [
             format!("{FIRST}{ONCE}"),
             format!("{FIRST}{ONCE}{SHELL}"),
@@ -5184,6 +5190,7 @@ mod tests {
             format!("{SECOND}{PATH}"),
             format!("{SECOND}{NEVER}{PATH}"),
             format!("{SECOND}{NEVER}{PATH2}"),
+            format!("{SECOND}{NEVER}{DEV}{PATH2}"),
         ];
         let digests: Vec<String> = texts.iter().map(|t| pointer_digest(t)).collect();
         assert_eq!(digests, EARLIER_POINTERS);
@@ -5195,7 +5202,7 @@ mod tests {
         assert!(!earlier_pointer(AGENT_POINTER));
         assert_eq!(
             pointer_digest(AGENT_POINTER),
-            "0fd5f68d53a73944",
+            "7c18cdad414dc28f",
             "the pointer changed: add this digest to EARLIER_POINTERS, then put the new one here"
         );
     }
